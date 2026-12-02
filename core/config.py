@@ -464,7 +464,8 @@ DEFAULTS: dict = {
                   "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                   # grab_retry=0：原地重试位置/朝向/时机全一样，实测等于跳两遍同一个坑
                   "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
-                  "top_hop": 0.12},
+                  # 到顶后按住 up 的时长（客户端自己抬上台面）+ 验收容差
+                  "top_hold_sec": 0.45, "top_land_sec": 0.45, "top_land_tol": 12.0},
         "tick_hz": 40,
     },
 }

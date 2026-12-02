@@ -82,12 +82,16 @@ class MotionController:
         self.c_climb = {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.03,
                         "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                         "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
-                        "top_hop": 0.12,
                         # 到顶容差：绳爬到平台底沿就顶住（实测脚底距台面 47~52px），
                         # 只认 target_y+20 会永远够不着，把到顶当脱绳。
                         "top_tol": 80.0,
-                        # 翻越跳完等落定的时长（读 y 核对用）
-                        "top_land_sec": 0.45}
+                        # 到顶后继续按住 up 的时长：实测客户端会自己把人抬上台面，
+                        # 一松手就挂在台面下沿（2026-12-02 截图）
+                        "top_hold_sec": 0.45,
+                        # 松手后等落定再读 y 的时长
+                        "top_land_sec": 0.45,
+                        # 验收容差：脚底离台面超过它就算没上去（原来不验收，谎报成功）
+                        "top_land_tol": 12.0}
         self.c_climb.update(cb.get("climb") or {})
 
         # 当前按着的方向键（只跟踪一维左右，上下由爬绳/下跳自己管）
@@ -644,10 +648,13 @@ class MotionController:
         # 脚底 -36 + 身高 55 → 头顶 -91，已高出台面 -85 六像素，客户端不让继续上。
         # 所以「距台面 ≤ top_tol」就是到顶；只认 target_y+20 会永远够不着。
         top_tol = float(c.get("top_tol", 80.0))
-        # 抓绳确认那 1.1s 里人已经在往上爬了，可能早就越过 target_y。
-        # 不先查这一下，循环里「降到目标附近」永远不会再成立，只能等满超时。
-        if last_y is not None and target_y is not None and last_y <= float(target_y) + 20:
-            reached = True
+        # 停顿多久算「到顶/脱绳」。原来硬编码 2.0s；实测爬到绳顶后 y 只是不再变小，
+        # 2s 纯粹是白等。0.8s 足够区分「正常到顶」和「半路卡住」。
+        stall_sec = float(c.get("stall_sec", 0.8))
+        # 2026-12-02 删：原来这里有一句「抓绳后 y 已到 target_y+20 就直接算到顶」，
+        # 它是拿**台面**当绳顶用的 —— 实测人爬到 -66（绳顶 -83，还没到）就被判到顶，
+        # 接着松 Up、跳、落回绳上（截图）。绳顶 y1 才是 05 §4.4 的判据，
+        # 而 y1 没有传进来，所以统一交给下面的「停顿 + top_tol」判定。
         try:
             while not reached and _now() - t0 < timeout:
                 if stop_event is not None and stop_event.is_set():
@@ -665,10 +672,7 @@ class MotionController:
                     if last_y is not None and y < last_y - 1.0:
                         last_move = _now()
                         last_y = y
-                        if target_y is not None and y <= float(target_y) + 20:
-                            reached = True
-                            break
-                    elif _now() - last_move > 2.0:
+                    elif _now() - last_move > stall_sec:
                         # 停住有两种：到顶（撞进平台底沿，正常）和脱绳（半路掉了）。
                         # 原来只有「判脱绳」一条，于是到顶也被当成失败 → 松 Up →
                         # 人滑下去（用户看到的就是「爬到顶被怪撞下来」）。
@@ -678,24 +682,33 @@ class MotionController:
                                      % (float(y), float(y) - float(target_y), top_tol))
                             reached = True
                         else:
-                            self.log("[动作] 爬绳停滞 2s，判脱绳 y=%s" % y)
+                            self.log("[动作] 爬绳停滞 %.1fs，判脱绳 y=%s"
+                                     % (stall_sec, y))
                         break
                 time.sleep(float(c["check_sec"]))
         finally:
+            # 05 §4.4：到了梯顶 y1 附近，角色会自己上抬到台面。
+            # 2026-12-02 实测（`_flip_test.py` 两次）：继续按住 up 时人从 -87
+            # 自己站到 -85；原来是「先松 up 再 tap 跳」，松得太早，跳起来一下
+            # 就落回绳上（-58），截图里人挂在台面下沿。所以到顶后先保持住。
+            if reached:
+                time.sleep(float(c.get("top_hold_sec", 0.45)))
             self._up("up")
 
-        # 4) 到顶翻越：松 Up（角色自己会再上浮一截）→ 轻点跳跃挪上台面
+        # 4) 到顶验收：松 Up 后等落定，读 y 确认真的站在台面上，而不是挂在绳上。
+        #    原来这里只打日志、不判断，翻越失败也 return True（谎报成功）。
         if reached:
-            time.sleep(float(c["top_hop"]))
-            self._tap_key(self.jump_key, 0.06)
             time.sleep(float(c.get("top_land_sec", 0.45)))
-            # 翻上去没有：只看得到 y，读不到日志里的「上没上去」最容易谎报成功
             y_after = self._safe_y(get_player_y)
             if y_after is not None and target_y is not None:
-                self.log("[动作] 翻越后 y=%s（台面 %.0f，差 %s）"
-                         % ("--" if y_after is None else "%.0f" % y_after,
-                            float(target_y),
-                            "?" if y_after is None else "%.0f" % (float(y_after) - float(target_y))))
+                diff = float(y_after) - float(target_y)
+                tol = float(c.get("top_land_tol", 12.0))
+                self.log("[动作] 翻越后 y=%.0f（台面 %.0f，差 %+.0f）"
+                         % (float(y_after), float(target_y), diff))
+                if diff > tol:
+                    self.log("[动作] 没站上台面（差 %.0f > %.0f），判翻越失败"
+                             % (diff, tol))
+                    return False
         return reached
 
     # ---------------------------------------------------------------- 小工具
@@ -725,8 +738,9 @@ class MotionController:
             return None
         return None if v is None else float(v)
 
-    def _settle_x(self, get_x, seconds: float = 0.6,
-                  need: int = 5, eps: float = 1.0) -> Optional[float]:
+    def _settle_x(self, get_x, seconds: float = 0.7,
+                  need: int = 6, eps: float = 1.0,
+                  lead: float = 0.30) -> Optional[float]:
         """等视觉 x 真正停住，返回停稳后的读数。
 
         2026-12-02 实测（`tools/_align_probe.py`，6 次对齐到绳 x=675）：
@@ -735,8 +749,13 @@ class MotionController:
         从左往右走来同样是 669，真值却是 690~698 —— 惯性过冲最多 23px，
         远超抓绳需要的几像素，于是抓绳成败纯看运气。
 
-        这里只做一件事：松键后按 40ms 采样，连续 `need` 次变化 ≤ eps 才算停。
+        2026-12-02 晚补：采样窗口一开始只有 0.2s，结果被视觉滞后骗了 ——
+        实测视觉 x 比真值晚 0.3s 左右刷新（`_vis_check.py`），人已经滑出去
+        一段，连续 5 帧读到的还是旧值，被判成「停稳」。所以先固定等 `lead`
+        让滑行和刷新都走完，再按 40ms 采样要求连续 `need` 次不变。
         """
+        if lead > 0:
+            time.sleep(float(lead))
         t_end = _now() + float(seconds)
         last = None
         stable = 0

@@ -103,12 +103,16 @@ class FakePlayer:
     """按 held 里的方向键推算位置。时间用真实时钟推，所以走位函数照常闭环。"""
 
     def __init__(self, driver: FakeDriver, x: float = 0.0, y: float = 400.0,
-                 speed: float = 1200.0, climb_speed: float = 900.0) -> None:
+                 speed: float = 1200.0, climb_speed: float = 900.0,
+                 climb_top: Optional[float] = None) -> None:
         self.d = driver
         self.x = float(x)
         self.y = float(y)
         self.speed = float(speed)
         self.climb_speed = float(climb_speed)
+        # 绳顶：真游戏里爬到绳顶客户端就不让继续上，y 停在这里。
+        # 不给的话 climb_ladder 的「y 停住 = 到顶」永远不成立，会一路爬出屏（实测 -2001）。
+        self.climb_top = None if climb_top is None else float(climb_top)
         self.climb_enabled = True
         self.frozen = False
         self._t = time.perf_counter()
@@ -126,6 +130,8 @@ class FakePlayer:
             self.x += self.speed * dt
         if "up" in self.d.held and self.climb_enabled:
             self.y -= self.climb_speed * dt
+            if self.climb_top is not None and self.y < self.climb_top:
+                self.y = self.climb_top
         if "down" in self.d.held:
             self.y += self.climb_speed * dt
 
@@ -371,18 +377,23 @@ def _test_climb(ck: Check) -> None:
     print("\n§4.4 梯绳对齐与攀爬 climb_ladder")
     cfg = make_cfg(climb={"align_tol": 3, "align_scale": 0.4, "grab_lead": 0.01,
                           "jump_tap": 0.01, "confirm_sec": 0.06, "grab_retry": 0,
-                          "check_sec": 0.02, "climb_timeout": 3.0, "top_hop": 0.02},
+                          "check_sec": 0.02, "climb_timeout": 3.0, "top_hold_sec": 0.02,
+                               "top_land_sec": 0.02},
                    walk={"tolerance": 18, "timeout": 3.0, "safe_margin": 25,
                          "duty_scale": 0.4, "period": 0.005})
     d = FakeDriver()
-    p = FakePlayer(d, x=0.0, y=500.0, climb_speed=1200.0)
+    p = FakePlayer(d, x=0.0, y=500.0, climb_speed=1200.0, climb_top=200.0)
     m = MotionController(d, cfg)
 
     ok = m.climb_ladder(0.0, target_y=200.0, get_player_x=p.x_now,
                         get_player_y=p.y_now, timeout_sec=2.0)
     ck(ok, "对齐后抓绳并爬到顶（y=%.0f）" % p.y_now())
     ck("up" not in d.held, "爬完 Up 已松开")
-    ck(("tap", "alt") in d.seq(), "到顶做了翻越动作")
+    ck(("tap", "alt") in d.seq(), "抓绳起跳用了 tap")
+    # 2026-12-02：到顶不再 tap 跳，改成继续按住 up 让客户端自己把人抬上台面。
+    # 原来「松 up 再跳」跳起来一下就落回绳上（截图里人挂在台面下沿）。
+    ck(d.seq().count(("tap", "alt")) == 1,
+       "到顶不再额外 tap 跳（全程只抓绳那一次）", d.seq().count(("tap", "alt")))
 
     # 绳尾悬空 34~72px（本图 8 根实测），站着按上够不着 → 抓绳前必须先起跳
     i_down = d.first_index("down", "up")
@@ -405,7 +416,8 @@ def _test_climb(ck: Check) -> None:
     # 将来要做「偏移重试 / 小步盲扫」时就是改这一处。
     cfg2 = make_cfg(climb={"align_tol": 3, "align_scale": 0.4, "grab_lead": 0.01,
                            "jump_tap": 0.01, "confirm_sec": 0.05, "grab_retry": 1,
-                           "check_sec": 0.02, "climb_timeout": 2.0, "top_hop": 0.02},
+                           "check_sec": 0.02, "climb_timeout": 2.0, "top_hold_sec": 0.02,
+                               "top_land_sec": 0.02},
                     walk={"tolerance": 18, "timeout": 3.0, "safe_margin": 25,
                           "duty_scale": 0.4, "period": 0.005})
     d3 = FakeDriver()
