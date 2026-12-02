@@ -22,10 +22,20 @@
     ]
   },
   "patrol": {
-    "platforms": [],
-    "mode": "hold",
+    "platforms": [
+      1
+    ],
+    "mode": "platform",
     "hold": {
       "k": 1.0
     }
+  },
+  "mot": {
+    "scan_ids": [
+      130101,
+      100101,
+      120100,
+      1210100
+    ]
   }
 }
