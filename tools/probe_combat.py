@@ -570,6 +570,54 @@ def _test_states(ck: Check) -> None:
     ck(fsm4.get_player_x() == 999.0, "没注入读取器时才用 tick 快照",
        fsm4.get_player_x())
 
+    # 9) 逼近方向（2026-12-03）：画面差 → 世界 x。修之前把 center[0] 直接当世界 x，
+    #    相机偏移一大方向就反。FakePlayer 的 x 就是「世界 x」，pos_getter 指过去。
+    fsmA, boxA, _dA, plA = _mk_fsm()
+    fsmA.pos_getter = lambda: (plA.x_now(), plA.y_now())
+    fsmA.state = BotState.PATROLLING
+    boxA["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 400.0),
+                            world_pos=(100.0, 400.0), facing=1,
+                            target=_tgt(is_in_attack_range=False, distance=300,
+                                        center=(1000, 400)), player_found=True)
+    fsmA.tick()
+    ck(fsmA.state is BotState.APPROACHING,
+       "同层框外怪 → APPROACHING（修之前这条分支永远进不来）", fsmA.state)
+    fsmA.tick()
+    ck(plA.x_now() > 350, "怪在画面右侧 → 往右走（世界 x 100 → %.0f）" % plA.x_now())
+
+    fsmB, boxB, _dB, plB = _mk_fsm()
+    fsmB.pos_getter = lambda: (plB.x_now(), plB.y_now())
+    fsmB.state = BotState.PATROLLING
+    boxB["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 400.0),
+                            world_pos=(100.0, 400.0), facing=1,
+                            target=_tgt(is_in_attack_range=False, distance=300,
+                                        center=(400, 400), relative_direction="left"),
+                            player_found=True)
+    fsmB.tick()
+    fsmB.tick()
+    ck(plB.x_now() < -150, "怪在画面左侧 → 往左走（世界 x 100 → %.0f）" % plB.x_now())
+
+    # 10) 怪走出攻击框要立刻退出，不许对着空气连挥
+    fsmC, boxC, dC, _pC = _mk_fsm()
+    fsmC.state = BotState.ATTACKING
+    boxC["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 400.0),
+                            world_pos=(100.0, 400.0), facing=1,
+                            target=_tgt(is_in_attack_range=False, distance=300,
+                                        center=(1000, 400)), player_found=True)
+    dC.clear()
+    fsmC.tick()
+    ck(fsmC.state is BotState.APPROACHING, "怪出框 → 转逼近（不再空挥）", fsmC.state)
+    ck(("tap", "ctrl") not in dC.seq(), "出框那一拍不许发攻击键", dC.seq()[:3])
+
+    fsmC.state = BotState.ATTACKING
+    boxC["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 400.0),
+                            world_pos=(100.0, 400.0), facing=1,
+                            target=_tgt(is_in_attack_range=False, distance=300,
+                                        center=(1000, 200)), player_found=True)
+    fsmC.tick()
+    ck(fsmC.state is BotState.PATROLLING,
+       "出框且跨层（脚底差 200）→ 回巡逻，不追头顶怪", fsmC.state)
+
 
 def _test_hold(ck: Check) -> None:
     """定点守桩（文档外补丁）：桩位 + 半径 + 偏离回位。"""

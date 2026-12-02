@@ -113,6 +113,21 @@ class VisionEngine:
         self._built = False
 
     # ------------------------------------------------------------------ 构建
+    def _scan_override(self) -> Optional[set]:
+        """`config.mot.scan_ids`：测试期临时覆盖「本图会刷的怪种」。
+
+        默认空 → 返回 None，`map_mobs` 仍按地图 life 取，行为与改动前完全一致。
+        填了就用它（**不分图**，全局生效）：正式客户端 / 换到别的图一定要清空，
+        否则那张图刷的怪只要不在这个列表里就永远扫不到。
+        """
+        raw = (self.cfg.get("mot") or {}).get("scan_ids") or []
+        try:
+            ids = {int(x) for x in raw if int(x) > 0}
+        except Exception:
+            self.log("[怪] mot.scan_ids 格式不对（要正整数列表），按本图 life 处理")
+            return None
+        return ids or None
+
     def switch_map(self, mid: int, why: str = "") -> bool:
         """01 §地图切换重置：换图必须清缓存重载，否则旧图窗口尺寸污染新图。"""
         with self._lock:
@@ -136,7 +151,18 @@ class VisionEngine:
                 self.md, self.wc, self.pg, self.topo = m, wc, pg, topo
                 self.mapid = int(mid)
                 # 本图怪种：地图数据 life 里 type=="m" 的 id（坐标逐个丢弃）
-                self.map_mobs = set(m.mob_ids()) or None
+                life = set(m.mob_ids()) or None
+                ov = self._scan_override()
+                if ov:
+                    # 用户 2026-12-03：测试客户端的刷怪和地图数据不一致（本图 life
+                    # 7 种里只刷 3 种，还多一只猪猪 1210100 根本不在 life 里）。
+                    # 不覆盖的话那只怪永远不会被扫到，还会被当成空台换层。
+                    # 覆盖值来自 config.mot.scan_ids，空 = 按 life（默认，行为不变）。
+                    self.map_mobs = ov
+                    self.log("[怪] 扫描集被 config 覆盖：%d 种 %s（本图 life %d 种）"
+                             % (len(ov), sorted(ov), len(life or ())))
+                else:
+                    self.map_mobs = life
                 if self.mm is not None:
                     self.mm.reset()
                 # 03 §8.2：切图前提交、切图后才有结果的检测批次必须丢；
@@ -347,7 +373,10 @@ class VisionEngine:
                         player_pos=res.player_pos,
                         facing=1 if res.facing_direction == "right" else -1,
                         attack_rect=to_rect(res.attack_box),
-                        rear_rect=to_rect(res.rear_attack_box), now=t)
+                        rear_rect=to_rect(res.rear_attack_box),
+                        # 必须带上框外目标，否则 APPROACHING 永远进不去：
+                        # 战斗层要「屏幕里有怪但还打不到」这件事，自己去判要不要走。
+                        include_out_of_range=True, now=t)
             except Exception as e:
                 self.log("[视] 锁敌异常: %s" % e)
 

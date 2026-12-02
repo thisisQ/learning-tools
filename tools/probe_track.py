@@ -204,6 +204,21 @@ def selftest() -> int:
     ck(p2 is None, "全部过期时返回 None（不许空挥）",
        "返回 %s" % (p2.describe() if p2 else "None"))
 
+    # ---------------------------------------------------------------- 10b 框外目标
+    # 2026-12-03：engine 恒传 attack_rect，上面那条过滤把框外目标全丢掉 →
+    # CombatFSM 的 APPROACHING 变成死代码（实测「怪在屏幕里，人站着不动」）。
+    print("\n[10b] 框外目标：默认仍不选，显式开 include_out_of_range 才返回")
+    tr_b = MobTracker(cfg)
+    tr_b.step([det(210100, "绿水灵", 400, 300)], ts=0.0)
+    p_none = tr_b.pick_target(player_pos=(850, 300), facing=1, attack_rect=box, now=0.0)
+    ck(p_none is None, "默认口径下框外目标仍然不选（旧语义一字不变）",
+       "返回 %s" % (p_none.describe() if p_none else "None"))
+    p_out = tr_b.pick_target(player_pos=(850, 300), facing=1, attack_rect=box,
+                             include_out_of_range=True, now=0.0)
+    ck(p_out is not None and p_out.center[0] == 400 and not p_out.is_in_attack_range,
+       "开开关后返回框外新鲜怪（战斗层靠它走逼近）",
+       "返回 %s" % (p_out.describe() if p_out else "None"))
+
     # ------------------------------------------------------------------ 02 §6.2 身后回身盒
     # 攻击盒改成「前方单侧、身后 0」之后，身后的怪只能靠 rear_attack_box 进来。
     # 不传 rear_rect 就是老行为：身后那只对它而言根本不存在。

@@ -447,7 +447,9 @@ DEFAULTS: dict = {
         "attack_delay": 0.35,        # 技能后摇（近战双手剑 450~500ms 自己调）
         "facing_turn_tap": 0.03,     # 转身轻点方向键时长
         "facing_lock_sec": 0.45,     # 挥刀期间锁朝向，防技能特效干扰视觉
-        "approach_tolerance": 80,
+        # 逼近的到位容差（世界 px）。80 太大会让「走到离怪 80px 就停」每拍重算、
+        # 永远不靠近；真正的停止条件是怪进攻击框（interrupt），这里只防踩到怪。
+        "approach_tolerance": 12,
         "stuck": {"dx": 12, "dy": 12, "sec": 3.5, "climb_sec": 2.0, "edge_fail": 2},
         "walk": {"tolerance": 18, "timeout": 3.5, "safe_margin": 25, "duty_scale": 0.4,
                  "period": 0.01},

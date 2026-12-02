@@ -366,6 +366,7 @@ class MobTracker:
                     rear_rect: Optional[Tuple[float, float, float, float]] = None,
                     require_fresh: bool = True,
                     prefer_facing: bool = True,
+                    include_out_of_range: bool = False,
                     now: Optional[float] = None) -> Optional[MonsterTarget]:
         """技能/普攻要打谁。返回 None = 视野里没有可打的目标。
 
@@ -375,13 +376,26 @@ class MobTracker:
         02 §6.2 补充：身后回身盒（rear_rect）命中的目标也算候选，标记
         `needs_turn=True`，优先级低于前盒。战斗层看到它先转身再打。
         没有这一条，身后的怪会被这里直接丢掉，状态机根本不知道它在。
+
+        `include_out_of_range`（2026-12-03）：把「屏幕里有、但都不在两个盒子里」
+        的新鲜怪也返回，排序依旧是 盒内 > 只需转身 > 其它。
+
+        为什么必须有这个开关：engine 恒传 `attack_rect`，上面那段过滤会把框外
+        目标全部丢掉 → `WorldState.fresh_target()` 只可能是「已经能打」的 →
+        `CombatFSM._should_approach()` 第一行 `can_reach()` 就否掉 → **APPROACHING
+        变成死代码**。实测表现是「怪就在屏幕里、脚本站着不动」，而空台秒切又因为
+        `n_fresh > 0` 不换台，一直耗到 `dwell_max` 8 秒。
+
+        战斗层（engine）传 True，自己用 `is_in_attack_range / needs_turn` 判断要不要
+        打、`_should_approach` 判断要不要走；其它调用方保持默认 False，语义不变。
         """
         cur = time.perf_counter() if now is None else float(now)
         pool = list(self.tracks if tracks is None else tracks)
         cands: List[MonsterTarget] = []
         for t in pool:
             snap = self.snapshot(t, player_pos, attack_rect, facing, cur, rear_rect)
-            if attack_rect is not None and not (snap.is_in_attack_range or snap.needs_turn):
+            if (attack_rect is not None and not include_out_of_range
+                    and not (snap.is_in_attack_range or snap.needs_turn)):
                 continue
             if require_fresh and not snap.is_fresh_for_attack:
                 continue

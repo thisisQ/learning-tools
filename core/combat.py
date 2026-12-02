@@ -25,8 +25,17 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .topology import PlatformEdge, TopologyGraph
 
-# 同平台判定：怪物与人物脚底的 Y 差在它以内，算同一层（跨层怪不追，04 §8）
-_SAME_FLOOR_DY = 70.0
+# 同平台判定：怪物**脚底**与人物**脚底**的 Y 差在它以内，算同一层（跨层怪不追，04 §8）。
+#
+# 2026-12-03 从「身体中心 + 70px」改成「脚底 + 40px」。中心口径在相邻平台间会撞车：
+# 射手训练场 P1(y=215) / P2(y=150) 落差只有 65，而怪物框高度从 34（蜗牛）到 100+（BOSS）
+# 不等 —— 矮怪中心只比脚底高 17，高怪高 50，同一条阈值对两类怪给出相反的结论。
+# 脚底口径下同层恒 ≈0、跨层恒等于落差，与怪物体型无关。
+_SAME_FLOOR_DY = 40.0
+
+# 人物身体中心到脚底的距离 = 02 的 char_h/2（char_h=55 → 27.5）。
+# 注意 `WorldState.player_xy` 是**身体中心**，不是脚底。
+_PLAYER_HALF_H = 27.5
 
 
 class _StopAny:
@@ -543,7 +552,11 @@ class CombatFSM:
 
         self.attack_delay = float(cb.get("attack_delay", 0.35))
         self.lock_sec = float(cb.get("facing_lock_sec", 0.45))
-        self.approach_tol = int(cb.get("approach_tolerance", 80))
+        # 逼近的「到位」容差。原来是 80 世界 px（5 格）——走到离怪还有 80px 就判定
+        # 到位返回 True，下一拍又从当前位置重新算一遍，于是每拍只挪一点、永远不靠近，
+        # 直到 3s 超时。真正的停止条件是 `interrupt_check`（怪进攻击框就打断），
+        # 这个容差只负责「别踩到怪身上」，12 ≈ 大半格，够容忍视觉量化台阶。
+        self.approach_tol = int(cb.get("approach_tolerance", 12))
         self.loot_enabled = bool(cb.get("loot_enabled", False))
 
         st = dict(cb.get("stuck") or {})
@@ -880,6 +893,13 @@ class CombatFSM:
         if t is None:
             self.enter(BotState.PATROLLING)
             return
+        # 范围失守要立刻退出（2026-12-03）。怪被击退、或者自己走动把怪甩出了
+        # attack_box / rear_attack_box 时，`t` 仍然是新鲜的（没过期），只判 `t is None`
+        # 会一直对着空气按攻击键 —— 实战表现是「怪已经跑开，人还在原地连挥」。
+        if not ws.can_reach():
+            self.enter(BotState.APPROACHING if self._should_approach(ws)
+                       else BotState.PATROLLING)
+            return
         want = "right" if getattr(t, "relative_direction", "right") == "right" else "left"
         have = "right" if ws.facing >= 0 else "left"
         if want != have:
@@ -905,11 +925,18 @@ class CombatFSM:
             self.enter(BotState.ATTACKING)
             return
         center = getattr(t, "center", None)
-        if center is None:
+        if center is None or ws.player_xy is None or ws.world_pos is None:
+            # 没有世界坐标就绝不瞎走：混用坐标不报错，只会朝错误方向走到墙边 / 掉层
+            self._hold_log("approach_nowpos", "[逼近] 缺世界坐标，先不走", every=5.0)
             self.enter(BotState.PATROLLING)
             return
+        # 画面 px → 世界 px：运行环境固定 100% 缩放（用户 2026-12-03 定），抓屏像素
+        # 与世界坐标 1:1，所以「人物的世界 x + 怪在画面上的水平差」就是怪的世界 x。
+        # **绝不能把 center[0] 直接当世界 x** —— 两者差一整个相机偏移，方向都会反。
+        target_wx = (float(ws.world_pos[0])
+                     + (float(center[0]) - float(ws.player_xy[0])))
         ok = self.motion.walk_to_x(
-            float(center[0]), self.get_player_x,
+            target_wx, self.get_player_x,
             tolerance=self.approach_tol,
             platform_bounds=self.platform_bounds(self.platform_of(ws)),
             interrupt=self.interrupt_check, timeout_sec=3.0)
@@ -950,11 +977,13 @@ class CombatFSM:
         self.enter(BotState.PATROLLING)
 
     def _escape_micro(self, ws: WorldState) -> None:
-        pos = ws.player_xy
+        pos = ws.world_pos or ws.player_xy
         if pos is None:
             self.motion.jump_step(None, stationary=True, get_player_y=self.get_player_y)
             return
-        # 往反方向走 0.4s（走位函数自己闭环，这里只借它的按键时序）
+        # 往反方向走 0.4s（走位函数自己闭环，这里只借它的按键时序）。
+        # 优先用世界坐标：`walk_to_x` / `get_player_x` 全是世界口径，拿画面 x 加
+        # 140 只是"碰巧方向对"，相机偏移一大就会朝反方向走。
         back = float(pos[0]) + (140.0 if ws.facing >= 0 else -140.0)
         self.motion.walk_to_x(back, self.get_player_x, tolerance=10,
                               timeout_sec=0.4, platform_bounds=None,
@@ -1139,6 +1168,13 @@ class CombatFSM:
         n = self.platform_node(pid)
         return (n.x_min, n.x_max) if n is not None else None
 
+    def _mob_feet(self, t) -> Optional[float]:
+        """怪物脚底（画面 y）。03 模板框贴外轮廓，底边就是脚底。"""
+        bb = getattr(t, "bbox", None)
+        if bb is None or len(bb) < 4:
+            return None
+        return float(bb[1]) + float(bb[3])
+
     def _should_approach(self, ws: WorldState) -> bool:
         t = ws.fresh_target()
         # 能打到（含只需转身）就不用走过去
@@ -1149,8 +1185,13 @@ class CombatFSM:
         center = getattr(t, "center", None)
         if center is None:
             return False
-        if abs(float(center[1]) - float(ws.player_xy[1])) > _SAME_FLOOR_DY:
-            return False              # 跨层怪不追（04 §8）
+        # 跨层怪不追（04 §8）：脚底口径，拿不到 bbox 才退回中心比较
+        player_feet = float(ws.player_xy[1]) + _PLAYER_HALF_H
+        mob_feet = self._mob_feet(t)
+        if mob_feet is None:
+            mob_feet = float(center[1]) + _PLAYER_HALF_H
+        if abs(mob_feet - player_feet) > _SAME_FLOOR_DY:
+            return False
         if float(getattr(t, "distance", 0.0)) > 420.0:
             return False
         return True
