@@ -890,20 +890,39 @@ def _test_walk_speed(ck: Check) -> None:
     ck(went == [12], "层不对 → 先去 P12 换层", went)
     ck(not calls, "换层失败 → 本拍不横走（否则死循环：走到假桩位→又换层）", calls)
 
-    # ---- 爬绳对齐：远距离必须全速，只有最后十几 px 才点按
+    # ---- 抓绳：默认斜跳（远距离一次性全速冲线），关掉后退回「全速 + 点按」
     d2 = FakeDriver()
     m2 = MotionController(d2, cfg)
     recs = []
     m2.walk_to_x = lambda tx, gx=None, **kw: (
-        recs.append((tx, kw.get("tolerance"), kw.get("speed_scale"))), True)[1]
-    m2.c_climb["confirm_sec"] = 0.0     # 这一条只验对齐记录，不验抓绳
+        recs.append((tx, kw.get("tolerance"), kw.get("speed_scale"),
+                     kw.get("early_takeoff_x"), kw.get("preserve_direction_on_arrival"))),
+        True)[1]
+    m2.c_climb["confirm_sec"] = 0.0     # 这一条只验走位记录，不验抓绳
     m2.c_climb["grab_retry"] = 0
     m2.climb_ladder(1000.0, 0.0, get_player_x=lambda: 700.0,
                     get_player_y=lambda: 400.0)
+    _lead = float(m2.c_climb["diag_lead"])
+    ck(len(recs) >= 1 and abs(recs[0][3] - (1000.0 - _lead)) < 1e-6
+       and recs[0][4] is True,
+       "远距离默认斜跳：起跳线设在绳前 %.0fpx，过线不松方向键" % _lead, recs[:1])
     ck(len(recs) >= 1 and recs[0][2] in (None, 1.0),
-       "离绳 300px 时第一段是全速（不再用 0.4 点按走完全程）", recs[:1])
-    ck(len(recs) >= 2 and abs(float(recs[1][2]) - 0.4) < 1e-6,
-       "最后一段才降到 0.4 点按微调", recs[1:2])
+       "斜跳助跑全程全速（不点按）", recs[:1])
+
+    d3 = FakeDriver()
+    m3 = MotionController(d3, cfg)
+    m3.c_climb["diag_grab"] = False     # 兜底路径：退回垂直抓绳 +
+    m3.c_climb["confirm_sec"] = 0.0
+    m3.c_climb["grab_retry"] = 0
+    recs2 = []
+    m3.walk_to_x = lambda tx, gx=None, **kw: (
+        recs2.append((tx, kw.get("tolerance"), kw.get("speed_scale"))), True)[1]
+    m3.climb_ladder(1000.0, 0.0, get_player_x=lambda: 700.0,
+                    get_player_y=lambda: 400.0)
+    ck(len(recs2) >= 1 and recs2[0][2] in (None, 1.0),
+       "diag_grab=False 时第一段仍是全速", recs2[:1])
+    ck(len(recs2) >= 2 and abs(float(recs2[1][2]) - 0.4) < 1e-6,
+       "diag_grab=False 时最后一段才降到 0.4 点按微调", recs2[1:2])
 
 
 def _test_replan(ck: Check) -> None:

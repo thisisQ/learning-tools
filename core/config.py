@@ -465,7 +465,12 @@ DEFAULTS: dict = {
                   # grab_retry=0：原地重试位置/朝向/时机全一样，实测等于跳两遍同一个坑
                   "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
                   # 到顶后按住 up 的时长（客户端自己抬上台面）+ 验收容差
-                  "top_hold_sec": 0.45, "top_land_sec": 0.45, "top_land_tol": 12.0},
+                  "top_hold_sec": 0.45, "top_land_sec": 0.45, "top_land_tol": 12.0,
+                  # 到顶/脱绳停顿判定 + 斜跳抓绳（diag_grab=False 退回垂直抓绳）
+                  # diag_lead 是视觉口径：过线检测会冲过头 ~12px，而真值需要
+                  # ≈ hang*0.44（L4 悬空 72→32px，x=336 悬空 42→18~30px），故取 45。
+                  "stall_sec": 0.45, "diag_grab": True,
+                  "diag_lead": 45.0, "diag_release_sec": 0.30},
         "tick_hz": 40,
     },
 }
