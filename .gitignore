@@ -1,0 +1,25 @@
+# 调试日志与运行时截图（体积大且含游戏画面）
+logs/
+*.log
+
+# 游戏素材（解包数据，版权归 Nexon）
+assets/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 本地凭据（绝不提交）
+.gh_token
+
+# 上传/网络诊断用的临时脚本，不属于项目本体
+tools/_gh_*.py
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
