@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import random
+import threading
 import time
 from typing import Iterable, List, Optional, Tuple
 
@@ -114,6 +115,14 @@ class InputDriver:
         self.verified = False
         self._ser = None
         self._held: set = set()
+        # 固件回包读线程（2026-12-02）。固件对每条命令都 reply 一行，
+        # 以前从不读：CDC 缓冲堆满后 reply 静默失败，连 `WATCHDOG:released`
+        # 这种「按键被固件松开了」的告警也一起丢掉。
+        self._rd: Optional[threading.Thread] = None
+        self._rd_stop: Optional[threading.Event] = None
+        self._rd_pause: Optional[threading.Event] = None
+        self.watchdog_n = 0        # 固件看门狗触发次数（续命失效才会涨）
+        self.last_msg = ""         # 最后一条固件回包，调试用
         # 暂停闸门（用户 2026-12-02：测试时别动我键盘）。置位后所有按键静默丢弃，
         # 只有 RELEASE 放行 —— 否则暂停那一刻按住的键会一直卡在按下状态。
         self.paused = False
@@ -135,11 +144,80 @@ class InputDriver:
         self.verified = self.ping().startswith("ID:SingleAutoPico")
         if not self.verified:
             self.log("[Pico] %s 未应答固件握手，按键将被拦截" % self.port)
+        # 握手成功后才起读线程：`ping()` 自己要用 readline 抢 ID 回包，
+        # 线程先起会把那一行吃掉，永远握手失败。
+        self._start_reader()
         return self.verified
+
+    # ------------------------------------------------------- 固件回包读线程
+    def _start_reader(self) -> None:
+        self._stop_reader()
+        self._rd_stop = threading.Event()
+        self._rd_pause = threading.Event()
+        t = threading.Thread(target=self._read_loop, name="pico-reader", daemon=True)
+        t.start()
+        self._rd = t
+
+    def _stop_reader(self) -> None:
+        if self._rd_stop is not None:
+            self._rd_stop.set()
+        t = self._rd
+        self._rd = None
+        if t is not None and t.is_alive():
+            t.join(timeout=1.5)
+        self._rd_stop = None
+
+    def _read_loop(self) -> None:
+        """把固件回包读走丢掉，只留意 WATCHDOG。
+
+        用 `in_waiting` 轮询而不是阻塞 `readline()`：readline 会占住串口句柄
+        最长 timeout(0.5s)，和每帧都在写 KD 的 `_send` 抢起来会拖慢按键。
+        轮询每 20ms 一次，单次 `read` 是微秒级，和写几乎不重叠。
+        """
+        buf = b""
+        while self._rd_stop is not None and not self._rd_stop.is_set():
+            if self._rd_pause is not None and self._rd_pause.is_set():
+                buf = b""            # 暂停期间的数据留给 ping()，不缓存
+                time.sleep(0.02)
+                continue
+            ser = self._ser
+            if ser is None:
+                time.sleep(0.05)
+                continue
+            try:
+                n = ser.in_waiting
+                if not n:
+                    time.sleep(0.02)
+                    continue
+                buf += ser.read(n)
+            except Exception:
+                time.sleep(0.05)
+                continue
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                line = raw.decode("utf-8", "ignore").strip()
+                if not line:
+                    continue
+                self.last_msg = line
+                if line.startswith("WATCHDOG"):
+                    self.watchdog_n += 1
+                    self.log("[Pico] 固件看门狗松开了按键（第 %d 次）—— 续命没跟上"
+                             % self.watchdog_n)
+
+    def _pause_reader(self, on: bool) -> None:
+        """停/恢复读线程，给 `ping()` 腾出串口。"""
+        if self._rd_pause is None:
+            return
+        if on:
+            self._rd_pause.set()
+            time.sleep(0.05)         # 让轮询线程走完当前这一拍
+        else:
+            self._rd_pause.clear()
 
     def ping(self) -> str:
         if not self._ser:
             return ""
+        self._pause_reader(True)
         try:
             self._ser.reset_input_buffer()
             self._ser.write(b"ID\n")
@@ -151,10 +229,13 @@ class InputDriver:
                     return line
         except Exception:
             pass
+        finally:
+            self._pause_reader(False)
         return ""
 
     def reconnect(self) -> bool:
         """USB CDC 掉线（供电抖动 / 枚举重建）后原地重开，不用重启程序。"""
+        self._stop_reader()
         if not self.port:
             self.port = auto_detect()
             if not self.port:
@@ -168,6 +249,7 @@ class InputDriver:
         return self._open()
 
     def close(self) -> None:
+        self._stop_reader()
         try:
             self.release_all()
             time.sleep(0.02)

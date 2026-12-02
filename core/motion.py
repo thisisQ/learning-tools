@@ -32,14 +32,14 @@ from typing import Callable, Optional
 _ON_SEC = 0.030
 # 连续多久读不到人物 x 就刹车（秒）
 _LOST_BRAKE_SEC = 0.50
-# 按键心跳：全速段已经按着方向键、人却在原地不动时，每隔这么久补发一次 KD。
-# 起因（2026-12-02 实跑）：走位日志「目标+675 实到+570 差+105 | 2.51s 超时」——
-# 2.5 秒一步没挪。Pico 走串口，KD 只在「方向真正变化」时发一次；那一行丢了
-# （板子忙 / CDC 缓冲抖动）上层完全不知道，`_dir_key` 仍记着「按着」，于是
-# 一直等到超时。重复发 KD 在固件里是幂等置位，没有副作用。
-_HEARTBEAT_SEC = 0.6
-# 位移小于它就当「没动」（世界坐标静止实测抖动 0~3px）
-_HEARTBEAT_EPS = 3.0
+# 按键续命：全速段每隔这么久**无条件**重发一次 KD。
+# 起因（2026-12-02 实测）：Pico 固件 code.py 里 `WATCHDOG = 2.0` —— 2 秒内没收到
+# 任何新命令就 release_all()。原来 KD 只在「方向变化」时发一次，靠「发现 x 不动
+# 才补发」兜底，于是每走 2.1 秒必被固件松手、再等 0.6 秒才发现：1000px 实测
+# 停 4~5 次、每次 0.50~0.70s、间隔约 253px，正是用户说的「走走停停」。
+# 重发 KD 在固件里是幂等置位（keys 是 set，重复 add 无副作用），所以不看位移、
+# 定时续命更简单也更可靠。间隔取看门狗的 1/4 留余量。
+_REFRESH_SEC = 0.45
 
 
 def _now() -> float:
@@ -239,9 +239,9 @@ class MotionController:
         # 条件就永远不成立 —— 人越线了还在按方向键，直到超时（实测差-8 超时）。
         # 05 §4.1 说「一旦到达该线立即返回」，所以按起始侧判，越线也算到。
         side = 0.0
-        # 心跳状态：hb_x = 上一次「确认在动」的 x，hb_t = 那个时刻
-        hb_x: Optional[float] = None
-        hb_t = t0
+        # 按键续命计时：距上一次发 KD 过了多久（见 _REFRESH_SEC）。
+        # 不看位移 —— 固件 2s 看门狗到点就松手，跟人有没有在动无关。
+        refresh_t = t0
 
         def _done(ok: bool, why: str) -> bool:
             """诊断出口：只报告，不改任何决策。
@@ -344,20 +344,18 @@ class MotionController:
                 else:
                     was = self._dir_key
                     self._set_dir(key, intent)
-                    # ---- 按键心跳（见文件头 _HEARTBEAT_SEC 的说明）
-                    # 只在「以为已经按着」的全速段补发；刚按下的那一拍重新计时，
-                    # 给人起步加速留出时间，否则起步那 0.6s 会被当成"没动"。
-                    if was != key or hb_x is None:
-                        hb_x, hb_t = float(x), now
-                    elif abs(float(x) - hb_x) > _HEARTBEAT_EPS:
-                        hb_x, hb_t = float(x), now
-                    elif now - hb_t > _HEARTBEAT_SEC:
+                    # ---- 按键续命（见文件头 _REFRESH_SEC 的说明）
+                    # 方向刚变时刷新计时（那一拍已经发过 KD），之后无条件每
+                    # _REFRESH_SEC 重发一次，压住固件 2s 的看门狗。
+                    if was != key:
+                        refresh_t = now
+                    elif now - refresh_t > _REFRESH_SEC:
                         try:
                             self._down(key)
                             self.stats["rekey"] += 1
                         except Exception as e:
                             self.log("[动作] 重发 %s 失败: %s" % (key, e))
-                        hb_t = now
+                        refresh_t = now
                 time.sleep(period)
         finally:
             if not preserve_direction_on_arrival and self._dir_key:
@@ -602,6 +600,10 @@ class MotionController:
         t0 = _now()
         last_y = self._safe_y(get_player_y)
         last_move = _now()
+        # 爬绳期间这条循环只读 Y、不发任何命令，固件 2s 看门狗会把 up 松开
+        # （表现就是爬到一半滑下来 / 到顶前掉）。抓绳那段 confirm 1.1s 也在
+        # 这个预算里，所以从进函数前就开始计时。
+        refresh_t = _now()
         reached = False
         # 到顶容差（2026-12-02 实测）：这张图的绳爬到平台**底沿**就顶住了 ——
         # 脚底 -36 + 身高 55 → 头顶 -91，已高出台面 -85 六像素，客户端不让继续上。
@@ -616,6 +618,13 @@ class MotionController:
                 if stop_event is not None and stop_event.is_set():
                     self._up("up")
                     return False
+                if _now() - refresh_t > _REFRESH_SEC:
+                    try:
+                        self._down("up")
+                        self.stats["rekey"] += 1
+                    except Exception as e:
+                        self.log("[动作] 重发 up 失败: %s" % e)
+                    refresh_t = _now()
                 y = self._safe_y(get_player_y)
                 if y is not None:
                     if last_y is not None and y < last_y - 1.0:

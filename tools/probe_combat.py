@@ -269,28 +269,31 @@ def _test_walk(ck: Check) -> None:
     m4.release_dir()
     ck(not d.held, "收尾干净", sorted(d.held))
 
-    # 11) 按键心跳：全速段按住方向键、人却不动（串口丢了那一行 KD）要补发。
-    #     2026-12-02 实跑日志「目标+675 实到+570 差+105 | 2.51s 超时」——2.5 秒
-    #     一步没挪，就是 KD 只发了一次且丢了，上层以为一直按着，只能等超时。
+    # 11) 按键续命：全速段按住方向键时，每 _REFRESH_SEC 无条件重发 KD。
+    #     2026-12-02 实测根因是固件 `WATCHDOG=2.0`（2 秒没新命令就 release_all），
+    #     一次 KD 只活 2 秒；原来靠「发现 x 不动才补发」，于是每走 2.1 秒停 0.6 秒。
     d.clear()
     p5 = FakePlayer(d, x=0.0, speed=1500.0)
     m5 = MotionController(d, cfg)
     p5.frozen = True
     m5.walk_to_x(600, p5.x_now, timeout_sec=1.6)
     downs = [e for e in d.events if e[1] == "down" and e[2] == "right"]
-    ck(m5.stats["rekey"] >= 1 and len(downs) >= 2,
-       "人不动时每 0.6s 补发一次 KD（重发 %d 次 / KD 共 %d 条）"
+    ck(m5.stats["rekey"] >= 2 and len(downs) >= 3,
+       "人不动也每 0.45s 续命一次 KD（重发 %d 次 / KD 共 %d 条）"
        % (m5.stats["rekey"], len(downs)), (m5.stats["rekey"], len(downs)))
     p5.frozen = False
 
-    # 12) 正常走动**不许**触发心跳（否则变成每 0.6s 多打一条串口指令）
-    #     末段会切自动点按，点按本来就有 up/down 交替，所以只数心跳计数。
+    # 12) 正常走动**同样**要定时续命 —— 看门狗不看你走没走。
+    #     走 400px @300px/s ≈ 1.33 秒，中途必须补发 ≥2 次（0.45 / 0.90）。
     d.clear()
-    p6 = FakePlayer(d, x=0.0, speed=3000.0)
+    p6 = FakePlayer(d, x=0.0, speed=300.0)
     m6 = MotionController(d, cfg)
-    ok = m6.walk_to_x(400, p6.x_now, timeout_sec=2.0)
-    ck(ok and m6.stats["rekey"] == 0,
-       "正常走动不触发心跳（重发计数必须为 0）", (ok, m6.stats["rekey"]))
+    t6 = time.perf_counter()
+    ok = m6.walk_to_x(400, p6.x_now, timeout_sec=3.0)
+    dt6 = time.perf_counter() - t6
+    ck(ok and m6.stats["rekey"] >= 2,
+       "正常走动也定时续命（%.2f 秒里重发 %d 次）" % (dt6, m6.stats["rekey"]),
+       (ok, round(dt6, 2), m6.stats["rekey"]))
 
     # 13) 用户 2026-12-02「在平台上走动走走停停」：点按减速的门槛从
     #     tolerance*3（54px）收到 fine_px（15px）。距目标 40px 必须全程按住。
