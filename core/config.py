@@ -457,11 +457,13 @@ DEFAULTS: dict = {
         # 平台下跳（05 §4.3）：Down 稳定按住 → Alt → 松 Down → 等下落 ≥40px
         "down_jump": {"hold_down": 0.06, "hold_alt": 0.08, "gap": 0.08,
                       "drop_min": 40, "timeout": 1.2},
-        # 梯绳：对齐 → **起跳**抓绳（本图 8 根绳尾全部悬空 34~72px，站着按上够不着）
+        # 梯绳：对齐（走完等停稳再复核，见 motion._settle_x）→ **起跳**抓绳
+        #       （本图 8 根绳尾全部悬空 34~72px，站着按上够不着）
         #       → 等落定看 Y 是否明显高于起点 → 每 100ms 看 Y 递减 → 顶部翻越
         "climb": {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.03,
                   "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
-                  "grab_retry": 1, "check_sec": 0.1, "climb_timeout": 8.0,
+                  # grab_retry=0：原地重试位置/朝向/时机全一样，实测等于跳两遍同一个坑
+                  "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
                   "top_hop": 0.12},
         "tick_hz": 40,
     },

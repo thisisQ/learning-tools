@@ -81,7 +81,7 @@ class MotionController:
         # `confirm_sec` 是「起跳后等落定的时长」，不是原来的 grab_hold（按上 150ms 就看）。
         self.c_climb = {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.03,
                         "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
-                        "grab_retry": 1, "check_sec": 0.1, "climb_timeout": 8.0,
+                        "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
                         "top_hop": 0.12,
                         # 到顶容差：绳爬到平台底沿就顶住（实测脚底距台面 47~52px），
                         # 只认 target_y+20 会永远够不着，把到顶当脱绳。
@@ -498,11 +498,32 @@ class MotionController:
         _fine_speed = max(1.0, self.walk_speed * float(self.c_walk["duty_scale"])
                           * float(c["align_scale"]))
         _fine_to = max(2.0, _COARSE_ALIGN / _fine_speed * 1.6)
-        return self.walk_to_x(ladder_x, get_player_x,
-                              tolerance=int(c["align_tol"]),
-                              timeout_sec=_fine_to, stop_event=stop_event,
-                              platform_bounds=platform_bounds,
-                              speed_scale=float(c["align_scale"]))
+        _tol = int(c["align_tol"])
+
+        # 走完不算完：松键后还有滑行，视觉网格也要跳一格才反映真实位置。
+        # 所以每一步都是「走 → 等停稳 → 复核」，差得远就再来一次。
+        # 2026-12-02 实测：不复核时从左边过来真值过冲到 690~698（偏 15~23px），
+        # 起跳碰不到绳，抓绳成败纯看运气。
+        for attempt in range(2):
+            self.walk_to_x(ladder_x, get_player_x,
+                           tolerance=_tol,
+                           timeout_sec=_fine_to, stop_event=stop_event,
+                           platform_bounds=platform_bounds,
+                           speed_scale=float(c["align_scale"]))
+            x = self._settle_x(get_player_x)
+            if x is None:
+                return True               # 读不到坐标，交给上层按原有节奏走
+            dx = abs(float(ladder_x) - float(x))
+            if dx <= _tol:
+                self.log("[动作] 对齐停稳 x=%.0f 差 %+.0f（容差 %d）"
+                         % (float(x), float(ladder_x) - float(x), _tol))
+                return True
+            self.log("[动作] 对齐复核 x=%.0f 差 %+.0f > %d，第%d次重来"
+                     % (float(x), float(ladder_x) - float(x), _tol, attempt + 1))
+        # 两轮还差：说明视觉网格就是落不到同一格（16px 量化），
+        # 继续磨只会耗光超时，交给抓绳试一次比原地空转划算。
+        self.log("[动作] 对齐两轮未收敛，仍按当前 x 起跳")
+        return True
 
     def _grab_ladder(self, get_y, y0, stop_event) -> bool:
         """按住上 → 起跳 → 等落定，返回是否抓住绳。
@@ -527,9 +548,20 @@ class MotionController:
         t_end = _now() + float(c.get("confirm_sec", 1.1))
         y_end = y0
         y_min = y0
+        # 这段等待最长 1.1s，期间一条命令都不发；实测「按下 up → 确认」之间
+        # 已经量到 1.67s 的间隔（再把 jump 的 PRESS 算进来还没超），但离固件
+        # 2s 看门狗只剩 0.3s 余量。这里也按 _REFRESH_SEC 续，三处间隔才统一。
+        refresh_t = _now()
         while _now() < t_end:
             if stop_event is not None and stop_event.is_set():
                 break
+            if _now() - refresh_t > _REFRESH_SEC:
+                try:
+                    self._down("up")
+                    self.stats["rekey"] += 1
+                except Exception as e:
+                    self.log("[动作] 重发 up 失败: %s" % e)
+                refresh_t = _now()
             v = self._safe_y(get_y)
             if v is not None:
                 y_end = v
@@ -572,9 +604,12 @@ class MotionController:
         timeout = float(c["climb_timeout"] if timeout_sec is None else timeout_sec)
         self.stats["climb"] += 1
 
-        # 1) 对齐 + 起跳抓绳。抓不住要重试：一次失败就交给 A* 换路代价太大，
-        #    日志里换成 JUMP_UP 绕路后 22 秒走 103px 然后超时。
-        total = 1 + max(0, int(c.get("grab_retry", 1)))
+        # 1) 对齐 + 起跳抓绳。
+        #    2026-12-02 实测：原来的「原地重试」是无效动作 —— 位置、朝向、起跳
+        #    时机全都一样，`_align_probe` 显示同一个视觉格（669）对应真值 667~698，
+        #    两次尝试落在同一片随机区间里，等于同一个坑跳两遍。所以默认不再重试。
+        #    要加「偏移重试 / 小步盲扫」得先看停稳对齐之后真值还散多少，再定。
+        total = 1 + max(0, int(c.get("grab_retry", 0)))
         tries = 0
         grabbed = False
         while tries < total:
@@ -679,6 +714,46 @@ class MotionController:
         except Exception:
             return None
         return None if v is None else float(v)
+
+    @staticmethod
+    def _safe_x(get_x) -> Optional[float]:
+        if get_x is None:
+            return None
+        try:
+            v = get_x()
+        except Exception:
+            return None
+        return None if v is None else float(v)
+
+    def _settle_x(self, get_x, seconds: float = 0.6,
+                  need: int = 5, eps: float = 1.0) -> Optional[float]:
+        """等视觉 x 真正停住，返回停稳后的读数。
+
+        2026-12-02 实测（`tools/_align_probe.py`，6 次对齐到绳 x=675）：
+        `walk_to_x` 一进 align_tol 就松键返回，人还在滑行、视觉网格也没跳到
+        停稳后的那一格。从右往左走来，视觉恒显示 669，真值却在 667~675；
+        从左往右走来同样是 669，真值却是 690~698 —— 惯性过冲最多 23px，
+        远超抓绳需要的几像素，于是抓绳成败纯看运气。
+
+        这里只做一件事：松键后按 40ms 采样，连续 `need` 次变化 ≤ eps 才算停。
+        """
+        t_end = _now() + float(seconds)
+        last = None
+        stable = 0
+        while _now() < t_end:
+            x = self._safe_x(get_x)
+            if x is None:
+                time.sleep(0.02)          # 丢了就继续等，别把 None 当停稳
+                continue
+            if last is not None and abs(x - last) <= eps:
+                stable += 1
+                if stable >= need:
+                    return x
+            else:
+                stable = 0
+            last = x
+            time.sleep(0.04)
+        return last
 
     def close(self) -> None:
         self.stop()

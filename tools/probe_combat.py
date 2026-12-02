@@ -400,8 +400,9 @@ def _test_climb(ck: Check) -> None:
     ck("up" not in d.held, "抓绳失败后 Up 已松开", d.held)
     p.climb_enabled = True
 
-    # 一次没抓住要重试，不能立刻交给 A* 换 JUMP_UP 绕路
-    # （日志里换成绕路后 22 秒走 103px 然后超时）
+    # 重试机制本身还在（默认 grab_retry=0 已关，因为原地重试位置/时机全一样、
+    # 实测等于同一个坑跳两遍）。这里显式开 1，只为验证机制没坏 ——
+    # 将来要做「偏移重试 / 小步盲扫」时就是改这一处。
     cfg2 = make_cfg(climb={"align_tol": 3, "align_scale": 0.4, "grab_lead": 0.01,
                            "jump_tap": 0.01, "confirm_sec": 0.05, "grab_retry": 1,
                            "check_sec": 0.02, "climb_timeout": 2.0, "top_hop": 0.02},
@@ -414,7 +415,7 @@ def _test_climb(ck: Check) -> None:
     ok3 = m3.climb_ladder(0.0, target_y=200.0, get_player_x=p3.x_now,
                           get_player_y=p3.y_now, timeout_sec=2.0)
     ck(not ok3, "两次都没抓住 → 判失败（不许谎报成功）")
-    ck(m3.stats["climb_retry"] == 1, "抓绳失败重试了 1 次",
+    ck(m3.stats["climb_retry"] == 1, "显式开 grab_retry 时重试 1 次（默认已关）",
        m3.stats["climb_retry"])
     ck("up" not in d3.held, "重试也失败后 Up 已松开", d3.held)
     p3.climb_enabled = True
