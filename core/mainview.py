@@ -712,17 +712,30 @@ class MainViewDetector:
         up, down = int(g["reach_y_up"]), int(g["reach_y_down"])
         bx = int(g["behind_x"])
         hgt = up + down
+        # 纵向基准 = **脚底**，不是 pos 里的中心（2026-12-03 改）。
+        #
+        # pos 是人物中心（02 §3.1：cy = feet − char_h/2），而怪物用的是脚底 anchor
+        # （03 §3.2 模板贴外轮廓，bbox 底边即脚底）。两边混用会让整条盒上移半个
+        # 身位：旧口径盒上界 = cy − up = 脚底 − (up + 27.5)，up=82 时就是脚底上方
+        # 109.5px，而 P1/P2 只差 65px → 站在底层时上层的怪整只都在盒里，状态机
+        # 判「能打」，转身朝上挥空（实测日志一秒 12 对「巡逻↔攻击」就是这个）。
+        # 改到脚底后 up/down 的语义变成「脚底上下各 N px」，同层怪差 0、相邻层差
+        # 65 全部落在 40px 之外，和 _SAME_FLOOR_DY=40 的口径自洽。
+        try:
+            feet = py + int(getattr(self.nametag, "char_h", 55)) // 2
+        except Exception:
+            feet = py + 27
         if facing == "right":
-            atk = (px - bx, py - up, rx + bx, hgt)
+            atk = (px - bx, feet - up, rx + bx, hgt)
             # 02 §6.2：身后回身盒 = 「转身之后能打到的区域」，即朝左时的 atk
-            rear = (px - rx, py - up, rx + bx, hgt)
-            front_sk = (px, py - up, self.skirmish, hgt)
-            rear_sk = (px - self.skirmish, py - up, self.skirmish, hgt)
+            rear = (px - rx, feet - up, rx + bx, hgt)
+            front_sk = (px, feet - up, self.skirmish, hgt)
+            rear_sk = (px - self.skirmish, feet - up, self.skirmish, hgt)
         else:
-            atk = (px - rx, py - up, rx + bx, hgt)
-            rear = (px - bx, py - up, rx + bx, hgt)
-            front_sk = (px - self.skirmish, py - up, self.skirmish, hgt)
-            rear_sk = (px, py - up, self.skirmish, hgt)
+            atk = (px - rx, feet - up, rx + bx, hgt)
+            rear = (px - bx, feet - up, rx + bx, hgt)
+            front_sk = (px - self.skirmish, feet - up, self.skirmish, hgt)
+            rear_sk = (px, feet - up, self.skirmish, hgt)
         return AttackBoxes(attack=atk, rear_attack=rear,
                            front_skirmish=front_sk, rear_skirmish=rear_sk)
 

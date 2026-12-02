@@ -279,13 +279,21 @@ class VisionEngine:
             return 0.0
 
     def can_hit(self) -> bool:
-        """走位中断闸门：只读最近一帧的结果，不重算锁敌。"""
+        """走位中断闸门：只读最近一帧的结果，不重算锁敌。
+
+        口径必须和 `WorldState.can_reach()` 一致（前盒 OR 回身盒）。原来只判
+        `is_in_attack_range`，于是「怪落在身后盒」时走位不打断 → 人继续按着方向键
+        朝怪走过去，走到脸上被撞才停（2026-12-03 用户实测）。走位目标是怪的位置，
+        一旦越过怪就必然掉进身后的后盒，这条分支恰恰是贴脸的主因。
+        """
         ws = self.cache.get("ws")
         if ws is None or not getattr(ws, "player_found", False):
             return False
         t = getattr(ws, "target", None)
-        return bool(t is not None and getattr(t, "is_in_attack_range", False)
-                    and getattr(t, "is_fresh_for_attack", False))
+        if t is None or not getattr(t, "is_fresh_for_attack", False):
+            return False
+        return bool(getattr(t, "is_in_attack_range", False)
+                    or getattr(t, "needs_turn", False))
 
     # ------------------------------------------------------------------ 主循环
     def _loop(self) -> None:  # noqa: C901

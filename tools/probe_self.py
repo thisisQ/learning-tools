@@ -472,6 +472,18 @@ def selftest() -> int:
        "§6.2 后盒＝另一朝向的前盒（转身后正好接上，不会漏）",
        (b_r.rear_attack, b_l.attack, b_l.rear_attack, b_r.attack))
 
+    # 6c) 纵向基准＝脚底（2026-12-03 用户实测）。
+    #     pos 是人物**中心**，怪用**脚底** anchor 判框；旧口径盒上界落在脚底上方
+    #     (up+char_h/2)=109px，而 P1/P2 只差 65px → 站在底层时上层的怪整只都在
+    #     盒里，状态机判「能打」朝上挥空（实测一秒 12 对 巡逻↔攻击）。
+    _px, py = 500, 300
+    feet = py + int(det.nametag.char_h) // 2
+    ay0 = b_r.attack[1]
+    ck(ay0 == feet - det.reach_y_up,
+       "§6 攻击盒纵向基准是脚底，不是人物中心", (ay0, feet, det.reach_y_up))
+    ck(feet - 65 < ay0,
+       "§6 相邻层（落差 65）的怪落在攻击盒外，不会被判「能打」", (feet - 65, ay0))
+
     # 7) 真实截图（有就跑，不判失败）
     shot = os.path.join(LOGS, "mobtest.png")
     if os.path.isfile(shot):

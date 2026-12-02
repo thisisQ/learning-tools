@@ -331,12 +331,20 @@ class PlatformPatrolFSM:
 
         每个 tick 只走 sweep_step（默认 150px）就返回状态机，避免一次阻塞几秒，
         把「边与边之间打怪绝对优先」拖掉。
+
+        2026-12-03 两处收口（用户实测「没怪也走到平台尽头再折返」）：
+          · **只有一站**时整段跳过。走到远端后「下一站」还是自己，秒切回来又扫，
+            等于两端无限往返 —— 单平台测战斗时这就是纯噪声，直接回中点驻留。
+          · 多站时**远端到了就看视野**：连续 empty_sec 没怪就直接换站，不走回中心。
+            05 §2.2 的「中部驻留」是防被怪挤下去，没怪时横穿回来纯浪费。
         """
         pid = self.owner.platform_of(ws)
         node = self.owner.platform_node(pid) if pid is not None else None
         x = self.owner.get_player_x()
         if node is None or x is None:
             # 不知道在哪条台 / 坐标解不出：不猜，直接驻留（旧代码在这里把 mid 扔了）
+            return self._begin_dwell()
+        if len(self.stops) == 1:
             return self._begin_dwell()
         mid = 0.5 * (node.x_min + node.x_max)
         # 只在「还没定方向」时算一次远端 —— 每 tick 重算会用当前 x 判左右，
@@ -354,7 +362,11 @@ class PlatformPatrolFSM:
         tx = self._sweep_x if self._sweep_x is not None else mid
         if abs(x - tx) <= self.sweep_tol:
             if self._sweep_leg == 0:
-                self._sweep_leg = 1                     # 远端扫完 → 回中心
+                # 远端扫完：这一侧看过了，没怪就没必要再横穿回中心
+                if self._view_empty_long(ws):
+                    self._advance_stop()
+                    return self.phase
+                self._sweep_leg = 1                     # 有怪 → 回中心（防被挤下去）
                 self._sweep_x = mid
                 if abs(x - mid) <= self.sweep_tol:
                     return self._begin_dwell()
@@ -368,6 +380,20 @@ class PlatformPatrolFSM:
             stop_event=self.owner.stop_event)
         self.phase = PatrolPhase.POSITIONING
         return self.phase
+
+    def _view_empty_long(self, ws: WorldState) -> bool:
+        """视野里是否已经连续 empty_sec 没有新鲜怪（与 _dwelling 的秒切同一套计时）。
+
+        扫屏到远端时用它决定「还要不要走回中心」：空台走回去没有意义。
+        """
+        now = time.perf_counter()
+        if int(getattr(ws, "n_fresh", 0) or 0) > 0:
+            self._empty_since = None
+            return False
+        if self._empty_since is None:
+            self._empty_since = now
+            return False
+        return (now - self._empty_since) >= self.empty_sec
 
     def _begin_dwell(self) -> PatrolPhase:
         self.owner.motion.release_dir()
@@ -383,11 +409,15 @@ class PlatformPatrolFSM:
             if self._empty_since is None:
                 self._empty_since = now
             elif now - self._empty_since >= self.empty_sec:
-                self._advance_stop()
-                return self.phase
+                if len(self.stops) != 1:
+                    self._advance_stop()
+                    return self.phase
+                # 只有一站：没有「下一站」可切，继续原地驻留等怪刷（否则 idx+1 % 1
+                # 立刻回到自己 → OBSERVE → ARRIVED → 又扫一遍，无限往返）
+                self._empty_since = None
         else:
             self._empty_since = None        # 看见怪：空台计时作废
-        if now >= self.dwell_until:
+        if now >= self.dwell_until and len(self.stops) != 1:
             self._advance_stop()
         return self.phase
 
@@ -557,6 +587,10 @@ class CombatFSM:
         # 直到 3s 超时。真正的停止条件是 `interrupt_check`（怪进攻击框就打断），
         # 这个容差只负责「别踩到怪身上」，12 ≈ 大半格，够容忍视觉量化台阶。
         self.approach_tol = int(cb.get("approach_tolerance", 12))
+        # 逼近时停在怪前方多少 px（2026-12-03）。真正的停止条件仍是 interrupt
+        # （怪进攻击盒就打断），这个数只负责「interrupt 晚一拍时别撞到怪身上」。
+        # 60 ≈ 半格多一点，远小于 reach_x=130，不影响正常打断距离。
+        self.approach_stop = float(cb.get("approach_stop", 60.0))
         self.loot_enabled = bool(cb.get("loot_enabled", False))
 
         st = dict(cb.get("stuck") or {})
@@ -581,6 +615,7 @@ class CombatFSM:
         self.anchor: Optional[dict] = None      # {x,y,pid,k}
         self.hold_returns = 0                   # 回位次数（诊断用）
         self._hold_log_t: Dict[str, float] = {}  # 定点静默分支的限流时间戳
+        self._reach_log_t = 0.0                  # 「出框退出」诊断日志的限流时间戳
 
         self.state = BotState.IDLE
         self.state_since = time.perf_counter()
@@ -888,6 +923,39 @@ class CombatFSM:
             interrupt=None, timeout_sec=to, stop_event=self.stop_event)
         self._watch_stuck(ws, want_move=True)
 
+    def _log_no_reach(self, ws: WorldState, t) -> None:
+        """攻击态因「两个盒子里都没有它」退出时说话（2026-12-03）。
+
+        用户实测「空挥」，但日志里只有 `巡逻↔攻击` 的高频进出，分不清是
+        「打死了（正常）」还是「框抖了」。这行把怪锚点相对前盒的溢出量打出来：
+
+          · `溢出 y 大、x 很小` → 相邻层的怪（纵向盒没排干净）
+          · `溢出 x 大、y 很小` → 距离开外了（射程设太大 / 怪被击退）
+          · `观测 0.30s 前` → 已经没有真实观测，纯靠速度外推在补刀
+
+        0.4s 限流：一场混战每秒最多两三行，不会把日志淹掉。
+        """
+        now = time.perf_counter()
+        if now - self._reach_log_t < 0.4:
+            return
+        self._reach_log_t = now
+        a = getattr(t, "anchor", None)
+        if not a or (int(a[0]) == 0 and int(a[1]) == 0):
+            a = getattr(t, "center", (0, 0))
+        ax, ay = float(a[0]), float(a[1])
+        rect = ws.attack_rect
+        if rect:
+            x0, y0, x1, y1 = [float(v) for v in rect]
+            ox = max(x0 - ax, ax - x1, 0.0)
+            oy = max(y0 - ay, ay - y1, 0.0)
+            box = "前盒(%d,%d,%d,%d)" % (x0, y0, x1, y1)
+        else:
+            ox = oy = -1.0
+            box = "无盒"
+        age = now - float(getattr(t, "last_update_ts", now))
+        self.log("[打击] 出框 | 怪锚(%d,%d) %s 溢出 x%.0f y%.0f | 观测%.2fs前 朝%s"
+                 % (ax, ay, box, ox, oy, age, "右" if ws.facing >= 0 else "左"))
+
     def _t_attack(self, ws: WorldState) -> None:
         t = ws.fresh_target()
         if t is None:
@@ -897,6 +965,7 @@ class CombatFSM:
         # attack_box / rear_attack_box 时，`t` 仍然是新鲜的（没过期），只判 `t is None`
         # 会一直对着空气按攻击键 —— 实战表现是「怪已经跑开，人还在原地连挥」。
         if not ws.can_reach():
+            self._log_no_reach(ws, t)
             self.enter(BotState.APPROACHING if self._should_approach(ws)
                        else BotState.PATROLLING)
             return
@@ -933,8 +1002,14 @@ class CombatFSM:
         # 画面 px → 世界 px：运行环境固定 100% 缩放（用户 2026-12-03 定），抓屏像素
         # 与世界坐标 1:1，所以「人物的世界 x + 怪在画面上的水平差」就是怪的世界 x。
         # **绝不能把 center[0] 直接当世界 x** —— 两者差一整个相机偏移，方向都会反。
-        target_wx = (float(ws.world_pos[0])
-                     + (float(center[0]) - float(ws.player_xy[0])))
+        mob_wx = (float(ws.world_pos[0])
+                  + (float(center[0]) - float(ws.player_xy[0])))
+        # 别瞄准怪中心（2026-12-03）。原来直接瞄 center，停止只靠 interrupt；检测是
+        # 异步的（实测 ~12fps / 80ms 一帧），相向而行一帧就差 20~40px，interrupt 晚
+        # 一拍就是「走到怪脸上被撞才打」。留一个 approach_stop 的空档，自己停在刀光
+        # 边缘，怪再挪一拍也已经进盒。
+        sign = 1.0 if float(center[0]) >= float(ws.player_xy[0]) else -1.0
+        target_wx = mob_wx - sign * float(self.approach_stop)
         ok = self.motion.walk_to_x(
             target_wx, self.get_player_x,
             tolerance=self.approach_tol,

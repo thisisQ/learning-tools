@@ -470,6 +470,21 @@ def _test_states(ck: Check) -> None:
        "人物在屏幕左侧（x0 < w）也照样按宽高算，不做猜测")
     ck(to_rect(None) is None, "None 透传不炸")
 
+    # 0b) can_hit 与 ws.can_reach 同口径（2026-12-03）。
+    #     原来 can_hit 只判 is_in_attack_range，怪掉进**身后盒**时不打断走位 →
+    #     人一路按着方向键朝怪走，走到脸上被撞才停（用户实测「贴脸才打」）。
+    #     can_hit 只读 self.cache，用一个只有 cache 的壳就能测。
+    from core.engine import VisionEngine
+    shell = SimpleNamespace(cache={})
+    ck(VisionEngine.can_hit(shell) is False, "can_hit：没有快照 → False")
+    shell.cache["ws"] = WorldState(player_found=True, target=_tgt(
+        is_in_attack_range=False, needs_turn=True, distance=200, center=(600, 400)))
+    ck(VisionEngine.can_hit(shell) is True,
+       "can_hit：怪只在身后盒（needs_turn）也算能打，必须打断走位")
+    shell.cache["ws"] = WorldState(player_found=True, target=_tgt(
+        is_in_attack_range=False, needs_turn=False, distance=600, center=(900, 400)))
+    ck(VisionEngine.can_hit(shell) is False, "can_hit：两个盒都不在 → 不打断（继续靠近）")
+
     # 前台自检（用户 2026-12-02 实跑根因：点完 HUD 按钮，前台留在 HUD 上，
     # Pico 的 HID 按键全被 HUD 吃掉 —— 抓屏照常、坐标照读，角色一步不动）。
     # 这里只验「只报不停」：没填 hwnd 不许误报，填了且不符要留日志但不阻断。
@@ -583,7 +598,10 @@ def _test_states(ck: Check) -> None:
     ck(fsmA.state is BotState.APPROACHING,
        "同层框外怪 → APPROACHING（修之前这条分支永远进不来）", fsmA.state)
     fsmA.tick()
-    ck(plA.x_now() > 350, "怪在画面右侧 → 往右走（世界 x 100 → %.0f）" % plA.x_now())
+    expA = 100.0 + 300.0 - fsmA.approach_stop       # 世界x + 画面差 − 停在怪前方
+    ck(abs(plA.x_now() - expA) < 40,
+       "怪在画面右侧 → 往右走到「怪前方 approach_stop」(实到%.0f 期望%.0f)"
+       % (plA.x_now(), expA))
 
     fsmB, boxB, _dB, plB = _mk_fsm()
     fsmB.pos_getter = lambda: (plB.x_now(), plB.y_now())
@@ -595,7 +613,10 @@ def _test_states(ck: Check) -> None:
                             player_found=True)
     fsmB.tick()
     fsmB.tick()
-    ck(plB.x_now() < -150, "怪在画面左侧 → 往左走（世界 x 100 → %.0f）" % plB.x_now())
+    expB = 100.0 - 300.0 + fsmB.approach_stop
+    ck(abs(plB.x_now() - expB) < 40,
+       "怪在画面左侧 → 往左走到「怪前方 approach_stop」(实到%.0f 期望%.0f)"
+       % (plB.x_now(), expB))
 
     # 10) 怪走出攻击框要立刻退出，不许对着空气连挥
     fsmC, boxC, dC, _pC = _mk_fsm()
@@ -1076,8 +1097,10 @@ def _test_patrol(ck: Check) -> None:
 
     fsm, box, d, p = _mk_fsm(topo=tg,
                              patrol={"verify_sec": [0.02, 0.03], "empty_sec": 0.02,
-                                     "dwell_max": 0.03, "platforms": [top.id]})
-    fsm.patrol.stops = [top.id]
+                                     "dwell_max": 0.03, "platforms": [top.id, bottom.id]})
+    # 两站：单站时代码刻意「不换站」（没有下一站可切，2026-12-03），
+    # 这条测的是换站逻辑本身，所以给它一个真正的下一站。
+    fsm.patrol.stops = [top.id, bottom.id]
     fsm.patrol.cur = bottom.id
     fsm.patrol._last_edge = PlatformEdge(from_id=bottom.id, to_id=top.id,
                                         action="CLIMB_UP", cost=2.0,
@@ -1138,7 +1161,9 @@ def _test_sweep_dwell(ck: Check) -> None:
     pid = pg.platforms[0].id
 
     def new_fsm(**patrol):
-        p2 = {"platforms": [pid], "sweep_min_w": 320.0, "sweep_edge": 40.0,
+        # 两站：扫屏只在「还有下一站」时才跑。单站走的是另一条路（2026-12-03 定，
+        # 见下面第 5 段断言）—— 走到远端后下一站还是自己，秒切回来又扫，纯往返。
+        p2 = {"platforms": [pid, pid + 1], "sweep_min_w": 320.0, "sweep_edge": 40.0,
               "sweep_tol": 18.0, "sweep_step": 150.0, "empty_sec": 0.02, "dwell_max": 0.05}
         p2.update(patrol)
         return _mk_fsm(topo=tg, patrol=p2)
@@ -1201,6 +1226,40 @@ def _test_sweep_dwell(ck: Check) -> None:
     fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
     ck(fsm.patrol._sweep_x is not None and abs(fsm.patrol._sweep_x) < 1.0,
        "窄台不扫远端，_sweep_x 直接指向中心", fsm.patrol._sweep_x)
+
+    # ---- 5. 只有一站：不扫屏、空台也不换站（2026-12-03 用户实测）
+    #    「测试就一个平台，没怪了还走到尽头再折返」。根因是 idx+1 % 1 恒回自己。
+    fsm, _box, _d, p = new_fsm(platforms=[pid])
+    fsm.pos_getter = lambda pp=p: (pp.x_now(), pp.y_now())
+    p.x = -420.0
+    fsm.patrol.cur = pid
+    fsm.patrol.phase = PatrolPhase.ARRIVED
+    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))   # ARRIVED→站位
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+    ck(ph is PatrolPhase.DWELLING and abs(p.x + 420.0) < 1.0,
+       "只有一站：不扫屏，进站位当拍就驻留、人一步没动", (ph, p.x))
+    idx0 = fsm.patrol.idx
+    time.sleep(0.05)
+    fsm.patrol.dwell_until = time.perf_counter() - 1.0        # 超时也到了
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+    ck(ph is PatrolPhase.DWELLING and fsm.patrol.idx == idx0,
+       "只有一站：空台/超时都不换站（否则秒切回自己 → 又扫一遍）",
+       (ph, fsm.patrol.idx))
+
+    # ---- 6. 多站 + 远端没怪：不横穿回中心，直接换站
+    fsm, _box, _d, p = new_fsm()
+    fsm.pos_getter = lambda pp=p: (pp.x_now(), pp.y_now())
+    p.x = -420.0
+    fsm.patrol.cur = pid
+    fsm.patrol.phase = PatrolPhase.ARRIVED
+    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+    fsm.patrol._empty_since = time.perf_counter() - 1.0       # 假装已经空了 1s
+    for _ in range(80):
+        if fsm.patrol.phase is not PatrolPhase.POSITIONING:
+            break
+        fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+    ck(fsm.patrol.idx == 1, "远端空台 → 直接换站", fsm.patrol.idx)
+    ck(abs(p.x) > 200.0, "远端空台 → 不横穿回中心（人留在远端侧）", p.x)
 
 
 # --------------------------------------------------------------------------- 入口

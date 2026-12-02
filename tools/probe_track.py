@@ -105,14 +105,19 @@ def selftest() -> int:
        "%.3fs" % t.time_since_update_sec)
 
     # ---------------------------------------------------------------- 4 新鲜度
-    print("\n[4] 攻击新鲜度硬门控（§6）：500ms 没真实命中就不许打")
     tr = MobTracker(cfg)
+    ma = float(tr.max_age)
+    # 03 §6.2 的文档值是 0.50s；2026-12-03 因为「死怪外推还在补刀」压到 0.30
+    # （config.mot.attack_max_age）。断言按 tr.max_age 现算，改参数不用再改测试。
+    print("\n[4] 攻击新鲜度硬门控（§6）：%.2fs 没真实命中就不许打" % ma)
     tr.step([det(210100, "绿水灵", 600, 300)], ts=0.0)
-    tr.step([], ts=0.20, full_scan=False)
+    tr.step([], ts=ma * 0.6, full_scan=False)
     t = tr.tracks[0]
-    ck(t.is_fresh_for_attack(now=0.20), "0.20s 还可打")
-    ck(t.is_fresh_for_attack(now=0.40), "0.40s 还可打（未超 0.50）")
-    ck(not t.is_fresh_for_attack(now=t.last_update_ts + 0.51), "0.51s 判过期")
+    ck(t.is_fresh_for_attack(now=ma * 0.6), "%.2fs 还可打" % (ma * 0.6))
+    ck(t.is_fresh_for_attack(now=ma * 0.95), "%.2fs 还可打（未超 %.2fs）"
+       % (ma * 0.95, ma))
+    ck(not t.is_fresh_for_attack(now=t.last_update_ts + ma + 0.01),
+       "%.2fs 判过期" % (ma + 0.01))
     ck(not is_fresh_attack_observation(t, now=t.last_update_ts + 0.9), "0.90s 判过期")
 
     # ---------------------------------------------------------------- 5 回收
