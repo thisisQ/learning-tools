@@ -1,0 +1,579 @@
+# -*- coding: utf-8 -*-
+"""00 §3 双线程引擎：视觉产快照 / 战斗只消费（05 §8.1）。
+
+这个文件存在的原因
+------------------
+同一套双线程必须同时给两个入口用：
+
+    tools/probe_combat.py --live   命令行实跑
+    ui/hud.py                      控制台里点「接管战斗」
+
+以前这两段只能各写一遍，而 05 §8.1 这几条是踩了很多坑才对的：
+
+* `pos_getter` 必须给**视觉线程实时写的坐标**，读 tick 快照会一路走到超时；
+* `attack_box` 是 xywh，`attack_rect` 要四角，混用不报错但锁敌恒空；
+* 锁敌（tracker.pick_target）有状态，只能在视觉线程算，战斗线程只读；
+* 人物坐标没有就返 None，**绝不回落画面中心**。
+
+抽到这里以后两个入口共用一份实现，改一处两边都生效。
+
+两个类
+------
+`VisionEngine`   抓屏 → 02 人物 → 01 小地图/世界坐标 → 03 怪物追踪 → 04 锁敌 → 快照
+`CombatEngine`   VisionEngine + MotionController + CombatFSM，提供 start/tick/stop
+
+线程边界
+--------
+视觉线程**只写** `cache`（一个 dict）和几个引用型成员；战斗线程**只读**。
+`switch_map()` 用 RLock 保护，因为 GUI 主线程也可能调它。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Dict, Optional, Tuple
+
+from .combat import CombatFSM, WorldState, to_rect
+from .config import get as _cfg_get
+from .motion import MotionController
+
+# 首帧等待：全库怪物扫描 470ms + 模型加载，6 秒没结果基本就是窗口不对
+READY_TIMEOUT = 6.0
+
+
+class NoopDriver:
+    """只记录不按键的驱动（--live 不带 --send、GUI 未接管时用）。"""
+
+    def __init__(self) -> None:
+        self.events = []
+        self.held = set()
+
+    def key_down(self, k: str) -> None:
+        self.held.add(k)
+        self.events.append(("down", k))
+
+    def key_up(self, k: str) -> None:
+        self.held.discard(k)
+        self.events.append(("up", k))
+
+    def tap(self, k: str, hold: float = 0.05) -> None:
+        self.events.append(("tap", k))
+
+    def release_all(self) -> None:
+        self.held.clear()
+
+    def close(self) -> None:
+        pass
+
+    @property
+    def ready(self) -> bool:
+        return True
+
+
+class VisionEngine:
+    """视觉线程。所有识别结果通过 `cache` 暴露，战斗线程与 GUI 都只读。"""
+
+    def __init__(self, cfg: dict, hw: int, mapid: int = 0, driver=None,
+                 log=print, resolver=None):
+        self.cfg = cfg if cfg is not None else _cfg_get()
+        self.hw = int(hw or 0)
+        self.mapid0 = int(mapid or 0)
+        self.driver = driver
+        self.log = log
+        self.resolver = resolver          # 可选：B4 地图识别，给了就自动换图
+
+        # 组件（build 后可用）
+        self.cap = None
+        self.mv = None
+        self.matcher = None
+        self.worker = None
+        self.tracker = None
+        self.mm = None
+        self.md = None
+        self.wc = None
+        self.pg = None
+        self.topo = None
+
+        # 快照与状态
+        self.cache: Dict[str, object] = {"ws": None, "pos": None, "res": None,
+                                         "wpos": None, "fps": 0.0}
+        self.stop_ev = threading.Event()
+        self.active: Dict[str, object] = {"ids": None}
+        # 本图会刷的怪种（来自地图数据 life，只读 id）。None = 地图还没认出/数据没有。
+        # 扫描范围恒等于它，不再做二次收缩：本图通常只有几只到十几只，
+        # 再多缩一层只省几毫秒，却会因为"这帧没看见"而永久漏掉一个怪种。
+        self.map_mobs: Optional[set] = None
+        self._mob_logged = False        # 「本图怪种」那条日志每次换图只打一次
+        self.frame = None                 # 最新原始帧（GUI 拿去标注）
+        self.mm_result = None
+        self.mapid: Optional[int] = None
+        self._th: Optional[threading.Thread] = None
+        self._lock = threading.RLock()
+        self._built = False
+
+    # ------------------------------------------------------------------ 构建
+    def switch_map(self, mid: int, why: str = "") -> bool:
+        """01 §地图切换重置：换图必须清缓存重载，否则旧图窗口尺寸污染新图。"""
+        with self._lock:
+            try:
+                from .mapdata import load as load_map
+                from .platformgraph import PlatformGraph
+                from .topology import TopologyGraph
+                from .worldcoord import WorldCoord
+
+                m = load_map(int(mid))
+                if m is None:
+                    self.log("[图] 地图 %d 数据缺失，世界坐标停用" % mid)
+                    self.md = self.wc = self.pg = self.topo = None
+                    self.mapid = None
+                    self.map_mobs = None
+                    return False
+                pg = PlatformGraph(m, self.cfg)
+                wc = WorldCoord(m, self.cfg)
+                topo = TopologyGraph(pg, self.cfg) if self.need_topo else None
+                self.md, self.wc, self.pg, self.topo = m, wc, pg, topo
+                self.mapid = int(mid)
+                # 本图怪种：地图数据 life 里 type=="m" 的 id（坐标逐个丢弃）
+                self.map_mobs = set(m.mob_ids()) or None
+                if self.mm is not None:
+                    self.mm.reset()
+                # 03 §8.2：切图前提交、切图后才有结果的检测批次必须丢；
+                # 01 §地图切换重置：旧图轨迹（坐标属于旧画面）也一并清掉
+                if self.worker is not None:
+                    self.worker.invalidate(why)
+                if self.tracker is not None:
+                    self.tracker.reset()
+                self.active["ids"] = None
+                self._mob_logged = False
+                # 01 §7.1：换图后比例尺变了，运动学模型要重新对齐
+                if self.motion is not None and getattr(wc, "motion", None) is not None:
+                    self.motion.dir_hook = wc.motion.set_direction
+                if topo is not None:
+                    st = topo.stats()
+                    self.log("[图] %s 载入 %d %s：世界 %dx%d 平台 %d 边 %d 怪种 %d"
+                             % (why, mid, m.name, int(m.world_w), int(m.world_h),
+                                st["platforms"], st["edges"], len(self.map_mobs or ())))
+                else:
+                    self.log("[图] %s 载入 %d %s：世界 %dx%d 平台 %d 怪种 %d"
+                             % (why, mid, m.name, int(m.world_w), int(m.world_h),
+                                len(pg.platforms), len(self.map_mobs or ())))
+                return True
+            except Exception as e:
+                self.log("[图] %d 载入失败（%s）" % (mid, e))
+                self.md = self.wc = self.pg = self.topo = None
+                self.mapid = None
+                self.map_mobs = None
+                return False
+
+    # 由 CombatEngine 在 build 时置 True（战斗需要拓扑，纯视觉不需要）
+    need_topo = True
+    motion = None
+
+    def build(self) -> bool:
+        """建全部组件。失败返回 False（窗口不存在 / 抓屏不可用）。"""
+        if self._built:
+            return True
+        from .capture import ScreenCapture
+        from .detectworker import DetectWorker
+        from .mainview import MainViewDetector
+        from .matcher import Matcher
+        from .minimap import MinimapTracker
+        from .tracker import MobTracker
+
+        crop = (self.cfg.get("capture") or {}).get("crop")
+        self.cap = ScreenCapture(self.hw, crop=tuple(crop) if crop else None)
+        self.mv = MainViewDetector(self.cfg)
+        self.matcher = Matcher(self.cfg)
+        self.worker = DetectWorker(self.matcher)
+        self.tracker = MobTracker(self.cfg.get("mot", {}))
+        self.mm = MinimapTracker(self.cfg)
+        self.log("[启] 人物 %s" % self.mv.info())
+
+        if self.mapid0:
+            self.switch_map(self.mapid0, "指定")
+        self._built = True
+        return True
+
+    # ------------------------------------------------------------------ 线程
+    def start(self) -> bool:
+        if not self._built and not self.build():
+            return False
+        if self._th is not None and self._th.is_alive():
+            return True
+        self.stop_ev.clear()
+        self._th = threading.Thread(target=self._loop, daemon=True, name="vision")
+        self._th.start()
+        return True
+
+    def wait_ready(self, timeout: float = READY_TIMEOUT) -> bool:
+        t0 = time.perf_counter()
+        while self.cache["ws"] is None and time.perf_counter() - t0 < timeout:
+            if self._th is None or not self._th.is_alive():
+                break
+            time.sleep(0.05)
+        return self.cache["ws"] is not None
+
+    def stop(self) -> None:
+        with self._lock:
+            self.stop_ev.set()
+        if self._th is not None:
+            self._th.join(timeout=2.0)
+            self._th = None
+        try:
+            if self.worker is not None:
+                self.worker.stop()
+        except Exception:
+            pass
+        try:
+            if self.cap is not None:
+                self.cap.close()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ 只读接口
+    def snapshot(self):
+        return self.cache.get("ws")
+
+    def pos(self) -> Optional[Tuple[float, float]]:
+        """走位用的世界坐标。没有就是 None —— 绝不回落画面坐标。"""
+        return self.cache.get("pos")
+
+    def result(self):
+        return self.cache.get("res")
+
+    def wpos(self):
+        return self.cache.get("wpos")
+
+    def fps(self) -> float:
+        try:
+            return float(self.cache.get("fps") or 0.0)
+        except Exception:
+            return 0.0
+
+    def can_hit(self) -> bool:
+        """走位中断闸门：只读最近一帧的结果，不重算锁敌。"""
+        ws = self.cache.get("ws")
+        if ws is None or not getattr(ws, "player_found", False):
+            return False
+        t = getattr(ws, "target", None)
+        return bool(t is not None and getattr(t, "is_in_attack_range", False)
+                    and getattr(t, "is_fresh_for_attack", False))
+
+    # ------------------------------------------------------------------ 主循环
+    def _loop(self) -> None:  # noqa: C901
+        cnt = 0
+        t_fps = time.perf_counter()
+        while not self.stop_ev.is_set():
+            frame = self.cap.grab()
+            if frame is None:
+                time.sleep(0.05)
+                continue
+            t = time.perf_counter()
+            try:
+                res = self.mv.detect(frame, now=t)
+            except Exception as e:
+                self.log("[视] 人物识别异常: %s" % e)
+                time.sleep(0.05)
+                continue
+            if getattr(self.mv, "last_reload", ""):
+                self.log("[模] " + self.mv.last_reload)
+                self.mv.last_reload = ""
+
+            mmres = None
+            wpos = None
+            try:
+                mmres = self.mm.update(frame, now=t) if self.mm is not None else None
+            except Exception as e:
+                self.log("[视] 小地图异常: %s" % e)
+
+            # ---- B4 地图识别（可选）：OCR 在自己线程里跑，这里只提交
+            if self.resolver is not None:
+                try:
+                    self.resolver.submit(frame, (mmres.inner_box if mmres else None), now=t)
+                except Exception as e:
+                    self.log("[图] 提交异常: %s" % e)
+                rid = self.resolver.mapid
+                if rid is not None and rid != self.mapid:
+                    self.switch_map(rid, "OCR 识别")
+
+            # ---- 01 §5~§7：视口 → 卷轴逆解 → 世界坐标 → 运动学 → 拓扑吸附
+            wc = self.wc
+            if wc is not None and mmres is not None:
+                try:
+                    wpos = wc.solve(mmres, frame=frame, now=t)
+                except Exception as e:
+                    self.log("[视] 世界坐标异常: %s" % e)
+            self.cache["wpos"] = wpos
+            self.cache["res"] = res
+            self.mm_result = mmres
+            # confident=False 时给 None：混用坐标不会报错，只会朝错误方向走到墙边
+            self.cache["pos"] = ((wpos.x, wpos.y)
+                                if (wpos is not None and getattr(wpos, "confident", False))
+                                else None)
+
+            # ---- 03 怪物：只扫本图会刷的怪种
+            # 地图没认出来（刚登录/刚切图）就没有名单可用，这一小段不扫怪，
+            # 等 OCR 认定后下一帧自动开始——比先扫全库再切换干净。
+            try:
+                if self.mapid is None:
+                    pass
+                else:
+                    ids = self.map_mobs        # None = 本图数据里没有 life，退回全库
+                    self.active["ids"] = ids
+                    self.worker.submit(frame, t, mob_ids=ids)
+                    dr = self.worker.poll()
+                    if dr is not None and not dr.error:
+                        self.tracker.step(dr.detections, ts=dr.ts,
+                                          full_scan=(ids is None))
+                        if not self._mob_logged and dr.detections:
+                            self._mob_logged = True
+                            n_have = len((ids or ()) & {tp.mob_id for tp in self.matcher.templates})
+                            self.log("[怪] 本图 %d 种%s → 命中 %d 只 / %s"
+                                     % (len(ids or ()),
+                                        ("（有模板 %d）" % n_have) if ids else "（无怪种数据，扫全库）",
+                                        len(dr.detections),
+                                        "%.0fms" % dr.total_ms))
+            except Exception as e:
+                self.log("[视] 怪物检测异常: %s" % e)
+
+            # ---- 锁敌：有状态，只在视觉线程算
+            tgt = None
+            try:
+                if self.tracker.tracks:
+                    tgt = self.tracker.pick_target(
+                        player_pos=res.player_pos,
+                        facing=1 if res.facing_direction == "right" else -1,
+                        attack_rect=to_rect(res.attack_box),
+                        rear_rect=to_rect(res.rear_attack_box), now=t)
+            except Exception as e:
+                self.log("[视] 锁敌异常: %s" % e)
+
+            # 空台秒切要的「本帧有几只新鲜怪」。只数 tracker 里的新鲜轨迹，
+            # 不做平台归属换算（那要画面px:世界px 比例，全项目没标定过）——
+            # 用户 2026-12-02 的原话就是「屏幕里没怪就走」，视野内计数足够。
+            try:
+                n_fresh = len(self.tracker.fresh_tracks(now=t))
+            except Exception:
+                n_fresh = 0
+
+            self.cache["ws"] = WorldState(
+                now=t, player_xy=res.player_pos, n_fresh=n_fresh,
+                world_pos=((wpos.x, wpos.y) if (wpos is not None and getattr(wpos, "confident", False)) else None),
+                platform_id=(wpos.platform_id if wpos is not None else None),
+                player_found=res.player_found,
+                facing=1 if res.facing_direction == "right" else -1,
+                attack_rect=to_rect(res.attack_box), target=tgt)
+            self.frame = frame
+
+            cnt += 1
+            if t - t_fps >= 1.0:
+                self.cache["fps"] = cnt / max(1e-3, t - t_fps)
+                cnt, t_fps = 0, t
+
+
+class CombatEngine:
+    """视觉 + 动作 + 战斗状态机。`start()` 之后靠主循环反复 `tick()` 推进。"""
+
+    def __init__(self, cfg: dict, hw: int, mapid: int = 0, send: bool = False,
+                 log=print, resolver=None, driver=None):
+        self.cfg = cfg if cfg is not None else _cfg_get()
+        self.hw = int(hw or 0)
+        self.mapid = int(mapid or 0)
+        self.send = bool(send)
+        self.log = log
+        self.resolver = resolver
+        self._driver_in = driver
+        self.driver = None
+        self.vision: Optional[VisionEngine] = None
+        self.motion: Optional[MotionController] = None
+        self.fsm: Optional[CombatFSM] = None
+        self._built = False
+        self._started = False
+        self.stops = None
+
+    # ------------------------------------------------------------------ 构建
+    def _make_driver(self):
+        if self._driver_in is not None:
+            return self._driver_in
+        if not self.send:
+            self.log("只读演练：不按任何键（要真按键加 --send）")
+            return NoopDriver()
+        from .input_driver import InputDriver
+        d = InputDriver(port=(self.cfg["input"] or {}).get("port", ""),
+                        baudrate=(self.cfg["input"] or {}).get("baudrate", 115200),
+                        timeout=(self.cfg["input"] or {}).get("timeout", 0.5),
+                        random_delay_ms=(self.cfg["input"] or {}).get("random_delay_ms", 8),
+                        log=self.log)
+        if not getattr(d, "ready", False):
+            self.log("Pico 未就绪（没插板子 / 固件没握手），--send 无法工作")
+            try:
+                d.close()
+            except Exception:
+                pass
+            return None
+        self.log("Pico 就绪：%s" % getattr(d, "port", "?"))
+        return d
+
+    def build(self) -> bool:
+        if self._built:
+            return True
+        self.driver = self._make_driver()
+        if self.driver is None:
+            return False
+        v = VisionEngine(self.cfg, self.hw, self.mapid, driver=self.driver,
+                         log=self.log, resolver=self.resolver)
+        v.need_topo = True
+        m = MotionController(self.driver, self.cfg, log=self.log)
+        v.motion = m
+        if not v.build():
+            return False
+        if v.wc is not None and getattr(v.wc, "motion", None) is not None:
+            m.dir_hook = v.wc.motion.set_direction
+        self.vision, self.motion = v, m
+        self.fsm = CombatFSM(self.driver, m, v.topo, self.cfg, log=self.log,
+                             snapshot=v.snapshot,
+                             pos_getter=v.pos,
+                             interrupt_check=v.can_hit,
+                             lock_facing=(lambda d, s=0.45: v.mv.lock_facing_during_attack(d, s)),
+                             stop_event=v.stop_ev, hwnd=self.hw)
+        self._built = True
+        return True
+
+    def _wait_mapid(self, timeout: float = 3.0) -> bool:
+        """等地图认出来再生成战斗计划。
+
+        用户 2026-12-02：定点桩位按 mapid 存盘，而 `wait_ready()` 只等「第一帧
+        WorldState」—— 那一拍 OCR 通常还没出结果，`plan_fn` 拿着 mapid=0 去读
+        桩位，读到的就是空，于是守桩退化成原地炮台（现象：完全不走）。
+        """
+        v = self.vision
+        if v is None or getattr(v, "mapid", 0) is not None:
+            return True
+        t0 = time.perf_counter()
+        while getattr(v, "mapid", 0) is None:
+            if time.perf_counter() - t0 > timeout:
+                self.log("[启] %.1fs 没认出地图：桩位/平台序列按空处理" % timeout)
+                return False
+            time.sleep(0.05)
+        self.log("[启] 地图 %s（%.2fs）" % (v.mapid, time.perf_counter() - t0))
+        return True
+
+    # ------------------------------------------------------------------ 生命周期
+    def start(self, stops: Optional[list] = None, wait: bool = True,
+              mode: Optional[str] = None, anchor: Optional[dict] = None,
+              plan_fn=None) -> bool:
+        """起视觉 + 战斗。
+
+        `plan_fn(vision) -> (stops, anchor)`：**视觉就绪之后**才调用，用来生成
+        依赖地图的战斗计划（全图平台序列、按 mapid 存的定点桩位）。启动瞬间
+        地图还没识别出来，所以这两件事只能等 ready。
+        """
+        if not self.build():
+            return False
+        self.stops = stops
+        if not self.vision.start():
+            return False
+        if wait and not self.vision.wait_ready():
+            self.log("视觉线程 %.0f 秒没出结果：窗口最小化 / 被遮挡 / 人物模板找不到"
+                     % READY_TIMEOUT)
+            self.stop()
+            return False
+        if plan_fn is not None:
+            self._wait_mapid()          # 桩位/平台序列都按 mapid 取，等认图
+            try:
+                stops, anchor = plan_fn(self.vision)
+            except Exception as e:
+                self.log("战斗计划生成失败：%s" % e)
+                self.stop()
+                return False
+            self.stops = stops
+        self.fsm.start(list(stops) if stops else None, mode=mode, anchor=anchor)
+        if (not stops and self.fsm.mode not in ("hold", "full")
+                and self.vision.topo is not None):
+            # 05 §5 的路线是"指定的"：没有目标平台，_observe 会永远停在原位
+            self.log("提示：没指定巡逻平台（--stops 24,17），只会原地站桩打怪，不会换层。")
+        self._started = True
+        return True
+
+    def tick(self) -> None:
+        if self.fsm is None:
+            return
+        # 拓扑是「认图之后」才建出来的，而 FSM 在 build() 那一拍拿到的是 None
+        # （启动瞬间还没认图）。不回填的后果：platform_of / goto_platform /
+        # 平台巡逻 / 脱困二级全部永久失效 —— 实测 2026-12-02 定点走不到桩位。
+        # 换图时 vision.topo 会指向新图，这里 `is not` 比较顺带把换图也处理了。
+        v = self.vision
+        if v is not None and self.fsm.topo is not v.topo and self.fsm.set_topo(v.topo):
+            self.log("[拓扑] 接管本图：平台 %d 个 / 边 %d 条 / 梯绳 %d 条"
+                     % (len(v.topo.pg.platforms), len(v.topo.edges),
+                        len(v.topo.pg.ladders)))
+        self.fsm.tick()
+
+    def replan(self, stops: Optional[list] = None, mode: Optional[str] = None,
+               anchor: Optional[dict] = None) -> bool:
+        """运行中改战斗计划（用户 2026-12-02：改模式/桩位不用重启程序）。
+
+        只投递，不阻塞：战斗线程下一拍应用。未 start 过返回 False，界面据此
+        提示「已保存，启动时生效」，不假装已经生效。
+        """
+        if not self._started or self.fsm is None:
+            return False
+        if stops is not None:
+            self.stops = list(stops)
+        self.fsm.request_replan(stops=stops, mode=mode, anchor=anchor)
+        return True
+
+    def stop(self) -> None:
+        try:
+            if self.fsm is not None:
+                self.fsm.stop()
+        except Exception:
+            pass
+        try:
+            if self.motion is not None:
+                self.motion.close()
+        except Exception:
+            pass
+        if self.vision is not None:
+            self.vision.stop()
+        try:
+            if self.driver is not None and self.driver is not self._driver_in:
+                self.driver.close()
+        except Exception:
+            pass
+        self._started = False
+
+    # ------------------------------------------------------------------ 查询
+    @property
+    def topo(self):
+        return self.vision.topo if self.vision is not None else None
+
+    @property
+    def md(self):
+        return self.vision.md if self.vision is not None else None
+
+    @property
+    def cache(self):
+        return self.vision.cache if self.vision is not None else {}
+
+    # ------------------------------------------------------------------ 换图
+    def travel_to(self, dst_map: int, max_legs: Optional[int] = None):
+        """04 §6 步骤 2~4：走到 `dst_map`。返回 `TravelResult`（.ok / .reason）。
+
+        只有 `start()` 之后才可用 —— 图内导航要 `fsm`，切图确认要 `vision.mapid`。
+        """
+        from .travel import Traveler
+
+        if self.vision is None or self.fsm is None:
+            raise RuntimeError("travel_to 需要先 start()")
+        tr = Traveler(self.cfg, fsm=self.fsm, vision=self.vision, log=self.log)
+        return tr.travel(int(dst_map), max_legs=max_legs)
+
+    def describe(self) -> str:
+        parts = ["视 %.1ffps" % (self.vision.fps() if self.vision else 0.0)]
+        if self.fsm is not None:
+            parts.append(self.fsm.describe())
+        if self.motion is not None:
+            parts.append(self.motion.describe())
+        return " | ".join(parts)

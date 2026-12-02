@@ -1,0 +1,1158 @@
+# -*- coding: utf-8 -*-
+"""L4 战斗状态机 + 平台巡航（05 §2 / §3 / §5 / §6）。
+
+三层结构（文档 §1）：
+    CombatFSM       全局战斗生命周期（巡逻 / 逼近 / 攻击 / 拾取 / 脱困）
+    PlatformPatrolFSM  单图多平台巡航的边调度与验证
+    MotionController   物理微动作（在 core/motion.py，这里只调）
+
+设计约定
+1. **这一层不发任何按键**，全部经 `MotionController`；所以拿假驱动就能整条流程单测。
+2. **世界状态由外部喂**（`snapshot` 回调返回 `WorldState`）。状态机自己绝不抓屏、
+   不做识别，这样视觉线程（10fps）和战斗线程（40Hz）互不阻塞（§8.1）。
+3. **所有等待都有上限**：任何一步卡住都必须退回上层，不允许在 tick 里死等。
+4. `LOOTING` 只有状态壳。掉落物识别在 02/03 里都没有，硬做会造出一个永远猜错
+   坐标的状态；等掉落物检测有了再填。默认 `loot_enabled=False`，永远不进这个状态。
+"""
+from __future__ import annotations
+
+import random
+import threading
+import time
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from .topology import PlatformEdge, TopologyGraph
+
+# 同平台判定：怪物与人物脚底的 Y 差在它以内，算同一层（跨层怪不追，04 §8）
+_SAME_FLOOR_DY = 70.0
+
+
+class _StopAny:
+    """把多个停止源合成一个 `is_set()` 对象。
+
+    用途：走位闭环只认一个 `stop_event`，但这里有两个来源 —— 视觉线程的整体停止
+    （05 §8 `stop_ev`）和**运行中改战斗计划**（用户 2026-12-02 要的热切换）。
+    后者必须能打断正在走的这一段，否则回位 timeout 最长 20s，点「确定」等于没反应。
+    """
+
+    __slots__ = ("evs",)
+
+    def __init__(self, *evs) -> None:
+        self.evs = tuple(e for e in evs if e is not None)
+
+    def is_set(self) -> bool:
+        return any(bool(e.is_set()) for e in self.evs)
+
+
+
+def to_rect(box) -> Optional[Tuple[float, float, float, float]]:
+    """`(x, y, w, h)` → `(x0, y0, x1, y1)`。
+
+    02 的 `MainViewResult.attack_box` 是**宽高**格式（实测 `(636,267,280,280)`），
+    而 tracker 的 `attack_rect` 要**四角**格式（`x0<=ax<=x1`）。两者混用不会报错，
+    只会让判定恒为假 → 永远"视野里没有可打目标"，静默丢掉整条锁敌链。
+
+    这里**不做格式猜测**：拿后两个分量和 x/y 比大小去判断是判不出来的 ——
+    人物走到屏幕左侧时 `x0=60 / w=280`，`w > x0`，任何启发式都会误判。
+    所以本函数的入参一律当宽高，要给四角就直接传四角、别过这个函数。
+    """
+    if box is None:
+        return None
+    x, y, w, h = [float(v) for v in box]
+    return (x, y, x + w, y + h)
+
+
+class BotState(Enum):
+    """05 §2.1。"""
+    IDLE = "空闲"
+    PATROLLING = "巡逻中"
+    APPROACHING = "靠近怪物"
+    ATTACKING = "攻击歼灭"
+    LOOTING = "拾取物品"
+    UNSTUCK = "卡死脱困"
+    ATTACK_ONLY_WAIT = "仅攻击待命"
+
+
+class PatrolPhase(Enum):
+    """05 §2.2。"""
+    OBSERVE = "观察"
+    PLAN = "规划"
+    EXECUTE = "执行"
+    VERIFY = "验证"
+    RECOVER = "恢复"
+    ARRIVED = "到位"
+    POSITIONING = "站位"
+    DWELLING = "驻留"
+
+
+@dataclass
+class WorldState:
+    """一帧的世界快照。字段全部来自视觉层，状态机只读。"""
+    now: float = 0.0
+    player_xy: Optional[Tuple[float, float]] = None      # 画面坐标（走位用）
+    world_pos: Optional[Tuple[float, float]] = None      # 世界坐标（判卡死/找平台）
+    player_found: bool = False
+    facing: int = 1                                       # 1 右 / -1 左
+    attack_rect: Optional[Tuple[float, float, float, float]] = None
+    target: Optional[object] = None                       # tracker.MonsterTarget
+    platform_id: Optional[int] = None                     # 已知当前平台就填
+    grounded: bool = True
+    # 本帧「新鲜」怪条数（tracker.fresh_tracks 的长度），只给空台秒切用。
+    # 用户 2026-12-02：屏幕里没怪就立刻换台，不再随机罚站 3~8 秒。
+    # 单帧 0 不可信（屏幕边缘的怪一帧有一帧无），连续计时由 PlatformPatrolFSM 做。
+    n_fresh: int = 0
+
+    # ---- 便捷判定
+    def fresh_target(self):
+        t = self.target
+        if t is None:
+            return None
+        return t if bool(getattr(t, "is_fresh_for_attack", False)) else None
+
+    def in_attack_range(self) -> bool:
+        t = self.fresh_target()
+        return bool(t is not None and getattr(t, "is_in_attack_range", False))
+
+    def needs_turn(self) -> bool:
+        """02 §6.2：不在前盒，但转身就能打到。"""
+        t = self.fresh_target()
+        if t is None:
+            return False
+        return bool(getattr(t, "needs_turn", False)
+                    and not getattr(t, "is_in_attack_range", False))
+
+    def can_reach(self) -> bool:
+        """能打（含「转身就能打」）。状态机的「进入攻击」入口统一用这个。"""
+        t = self.fresh_target()
+        if t is None:
+            return False
+        return bool(getattr(t, "is_in_attack_range", False)
+                    or getattr(t, "needs_turn", False))
+
+
+# --------------------------------------------------------------------------- 巡航
+class PlatformPatrolFSM:
+    """05 §2.2。沿着用户勾选的平台循环走，边走边验证。"""
+
+    def __init__(self, owner: "CombatFSM", topo: Optional[TopologyGraph] = None,
+                 cfg: Optional[dict] = None, log=None) -> None:
+        c = (cfg or {}) if isinstance(cfg, dict) else {}
+        pa = dict(c.get("patrol") or {})
+        self.owner = owner
+        self.topo = topo
+        self.log = log or (lambda m: None)
+        self.verify_sec = tuple(pa.get("verify_sec", [0.2, 0.4]))
+        # 05 §2.2 原文是「驻留 3~8 秒」。用户 2026-12-02 拆成两条出口：
+        #   · 空台秒切：视野连续 empty_sec 无新鲜怪就立刻换站（原来随机停 3~8s，
+        #     空台照样罚站，全图清台效率被拖死）；
+        #   · 超时兜底：看得见怪 / 判据没稳时最多等到 dwell_max，防一只卡角怪
+        #     把整轮巡逻拖住。
+        self.empty_sec = float(pa.get("empty_sec", 0.35))
+        self.dwell_max = float(pa.get("dwell_max", 8.0))
+        # 扫屏：宽台刚上去只看得见半边。先走向「离自己远的那一端」把整条台过一遍，
+        # 再回中心驻留（05 §2.2 要求的「中部驻留点」这段实现原来是空的）。
+        # 刻意不判「平台是否比屏幕宽」：那需要画面px:世界px 的比例，全项目没有标定值，
+        # 加一个猜的常数比不加更危险。一律走向远端，窄台只是多走几十 px。
+        self.sweep_min_w = float(pa.get("sweep_min_w", 320.0))
+        self.sweep_edge = float(pa.get("sweep_edge", 40.0))
+        self.sweep_tol = float(pa.get("sweep_tol", 18.0))
+        self.sweep_step = float(pa.get("sweep_step", 150.0))
+        self.stops: List[int] = [int(v) for v in (pa.get("platforms") or [])]
+        # 01 §7.1 标准移速 v_max = 125px/s @100%。04 §5.1 的 A* 启发元也用同一个值。
+        # 只用于给 walk_to_x 推 timeout（05 §4.1 只给了默认值，没给按距离的算法）。
+        self.walk_speed = float(dict(c.get("pathfind") or {}).get("walk_speed", 70.0))
+
+        self.phase = PatrolPhase.OBSERVE
+        self.cur: Optional[int] = None           # 当前所在平台
+        self.idx = 0                             # 下一站下标
+        self.edges: List[PlatformEdge] = []      # 当前这一段的路
+        self.ei = 0
+        self.fails: Dict[Tuple[int, int, str], int] = {}
+        self.dwell_until = 0.0
+        self._empty_since: Optional[float] = None   # 视野连续无怪的起点（空台秒切）
+        self._sweep_leg = 0                          # 0=去远端 1=回中心
+        self._sweep_x: Optional[float] = None        # 当前这一段的目标世界 x
+        self._last_edge: Optional[PlatformEdge] = None
+        self._last_ok = False
+        self.legs_done = 0
+
+    # ---------------------------------------------------------------- 入口
+    def reset(self, stops: Optional[Sequence[int]] = None) -> None:
+        if stops is not None:
+            self.stops = [int(v) for v in stops]
+        self.phase = PatrolPhase.OBSERVE
+        self.cur = None
+        self.idx = 0
+        self.edges = []
+        self.ei = 0
+        self.fails.clear()
+        self.dwell_until = 0.0
+        self._empty_since = None
+        self._sweep_leg = 0
+        self._sweep_x = None
+
+    @property
+    def target_pid(self) -> Optional[int]:
+        if not self.stops:
+            return None
+        return self.stops[self.idx % len(self.stops)]
+
+    def tick(self, ws: WorldState) -> PatrolPhase:
+        fn = {
+            PatrolPhase.OBSERVE: self._observe,
+            PatrolPhase.PLAN: self._plan,
+            PatrolPhase.EXECUTE: self._execute,
+            PatrolPhase.VERIFY: self._verify,
+            PatrolPhase.RECOVER: self._recover,
+            PatrolPhase.ARRIVED: self._arrived,
+            PatrolPhase.POSITIONING: self._positioning,
+            PatrolPhase.DWELLING: self._dwelling,
+        }[self.phase]
+        return fn(ws)
+
+    # ---------------------------------------------------------------- 各相
+    def _observe(self, ws: WorldState) -> PatrolPhase:
+        pid = self.owner.platform_of(ws)
+        if pid is None:
+            return PatrolPhase.OBSERVE          # 定不到位，下一 tick 再来
+        self.cur = pid
+        if not self.stops:
+            return PatrolPhase.OBSERVE
+        if pid == self.target_pid:
+            self.phase = PatrolPhase.ARRIVED
+        else:
+            self.phase = PatrolPhase.PLAN
+        return self.phase
+
+    def _plan(self, ws: WorldState) -> PatrolPhase:
+        if self.topo is None or self.cur is None or self.target_pid is None:
+            self.phase = PatrolPhase.OBSERVE
+            return self.phase
+        if self.cur == self.target_pid:
+            self.phase = PatrolPhase.ARRIVED
+            return self.phase
+        path = self.topo.find_path(self.cur, self.target_pid,
+                                   extra_cost=self.owner.edge_penalty)
+        if not path:
+            # 不可达或已在目标上：这一站跳过，否则会原地空转
+            self.log("[巡航] P%s → P%s 无路可走，跳过这一站"
+                     % (self.cur, self.target_pid))
+            self.idx += 1
+            self.phase = PatrolPhase.OBSERVE
+            return self.phase
+        self.edges = list(path)
+        self.ei = 0
+        self.phase = PatrolPhase.EXECUTE
+        return self.phase
+
+    def _execute(self, ws: WorldState) -> PatrolPhase:
+        if self.ei >= len(self.edges):
+            self.phase = PatrolPhase.ARRIVED
+            return self.phase
+        e = self.edges[self.ei]
+        self._last_edge = e
+        self._last_ok = self._run_edge(e, ws)
+        self.phase = PatrolPhase.VERIFY
+        return self.phase
+
+    def _verify(self, ws: WorldState) -> PatrolPhase:
+        """等 0.2~0.4s 重读平台，确认落点对不对。"""
+        e = self._last_edge
+        if e is None:
+            self.phase = PatrolPhase.OBSERVE
+            return self.phase
+        time.sleep(random.uniform(*self.verify_sec))
+        ws2 = self.owner.snapshot() if self.owner.snapshot else None
+        pid = self.owner.platform_of(ws2) if ws2 is not None else None
+        if pid is not None:
+            if pid == e.to_id:
+                self.cur = pid
+                self.ei += 1
+                self.fails.pop((e.from_id, e.to_id, e.action), None)
+                self.phase = (PatrolPhase.ARRIVED if self.ei >= len(self.edges)
+                              else PatrolPhase.EXECUTE)
+                return self.phase
+            # 落地平台既不是目标也不在旧平台 → 动作确实没成
+            self.phase = PatrolPhase.RECOVER
+            return self.phase
+        # 没有平台信息：只能信动作自己的返回值
+        if self._last_ok:
+            self.cur = e.to_id
+            self.ei += 1
+            self.phase = (PatrolPhase.ARRIVED if self.ei >= len(self.edges)
+                          else PatrolPhase.EXECUTE)
+        else:
+            self.phase = PatrolPhase.RECOVER
+        return self.phase
+
+    def _recover(self, ws: WorldState) -> PatrolPhase:
+        e = self._last_edge
+        if e is None:
+            self.phase = PatrolPhase.OBSERVE
+            return self.phase
+        k = (e.from_id, e.to_id, e.action)
+        n = self.fails.get(k, 0) + 1
+        self.fails[k] = n
+        if n >= self.owner.edge_fail_max:
+            self.owner.penalize_edge(e)
+            self.log("[巡航] 边 %s 连续失败 %d 次，加惩罚改走别的路" % (e.action, n))
+        self.phase = PatrolPhase.PLAN
+        return self.phase
+
+    def _arrived(self, ws: WorldState) -> PatrolPhase:
+        self.legs_done += 1
+        self._sweep_leg = 0          # 每条新到的台子重新定扫屏方向
+        self._sweep_x = None
+        self.phase = PatrolPhase.POSITIONING
+        return self.phase
+
+    def _positioning(self, ws: WorldState) -> PatrolPhase:
+        """宽台先扫远端，再回中心驻留。
+
+        用户 2026-12-02 定的两条：
+          1. 宽台刚爬上去只看得见半边 → 走向「离自己远的那一端」，让整条台过一遍屏幕；
+          2. 扫完回中部驻留点（05 §2.2 原话：站边缘容易被怪挤下去）。
+
+        与文档的偏离：05 §2.2 只写了「走到平台中部驻留点」，没写扫屏；而这段实现
+        原来**是空的**（算出 mid 就扔掉，只 release_dir）。扫屏刻意不判「平台是否
+        比屏幕宽」——那要画面px:世界px 的比例，项目里没有这个标定值，一律走向远端，
+        窄台只是多走几十 px。
+
+        每个 tick 只走 sweep_step（默认 150px）就返回状态机，避免一次阻塞几秒，
+        把「边与边之间打怪绝对优先」拖掉。
+        """
+        pid = self.owner.platform_of(ws)
+        node = self.owner.platform_node(pid) if pid is not None else None
+        x = self.owner.get_player_x()
+        if node is None or x is None:
+            # 不知道在哪条台 / 坐标解不出：不猜，直接驻留（旧代码在这里把 mid 扔了）
+            return self._begin_dwell()
+        mid = 0.5 * (node.x_min + node.x_max)
+        # 只在「还没定方向」时算一次远端 —— 每 tick 重算会用当前 x 判左右，
+        # 人一过中线方向就反过来，在中间左右横跳永远到不了远端。
+        if self._sweep_leg == 0 and self._sweep_x is None:
+            if (node.x_max - node.x_min) < self.sweep_min_w:
+                self._sweep_leg = 1                     # 窄台：不扫，直接回中心
+                self._sweep_x = mid
+            else:
+                # 走向离自己远的那一端，留 sweep_edge 边距（04 §5 边缘安全冗余）
+                far = ((node.x_max - self.sweep_edge)
+                       if (node.x_max - x) >= (x - node.x_min)
+                       else (node.x_min + self.sweep_edge))
+                self._sweep_x = far
+        tx = self._sweep_x if self._sweep_x is not None else mid
+        if abs(x - tx) <= self.sweep_tol:
+            if self._sweep_leg == 0:
+                self._sweep_leg = 1                     # 远端扫完 → 回中心
+                self._sweep_x = mid
+                if abs(x - mid) <= self.sweep_tol:
+                    return self._begin_dwell()
+                return PatrolPhase.POSITIONING          # 下一 tick 回中心
+            return self._begin_dwell()
+        step = max(-self.sweep_step, min(self.sweep_step, tx - x))
+        self.owner.motion.walk_to_x(
+            x + step, self.owner.get_player_x, tolerance=int(self.sweep_tol),
+            platform_bounds=(node.x_min, node.x_max),
+            timeout_sec=self._walk_timeout(x + step),
+            stop_event=self.owner.stop_event)
+        self.phase = PatrolPhase.POSITIONING
+        return self.phase
+
+    def _begin_dwell(self) -> PatrolPhase:
+        self.owner.motion.release_dir()
+        self.dwell_until = time.perf_counter() + self.dwell_max
+        self._empty_since = None
+        self.phase = PatrolPhase.DWELLING
+        return self.phase
+
+    def _dwelling(self, ws: WorldState) -> PatrolPhase:
+        """空台秒切 + 超时兜底（05 §2.2 的「3~8 秒」被拆开，用户 2026-12-02 定）。"""
+        now = time.perf_counter()
+        if int(getattr(ws, "n_fresh", 0)) <= 0:
+            if self._empty_since is None:
+                self._empty_since = now
+            elif now - self._empty_since >= self.empty_sec:
+                self._advance_stop()
+                return self.phase
+        else:
+            self._empty_since = None        # 看见怪：空台计时作废
+        if now >= self.dwell_until:
+            self._advance_stop()
+        return self.phase
+
+    def _advance_stop(self) -> None:
+        """驻留结束（空台秒切或超时兜底）→ 下一站。"""
+        self.idx += 1
+        self._empty_since = None
+        self._sweep_leg = 0
+        self._sweep_x = None
+        self.phase = PatrolPhase.OBSERVE
+
+    # ---------------------------------------------------------------- 边执行
+    def _walk_timeout(self, tx: Optional[float]) -> float:
+        """按距离推导走位超时（文档外的工程补丁，依据全部来自文档常数）。
+
+        05 §4.1 只给了 `timeout_sec: float = 3.5` 这个默认值，**没有说它覆盖
+        多长的距离**。而 04 的边只标了平台级起跳线，起点可能在本平台另一端：
+        三叉路 P24 实测要从 x=-310 走到起跳线 x=196，横穿 506px。
+        按 01 §7.1 的 v_max=125px/s 算需要 4.05s，比默认 3.5s 还长——
+        也就是文档默认值本身就覆盖不了这一跳。
+
+        所以按 距离/std_speed × 1.6 给时间，下限仍是文档默认值。
+        × 1.6 是给起步加速（a_push=1500px/s²）和坐标量化滞后留的余量。
+        取不到当前 x 时直接用默认值，绝不猜。
+        """
+        base = float(self.owner.motion.c_walk.get("timeout", 3.5))
+        if tx is None:
+            return base
+        try:
+            cur = self.owner.get_player_x()
+        except Exception:
+            cur = None
+        if cur is None:
+            return base
+        dist = abs(float(tx) - float(cur))
+        return max(base, dist / max(1.0, self.walk_speed) * 1.6)
+
+    def _run_edge(self, e: PlatformEdge, ws: WorldState,
+                  allow_interrupt: bool = True) -> bool:
+        """执行一条动作边。动作一旦开始就锁死，不再让怪打断。
+
+        用户 2026-12-01 定过「回位途中不打，优先归位」，但换层走的是同一套
+        `_run_edge`，`interrupt_check` 让它在攻击盒有怪时立刻松手。实跑日志里
+        `[走位] 目标-59 | 0.14s 让行中断`、`目标+1296 | 0.06s 让行中断` 连续出现，
+        路径就在 CLIMB_UP / JUMP_UP 之间来回换，永远出不了底层（2026-12-02）。
+
+        用户 2026-12-02 定：**跨层抽搐比漏一只怪亏得多**，所以下跳/跳台/上跳
+        也一律不给 interrupt（爬绳分支本来就没传，一直锁着）。
+        `allow_interrupt` 参数只为兼容 `goto_platform` 的调用签名，内部不再使用。
+        打怪仍是全局最高优先 —— patrol 每次只执行一条边，边与边之间回 OBSERVE，
+        `_t_patrol` 的 `can_reach()` 会先接手。
+        """
+        m = self.owner.motion
+        getx = self.owner.get_player_x
+        gety = self.owner.get_player_y
+        bounds = self.owner.platform_bounds(e.from_id)
+        inter = None
+        _ = allow_interrupt
+
+        if e.action == "DOWN_JUMP":
+            tx = _mid(e.trigger_x_range) if e.trigger_x_range else e.trigger_x
+            if tx is None:
+                return False
+            if not m.walk_to_x(tx, getx, tolerance=18, platform_bounds=bounds,
+                               interrupt=inter, timeout_sec=self._walk_timeout(tx),
+                               stop_event=self.owner.stop_event):
+                if m.last_walk_priority_interrupted:
+                    return False
+            return m.down_jump(gety)
+
+        if e.action in ("JUMP_LEFT", "JUMP_RIGHT"):
+            line = _mid(e.takeoff_x_range) if e.takeoff_x_range else e.takeoff_x
+            direction = "left" if e.action == "JUMP_LEFT" else "right"
+            if line is not None:
+                if not m.walk_to_x(line, getx, tolerance=18, platform_bounds=bounds,
+                                   early_takeoff_x=line, interrupt=inter,
+                                   preserve_direction_on_arrival=True,
+                                   timeout_sec=self._walk_timeout(line),
+                                   stop_event=self.owner.stop_event):
+                    if m.last_walk_priority_interrupted:
+                        return False
+            return m.jump_step(direction, get_player_y=gety, hold_after=False)
+
+        if e.action == "JUMP_UP":
+            if e.takeoff_x is not None:
+                if not m.walk_to_x(e.takeoff_x, getx, tolerance=18, platform_bounds=bounds,
+                                   interrupt=inter, timeout_sec=self._walk_timeout(e.takeoff_x),
+                                   stop_event=self.owner.stop_event):
+                    if m.last_walk_priority_interrupted:
+                        return False
+            return m.jump_step(None, stationary=True, get_player_y=gety)
+
+        if e.action in ("CLIMB_UP", "CLIMB_DOWN"):
+            if e.trigger_x is None:
+                return False
+            return m.climb_ladder(e.trigger_x, e.target_y, getx, gety,
+                                  platform_bounds=bounds,
+                                  stop_event=self.owner.stop_event)
+
+        self.log("[巡航] 未知动作边 %s" % e.action)
+        return False
+
+    def describe(self) -> str:
+        e = self._last_edge
+        return "巡航 %s 当前P%s 目标P%s 第%d段%s" % (
+            self.phase.value, self.cur, self.target_pid,
+            max(0, self.ei),
+            ("(%s%.2fs)" % (e.action, e.cost)) if e else "")
+
+
+def _mid(rng) -> Optional[float]:
+    if not rng:
+        return None
+    return 0.5 * (float(rng[0]) + float(rng[1]))
+
+
+# --------------------------------------------------------------------------- 主状态机
+class CombatFSM:
+    """05 §2 全局战斗状态机。
+
+    依赖注入（都能在自测里换成假的）：
+        driver                 按键出口：InputDriver
+        motion                 MotionController
+        topo                   TopologyGraph（巡逻用；None = 纯站桩打法）
+        snapshot()             -> WorldState
+        interrupt_check()      -> bool（攻击盒内有怪就返回 True，走位让行）
+        lock_facing(dir, sec)  锁朝向（02 的 detector）
+    """
+
+    def __init__(self, driver, motion, topo: Optional[TopologyGraph] = None,
+                 cfg: Optional[dict] = None, log=None,
+                 snapshot: Optional[Callable[[], WorldState]] = None,
+                 interrupt_check: Optional[Callable[[], bool]] = None,
+                 lock_facing: Optional[Callable[..., None]] = None,
+                 pos_getter: Optional[Callable[[], Optional[Tuple[float, float]]]] = None,
+                 stop_event=None, hwnd: int = 0) -> None:
+        c = (cfg or {}) if isinstance(cfg, dict) else {}
+        cb = dict(c.get("combat") or {})
+        self.driver = driver
+        self.motion = motion
+        self.topo = topo
+        self.log = log or (lambda m: None)
+        self.snapshot = snapshot
+        self.interrupt_check = interrupt_check
+        self.lock_facing = lock_facing
+        # 游戏窗口句柄：只用于「前台自检」，不碰抓屏（抓屏在 core/capture）。
+        self.hwnd = int(hwnd or 0)
+        # 走位闭环要「随时能读到最新 X」，不能读 tick 快照 —— tick 一拍才更新一次，
+        # 而 walk_to_x 每 10ms 读一次，读到的是同一个值 → 判定"还没到"→ 一路走到超时。
+        # 这个回调由视觉线程每帧写一个纯元组，读它没有任何副作用（不像 pick_target）。
+        self.pos_getter = pos_getter
+        # 热重排打断事件：主线程 set → walk_to_x/_run_edge 立刻松键返回
+        self._halt = threading.Event()
+        self._pending: Optional[tuple] = None
+        self.stop_event = _StopAny(stop_event, self._halt)
+
+        self.attack_delay = float(cb.get("attack_delay", 0.35))
+        self.lock_sec = float(cb.get("facing_lock_sec", 0.45))
+        self.approach_tol = int(cb.get("approach_tolerance", 80))
+        self.loot_enabled = bool(cb.get("loot_enabled", False))
+
+        st = dict(cb.get("stuck") or {})
+        self.stuck_dx = float(st.get("dx", 12))
+        self.stuck_dy = float(st.get("dy", 12))
+        self.stuck_sec = float(st.get("sec", 3.5))
+        self.climb_stuck_sec = float(st.get("climb_sec", 2.0))
+        self.edge_fail_max = int(st.get("edge_fail", 2))
+
+        self.penalty_sec = 50.0
+        self.penalty_ttl = 60.0
+
+        # ---- 战斗模式（用户 2026-12-01）：hold 定点 / platform 勾选平台 / full 全图
+        pa = dict(c.get("patrol") or {})
+        hd = dict(pa.get("hold") or {})
+        self.mode = str(pa.get("mode") or "platform").strip().lower()
+        self.hold_body_w = float(hd.get("body_w", 38) or 38)
+        self.hold_k = float(hd.get("k", 1.0) or 1.0)
+        self.hold_tol_ratio = float(hd.get("tol_ratio", 0.3) or 0.3)
+        self.hold_min_tol = int(hd.get("min_tol", 16) or 16)
+        self.hold_timeout = float(hd.get("timeout_sec", 3.5) or 3.5)
+        self.anchor: Optional[dict] = None      # {x,y,pid,k}
+        self.hold_returns = 0                   # 回位次数（诊断用）
+        self._hold_log_t: Dict[str, float] = {}  # 定点静默分支的限流时间戳
+
+        self.state = BotState.IDLE
+        self.state_since = time.perf_counter()
+        self.ws: Optional[WorldState] = None
+        self.attack_cd_until = 0.0
+        self.patrol = PlatformPatrolFSM(self, topo, cfg, log)
+
+        self._stuck_ref: Optional[Tuple[float, float, float]] = None
+        self._edge_pen: Dict[Tuple[int, int, str], float] = {}
+        self._escape_stage = 0
+        self._ws_cache: Optional[WorldState] = None
+        self.counters = {"attacks": 0, "approaches": 0, "unstuck": 0, "state_changes": 0}
+
+    # ---------------------------------------------------------------- 生命周期
+    def start(self, stops: Optional[Sequence[int]] = None,
+              mode: Optional[str] = None, anchor: Optional[dict] = None) -> None:
+        if mode:
+            self.mode = str(mode).strip().lower()
+        self.anchor = (dict(anchor) if anchor else None)
+        if self.anchor and self.anchor.get("k"):
+            self.hold_k = float(self.anchor["k"])
+        self.hold_returns = 0
+        self.patrol.reset(stops if stops is not None else self.patrol.stops)
+        self._stuck_ref = None
+        self._escape_stage = 0
+        # 定点守桩不依赖拓扑：没有 topo 也要进 PATROLLING，否则 tick 落到
+        # ATTACK_ONLY_WAIT、_t_hold 永远不会被调用（守桩就退化成原地炮台）。
+        self.enter(BotState.PATROLLING
+                   if (self.topo is not None or self.mode == "hold")
+                   else BotState.ATTACK_ONLY_WAIT)
+
+    def request_replan(self, stops: Optional[Sequence[int]] = None,
+                       mode: Optional[str] = None,
+                       anchor: Optional[dict] = None) -> None:
+        """运行中改计划（用户 2026-12-02：不用重启程序）。
+
+        **主线程只投递**，真正的应用放在 `tick()` 开头：FSM/motion/driver 全在
+        战斗线程，跨线程直接 `start()` 会把走位停在半格上、甚至并发写 driver。
+        `_halt` 先 set 一次，让正在走的这一段立刻松键返回，下一拍就换计划。
+        """
+        self._pending = (list(stops) if stops is not None else None,
+                         (str(mode).strip().lower() if mode else None),
+                         (dict(anchor) if anchor else None))
+        self._halt.set()
+
+    def _apply_pending(self) -> None:
+        p, self._pending = self._pending, None
+        self._halt.clear()
+        if p is None:
+            return
+        stops, mode, anchor = p
+        self.start(stops=stops, mode=mode, anchor=anchor)
+        self.log("[重排] 已切到 %s%s" % (self.mode,
+                                        "" if anchor else "（无桩位）"))
+
+    @property
+    def hold_radius(self) -> float:
+        """定点半径（世界 px）= k × 一个身位宽。用户定了不设上限。"""
+        return max(8.0, float(self.hold_k) * float(self.hold_body_w))
+
+    def stop(self) -> None:
+        try:
+            self.motion.stop()
+        except Exception:
+            pass
+        self.state = BotState.IDLE
+
+    def enter(self, st: BotState) -> None:
+        if st is not self.state:
+            self.counters["state_changes"] += 1
+            self.log("[状态] %s → %s" % (self.state.value, st.value))
+        self.state = st
+        self.state_since = time.perf_counter()
+
+    def tick(self) -> BotState:
+        if self._pending is not None:
+            self._apply_pending()
+        ws = self._read()
+        if ws is None:
+            return self.state
+        self.ws = ws
+        if self.state is BotState.IDLE:
+            return self.state
+        if self.state is BotState.PATROLLING:
+            if self.mode == "hold":
+                self._t_hold(ws)
+            else:
+                self._t_patrol(ws)
+        elif self.state is BotState.ATTACKING:
+            self._t_attack(ws)
+        elif self.state is BotState.APPROACHING:
+            self._t_approach(ws)
+        elif self.state is BotState.UNSTUCK:
+            self._t_unstuck(ws)
+        elif self.state is BotState.ATTACK_ONLY_WAIT:
+            self._t_attack_only(ws)
+        elif self.state is BotState.LOOTING:
+            self.enter(BotState.PATROLLING)
+        return self.state
+
+    def _read(self) -> Optional[WorldState]:
+        if self.snapshot is None:
+            return self._ws_cache
+        try:
+            ws = self.snapshot()
+        except Exception as e:
+            self.log("[状态] 快照失败: %s" % e)
+            return None
+        if ws is not None and not ws.now:
+            ws.now = time.perf_counter()
+        self._ws_cache = ws
+        return ws
+
+    # ---------------------------------------------------------------- §5 状态分发
+    def _t_patrol(self, ws: WorldState) -> None:
+        if ws.can_reach():
+            self.counters["attacks"] += 1
+            self.enter(BotState.ATTACKING)
+            return
+        if self._should_approach(ws):
+            self.counters["approaches"] += 1
+            self.enter(BotState.APPROACHING)
+            return
+        if self.topo is None:
+            return
+        self.patrol.tick(ws)
+        self._watch_stuck(ws, want_move=self.patrol.phase is PatrolPhase.EXECUTE)
+
+    # ---------------------------------------------------------------- 定点守桩（文档外）
+    # ------------------------------------------------------------------ 拓扑注入
+    def set_topo(self, topo: Optional[TopologyGraph]) -> bool:
+        """认图之后把拓扑补进来（工程补丁，2026-12-02，不改文档任何规则）。
+
+        `CombatEngine.build()` 在点「启动」那一刻就构造了 FSM，而那一拍视觉还
+        没认出地图 —— `vision.topo` 是 None，FSM 与 patrol 各拿一份 None 的副本，
+        之后再没人更新过。后果是四件事同时瘫：
+          · `platform_of()` 恒 None → `_t_hold` 的「层」这一维整条失效，
+            退化成只比 x（人站在底层、x 恰好压在桩位上就判定"到了"）
+          · `goto_platform()` 第一行 `if self.topo is None: return False` → 永不上层
+          · `patrol._observe` 拿不到 pid → 永远停在 OBSERVE（平台/全图巡逻原地不动）
+          · `_t_unstuck` 二级「给失败边加惩罚换路」没有边可罚
+
+        只换引用并丢掉按旧图算的路径，不动 state / phase，避免打断正在走的动作。
+        """
+        if topo is None or topo is self.topo:
+            return False
+        self.topo = topo
+        self.patrol.topo = topo
+        self.patrol.edges = []
+        self.patrol.ei = 0
+        self.patrol._last_edge = None
+        self.patrol.cur = None
+        self.patrol.phase = PatrolPhase.OBSERVE
+        if self.state is BotState.ATTACK_ONLY_WAIT:
+            # 启动那拍没有拓扑，`start()` 只能落到「仅攻击待命」（05 §2.1 里
+            # 那是没路线可走时的兜底态）。现在图有了，得回巡逻态，否则
+            # 平台/全图模式会一直原地炮台，永远不迈第一步。
+            self.enter(BotState.PATROLLING)
+        return True
+
+    def _hold_log(self, key: str, msg: str, every: float = 3.0) -> None:
+        """定点里「什么都不做」的分支要说话，但每 3 秒最多一句。
+
+        用户 2026-12-02：走不到桩位却一声不响，现场没有任何证据。
+        """
+        now = time.perf_counter()
+        if now - self._hold_log_t.get(key, -1e9) < every:
+            return
+        self._hold_log_t[key] = now
+        self.log(msg)
+
+    def _t_hold(self, ws: WorldState) -> None:
+        """定点守桩：偏离先回位（**路上一律不打**），圈内只打不追。
+
+        用户 2026-12-01 定的三条：
+          1. 回位途中不打，优先归位；
+          2. 追怪不超出攻击距离 → 这里根本不追（不调 _should_approach）；
+          3. 桩位是一个区域不是一个点 → 半径 = k × 一个身位宽。
+
+        2026-12-02 补：**桩位是「平台 + x」两维**。这张图 P1/P6/P12/P18 的 x 区间
+        互相重叠，只比 x 会让站在底层的角色判定「已到桩位」，永远不往绳子走。
+        """
+        a = self.anchor
+        if a is None:
+            # 没有桩位就退回文档原本的「原地炮台」，不自己发明行为
+            self._hold_log("anchor", "[定点] 没有桩位（地图没认出 / 没标），先原地打")
+            self._t_attack_only(ws)
+            return
+        if ws.world_pos is None:
+            # 地图没认出 / 黄点丢了：不拿旧坐标乱走（会走过去发现全错），能打就打
+            self._hold_log("wpos", "[定点] 世界坐标没解出（黄点/卷轴），先不动")
+            if ws.can_reach():
+                self.counters["attacks"] += 1
+                self.enter(BotState.ATTACKING)
+            return
+        ax = float(a["x"])
+        pid = a.get("pid")
+        cur = self.platform_of(ws)
+        # cur 读不到时不拿它否定桩位（吸附失败会让人永远在走位里打转）
+        wrong_floor = (pid is not None and cur is not None and int(cur) != int(pid))
+        if pid is not None and cur is None:
+            # 桩位有层、但人现在在哪一层不知道 —— 这时候「层」这一维等于关闭，
+            # 退化成只比 x。用户实测的「没走到桩位就开打」就是这个状态，
+            # 必须说出来，否则日志会骗人（看着像正常工作）。
+            if self.topo is None:
+                self._hold_log("notopo2", "[定点] 没有拓扑：无法判断层，只能按 x 判到位"
+                               "（可能停在别层就开打）", every=10.0)
+            else:
+                self._hold_log("nocur", "[定点] 解不出当前平台（坐标没吸附上），"
+                               "层判定暂不可用", every=10.0)
+        if wrong_floor or abs(float(ws.world_pos[0]) - ax) > self.hold_radius:
+            # 只有「该回位却没回位」时才留现场：这是走不到桩位唯一能一眼看出
+            # 原因的读数（层判定靠 cur/pid，坐标靠 x/y，拓扑在不在也得知道）。
+            self._hold_log(
+                "where", "[定点] 未到位：x=%.0f y=%.0f 层=P%s 桩位=P%s(x=%.0f) 拓扑=%s"
+                % (float(ws.world_pos[0]), float(ws.world_pos[1]),
+                   cur if cur is not None else "?", pid if pid is not None else "?",
+                   ax, "有" if self.topo is not None else "无"), every=5.0)
+            if wrong_floor:
+                if self.topo is None:
+                    # 没有拓扑就只能在本层横向走，永远上不去 —— 必须说出来
+                    self._hold_log("notopo", "[定点] 在 P%s，桩位在 P%s，但本图没有"
+                                   "拓扑，换不了层" % (cur, pid), every=10.0)
+                else:
+                    self._hold_log("floor", "[定点] 在 P%s，桩位在 P%s → 先换层"
+                                   % (cur, pid), every=8.0)
+            self._hold_return(ws, ax, pid)
+            return
+        if pid is not None and cur is None:
+            # x 到位了，但人在哪一层不知道 —— 不判到达、也不横走。
+            # 横走可能走到错层再掉下来（这就是「同层回位被换层挡住」的反面），
+            # 而判到达就是用户报的「还没走到桩位就开打」。
+            # 爬绳 / 跳跃那几帧 platform_id 本来就是空的，等吸附恢复即可。
+            self._hold_log("nocur_at", "[定点] x 已到位但解不出当前平台 → 先等吸附恢复",
+                           every=5.0)
+            return
+        if ws.can_reach():
+            self.counters["attacks"] += 1
+            self.enter(BotState.ATTACKING)
+
+    def _check_focus(self, key: str = "focus", every: float = 5.0) -> bool:
+        """走位前确认前台是不是游戏窗口（**只报不停**）。
+
+        2026-12-02 实跑根因：点完 HUD 的「启动 / 确定」，前台留在 HUD 上，
+        Pico 发出的 HID 按键全被 HUD 吃掉。抓屏走 `BitBlt(hwnd)` 直读窗口 DC，
+        不受前台影响 —— 于是坐标照读、日志照打，看起来像在走，实际角色
+        一步没动（日志特征：「走位 2.5s 实到 = 起点」）。
+
+        这里刻意**不暂停**：用户明确否决过「没焦点就停」（会误暂停）。
+        真正的修复在 `ui/hud.py::_focus_game`（点完按钮把前台交还游戏）；
+        这条日志只负责在现场留下证据，免得下次又只能靠猜。
+        """
+        if not self.hwnd:
+            return True
+        try:
+            from .window import foreground_hwnd, title_of
+            fg = foreground_hwnd()
+        except Exception:
+            return True
+        if fg == self.hwnd:
+            return True
+        try:
+            name = title_of(fg) or "?"
+        except Exception:
+            name = "?"
+        self._hold_log(key, "[焦点] 游戏不在前台（当前「%s」），按键大概率无效" % name,
+                       every=every)
+        return False
+
+    def _hold_return(self, ws: WorldState, ax: float, pid) -> None:
+        """走回桩位。被撞离本层就先 goto_platform，再用世界坐标走 x。"""
+        self.hold_returns += 1
+        self._check_focus("focus_hold")
+        cur = self.platform_of(ws)
+        if (pid is not None and cur is not None and int(cur) != int(pid)
+                and self.topo is not None):
+            self.log("[定点] 被挤离 P%s → 先回 P%s" % (cur, pid))
+            ok = self.goto_platform(int(pid), deadline=time.perf_counter() + 20.0)
+            if self.state is not BotState.PATROLLING:
+                return                         # goto 途中被判卡死，交给 UNSTUCK
+            if not ok:
+                # goto 超时/无路可走时**不能**继续在本层横走：本层的 x 范围与桩位
+                # 层重叠，走两步就会「到达」一个假的桩位坐标，下一拍又层不对、
+                # 又去换层 —— 实跑里就是这个死循环（2026-12-02 日志
+                # 「走到 P12 超时」紧接着「目标+489 到达」）。原地收工，下一拍重试。
+                self._hold_log("goto_fail",
+                               "[定点] 换层没成功（P%s → P%s），本拍不横走，下一拍再试"
+                               % (cur, pid), every=5.0)
+                return
+        # 容差下限 16px：0.3R 在 k=1.0 时只有 11px，走位闭环会左右摆动
+        tol = max(int(self.hold_min_tol),
+                  int(round(self.hold_radius * self.hold_tol_ratio)))
+        # goto 之后人已经换了层，边界要按**新**平台取，否则会被旧平台的 x 范围卡住
+        ws_now = self._read() or ws
+        # 超时按距离给：05 §4.1 的 3.5s 是「走一小段」的默认值，定点回位动辄
+        # 几百 px（实测 P1 内 517px，117px/s 要 4.4s），固定 3.5s 必然中途断，
+        # 于是每 3.5 秒松一次键重走 —— 人看起来走走停停、半天挪不动。
+        # 直接复用巡逻那套「距离/标准速度×1.6，下限取默认值」的算法。
+        to = max(float(self.hold_timeout), float(self.patrol._walk_timeout(ax)))
+        # interrupt=None → 按用户要求「回位途中不打」；但停止/重排事件照样要认，
+        # 否则点了「确定」或停止，人还会把这段回位走完再理你。
+        self.motion.walk_to_x(
+            ax, self.get_player_x, tolerance=tol,
+            platform_bounds=self.platform_bounds(self.platform_of(ws_now)),
+            interrupt=None, timeout_sec=to, stop_event=self.stop_event)
+        self._watch_stuck(ws, want_move=True)
+
+    def _t_attack(self, ws: WorldState) -> None:
+        t = ws.fresh_target()
+        if t is None:
+            self.enter(BotState.PATROLLING)
+            return
+        want = "right" if getattr(t, "relative_direction", "right") == "right" else "left"
+        have = "right" if ws.facing >= 0 else "left"
+        if want != have:
+            self.motion.face(want)
+            time.sleep(0.04)
+        if self.lock_facing is not None:
+            try:
+                self.lock_facing(want, self.lock_sec)
+            except Exception:
+                pass
+        now = time.perf_counter()
+        if now >= self.attack_cd_until:
+            self.motion.attack()
+            self.attack_cd_until = now + self.attack_delay
+
+    def _t_approach(self, ws: WorldState) -> None:
+        t = ws.fresh_target()
+        if t is None:
+            self.enter(BotState.PATROLLING)
+            return
+        if ws.can_reach():
+            self.counters["attacks"] += 1
+            self.enter(BotState.ATTACKING)
+            return
+        center = getattr(t, "center", None)
+        if center is None:
+            self.enter(BotState.PATROLLING)
+            return
+        ok = self.motion.walk_to_x(
+            float(center[0]), self.get_player_x,
+            tolerance=self.approach_tol,
+            platform_bounds=self.platform_bounds(self.platform_of(ws)),
+            interrupt=self.interrupt_check, timeout_sec=3.0)
+        if self.motion.last_walk_priority_interrupted:
+            self.enter(BotState.ATTACKING)
+            return
+        self._watch_stuck(ws, want_move=True)
+        if self.state is BotState.APPROACHING and not ok:
+            self.enter(BotState.PATROLLING)
+
+    def _t_attack_only(self, ws: WorldState) -> None:
+        """原地炮台：不巡逻，只打贴脸的怪。"""
+        if ws.can_reach():
+            self.enter(BotState.ATTACKING)
+        # 攻击后回到这里继续待命
+        elif self.state is not BotState.ATTACK_ONLY_WAIT:
+            self.enter(BotState.ATTACK_ONLY_WAIT)
+
+    def _t_unstuck(self, ws: WorldState) -> None:
+        """§6.2 三级逃逸。同步执行，每一级都有上限。"""
+        self.counters["unstuck"] += 1
+        self._escape_stage += 1
+        stage = self._escape_stage
+        if stage == 1:
+            self.log("[脱困] 一级：反向微动作 + 随机跳")
+            self._escape_micro(ws)
+        elif stage == 2:
+            self.log("[脱困] 二级：给失败边加惩罚，重新寻路")
+            e = self.patrol._last_edge
+            if e is not None:
+                self.penalize_edge(e)
+            self.patrol.phase = PatrolPhase.PLAN
+        else:
+            self.log("[脱困] 三级：强制下跳重置")
+            self.motion.down_jump(self.get_player_y, timeout_sec=1.2)
+            self._escape_stage = 0
+        self._stuck_ref = None
+        self.enter(BotState.PATROLLING)
+
+    def _escape_micro(self, ws: WorldState) -> None:
+        pos = ws.player_xy
+        if pos is None:
+            self.motion.jump_step(None, stationary=True, get_player_y=self.get_player_y)
+            return
+        # 往反方向走 0.4s（走位函数自己闭环，这里只借它的按键时序）
+        back = float(pos[0]) + (140.0 if ws.facing >= 0 else -140.0)
+        self.motion.walk_to_x(back, self.get_player_x, tolerance=10,
+                              timeout_sec=0.4, platform_bounds=None,
+                              stop_event=self.stop_event)
+        self.motion.jump_step(random.choice(["left", "right"]),
+                              get_player_y=self.get_player_y)
+
+    # ---------------------------------------------------------------- §6.1 卡死
+    def _watch_stuck(self, ws: WorldState, want_move: bool) -> None:
+        pos = ws.world_pos or ws.player_xy
+        if not want_move or pos is None:
+            self._stuck_ref = None
+            return
+        now = time.perf_counter()
+        if self._stuck_ref is None:
+            self._stuck_ref = (float(pos[0]), float(pos[1]), now)
+            return
+        x0, y0, t0 = self._stuck_ref
+        if abs(float(pos[0]) - x0) > self.stuck_dx or abs(float(pos[1]) - y0) > self.stuck_dy:
+            self._stuck_ref = (float(pos[0]), float(pos[1]), now)
+            return
+        if now - t0 >= self.stuck_sec:
+            self._escape_stage = 0
+            self.enter(BotState.UNSTUCK)
+
+    # ---------------------------------------------------------------- 04 §6 换图
+    def goto_platform(self, pid: int, deadline: Optional[float] = None,
+                      verify_sec: float = 0.25) -> bool:
+        """04 §6 步骤 2「图内导航」：从当前平台逐边走到 `pid`。
+
+        完全复用巡航那套边执行（`patrol._run_edge` + 落点校验），不重写动作。
+        与巡航的区别只有一个：**到了就返回**，不进入 DWELLING 继续下一个目标。
+        """
+        if self.topo is None:
+            return False
+        if deadline is None:
+            deadline = time.perf_counter() + 25.0
+        path: List[PlatformEdge] = []
+        ei = 0
+        fails = 0
+        while time.perf_counter() < deadline:
+            # 热重排（用户点「确定」）要能打断换层：不查这个的话，一次爬绳
+            # 最坏 20s，点完等于没反应。返回后下一拍 `_apply_pending` 会按新计划走。
+            if self._halt.is_set():
+                self.log("[换图] 收到重排请求，中止换层")
+                return False
+            self._check_focus("focus_goto", every=8.0)
+            ws = self._read()
+            if ws is None:
+                time.sleep(0.05)
+                continue
+            cur = self.platform_of(ws)
+            if cur is None:
+                time.sleep(0.05)
+                continue
+            if cur == pid:
+                return True
+            if not path or ei >= len(path):
+                path = self.topo.find_path(cur, pid, extra_cost=self.edge_penalty)
+                ei = 0
+                if not path:
+                    self.log("[换图] P%s → P%s 无路可走" % (cur, pid))
+                    return False
+            e = path[ei]
+            self.log("[换图] 第%d/%d段 %s P%s→P%s"
+                     % (ei + 1, len(path), e.action, e.from_id, e.to_id))
+            self.patrol._last_edge = e
+            self.patrol._run_edge(e, ws, allow_interrupt=False)
+            time.sleep(verify_sec)
+            ws2 = self._read()
+            pid2 = self.platform_of(ws2) if ws2 is not None else None
+            if pid2 == e.to_id:
+                ei += 1
+                fails = 0
+            elif pid2 == cur:
+                # 原地没动：同一段再试一次，连败就惩罚换路（同 05 §6.2 二级）
+                fails += 1
+                if fails >= self.edge_fail_max:
+                    self.penalize_edge(e)
+                    fails = 0
+                    path = []
+            else:
+                # 落到第三个平台：位置不可信，整条重规划
+                path = []
+        self.log("[换图] 走到 P%s 超时" % pid)
+        return False
+
+    def goto_portal(self, portal_x: float, platform_id: Optional[int] = None,
+                    tolerance: int = 18, timeout_sec: float = 25.0) -> bool:
+        """04 §6 步骤 2+3：走到出口门所在 Foothold → 精确走到门 x → 发瞬时 Up。
+
+        文档原文：
+            2. 图内导航：使用 PlatformGraph 规划走到当前地图出口传送门所在的 Foothold
+            3. 进门交互：`MotionController.walk_to_x(portal.x)` 精准到位后，发送瞬时 Up
+        步骤 4（切图确认）不在这里 —— 由调用方等 OCR 换图，见 `core/travel.py`。
+
+        返回 True 表示 Up 已发出；**不代表换图成功**（那要靠 OCR 确认）。
+        """
+        m = self.motion
+        deadline = time.perf_counter() + max(5.0, timeout_sec)
+        if platform_id is not None and self.topo is not None:
+            if not self.goto_platform(int(platform_id), deadline=deadline):
+                self.log("[换图] 到不了门所在平台 P%s" % platform_id)
+                return False
+        pid = platform_id
+        if pid is None:
+            ws = self._read()
+            pid = self.platform_of(ws) if ws is not None else None
+        x = self.get_player_x()
+        if x is None:
+            self.log("[换图] 读不到坐标，不能精走到门 x=%.0f" % portal_x)
+            return False
+        dist = abs(float(portal_x) - float(x))
+        to = max(float(m.c_walk.get("timeout", 3.5)),
+                 dist / max(1.0, self.patrol.walk_speed) * 1.6)
+        ok = m.walk_to_x(float(portal_x), self.get_player_x, tolerance=tolerance,
+                         stop_event=self.stop_event,
+                         platform_bounds=self.platform_bounds(pid), timeout_sec=to)
+        if m.last_walk_priority_interrupted:
+            self.log("[换图] 走门途中被怪打断")
+            return False
+        if not ok:
+            self.log("[换图] 没走到门口 x=%.0f（还差 %.0fpx）"
+                     % (portal_x, abs(float(portal_x) - float(self.get_player_x() or portal_x))))
+            return False
+        m.release_dir()
+        time.sleep(0.06)
+        self.log("[换图] 已在门 x=%.0f，发 Up" % portal_x)
+        return m.press_up()
+
+
+    # ---------------------------------------------------------------- 失败边惩罚
+    def penalize_edge(self, e: PlatformEdge) -> None:
+        self._edge_pen[(e.from_id, e.to_id, e.action)] = time.perf_counter() + self.penalty_ttl
+
+    def edge_penalty(self, e: PlatformEdge) -> float:
+        until = self._edge_pen.get((e.from_id, e.to_id, e.action))
+        return self.penalty_sec if (until and time.perf_counter() < until) else 0.0
+
+    # ---------------------------------------------------------------- 坐标/平台
+    def _pos(self) -> Optional[Tuple[float, float]]:
+        if self.pos_getter is not None:
+            try:
+                p = self.pos_getter()
+            except Exception:
+                p = None
+            # 注入实时读取器之后就不再回落快照：快照 player_xy 是画面坐标，
+            # 而 05 §4 的 target_x / platform_bounds 都是世界坐标。混用不报错，
+            # 只会让 walk_to_x 朝错误方向一路走到墙边 —— 宁可返回 None 让它超时。
+            return (float(p[0]), float(p[1])) if p is not None else None
+        ws = self._ws_cache
+        return ws.player_xy if ws is not None else None
+
+    def get_player_x(self) -> Optional[float]:
+        p = self._pos()
+        return float(p[0]) if p is not None else None
+
+    def get_player_y(self) -> Optional[float]:
+        p = self._pos()
+        return float(p[1]) if p is not None else None
+
+    def platform_of(self, ws: Optional[WorldState]) -> Optional[int]:
+        """当前所在平台。只认 WorldCoord 吸附出来的结果。
+
+        这里原来有个兜底：platform_id 为空时调 topo.platform_at() 再猜一次。
+        那个函数底层是 nearest_platform()，只按 x 筛选、y 没有任何门限，永远返回
+        一个平台 —— 人悬在半空（实测 y=45，而 P6 面在 y=-85）也会被塞给 P6，
+        于是「明明在楼下两层却判定到位、原地开打」。
+        而 WorldCoord.solve() 本来就用带 y_tol 的 snap() 算过一遍，这里再猜一次
+        零信息增益，只注入错误。解不出就返回 None，让上层按「不知道在哪层」处理。
+        """
+        if ws is None or ws.platform_id is None:
+            return None
+        return int(ws.platform_id)
+
+    def platform_node(self, pid: Optional[int]):
+        if self.topo is None or pid is None:
+            return None
+        return self.topo._by_id.get(int(pid))
+
+    def platform_bounds(self, pid: Optional[int]) -> Optional[Tuple[float, float]]:
+        n = self.platform_node(pid)
+        return (n.x_min, n.x_max) if n is not None else None
+
+    def _should_approach(self, ws: WorldState) -> bool:
+        t = ws.fresh_target()
+        # 能打到（含只需转身）就不用走过去
+        if t is None or ws.can_reach():
+            return False
+        if ws.player_xy is None:
+            return False
+        center = getattr(t, "center", None)
+        if center is None:
+            return False
+        if abs(float(center[1]) - float(ws.player_xy[1])) > _SAME_FLOOR_DY:
+            return False              # 跨层怪不追（04 §8）
+        if float(getattr(t, "distance", 0.0)) > 420.0:
+            return False
+        return True
+
+    # ---------------------------------------------------------------- 诊断
+    def describe(self) -> str:
+        return "%s %.1fs | %s | 攻击%d 逼近%d 脱困%d 换态%d" % (
+            self.state.value, time.perf_counter() - self.state_since,
+            self.patrol.describe(), self.counters["attacks"],
+            self.counters["approaches"], self.counters["unstuck"],
+            self.counters["state_changes"])

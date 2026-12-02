@@ -1,0 +1,20 @@
+{
+  "window": {
+    "title_keyword": "冒险岛"
+  },
+  "capture": {
+    "crop": [
+      0,
+      0,
+      1366,
+      768
+    ]
+  },
+  "patrol": {
+    "platforms": [],
+    "mode": "hold",
+    "hold": {
+      "k": 1.0
+    }
+  }
+}

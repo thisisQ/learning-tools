@@ -1,0 +1,431 @@
+"""L3 多目标时序追踪（03 §5）+ 攻击新鲜度硬门控（§6）+ 锁敌保持（§7）。
+
+设计口径与文档的差异都写在注释里，全部是「实测/帧率」逼出来的，不是随手改：
+
+1. **buffer_sec 默认 0.35 而不是文档的 0.12**。文档按 60fps 写，0.12s ≈ 7 帧；
+   本机抓屏 + 活跃集检测在 10~20fps，0.12s 只够 1~2 帧，漏一帧就把轨迹删掉，
+   下一帧重新建号 → track_id 狂跳、锁敌永远保不住。0.35s ≈ 3~5 帧，
+   刚好扛住受击闪白（约 0.2s）+ 一两帧漏检。
+2. **关联必须同类（mob_id 相同）**。文档只提距离与 IoU，但同屏两只不同种的怪
+   贴着走时，按距离贪心会互相串号，攻击目标一帧换一只。
+3. **相机位移补偿 `shift`**：角色走动时整屏怪一起平移，10fps 下走速能到
+   40~80px/帧，超过文档 65px 关联门限。上层把「本帧相对上帧的画面位移」传进来，
+   关联前先补偿，门限才有意义。
+4. `consecutive_full_scan_misses` 只在**完整扫描**（全库/该图活跃集全扫）时累加；
+   活跃集只扫 3 只怪的快路径不算，漏检靠 obs_age 兜。
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from .matcher import Detection, _iou
+
+# 03 §6.2 的常量
+ATTACK_OBSERVATION_MAX_AGE_SEC = 0.50
+ATTACK_OBSERVATION_MAX_MISSES = 20
+
+
+# --------------------------------------------------------------------------- 数据模型
+
+@dataclass
+class TrackedMob:
+    """03 §2.1。字段名与文档一致，另加 matcher 需要的 id 与锚点。"""
+    track_id: int
+    name: str
+    bbox: Tuple[int, int, int, int]
+    cx: float
+    cy: float
+    w: float
+    h: float
+    score: float
+    mob_id: int = 0
+    corr: float = 0.0
+    anchor: Tuple[int, int] = (0, 0)
+    block: str = ""
+    vx: float = 0.0                       # px/帧（按 60fps 归一，与文档公式一致）
+    vy: float = 0.0
+    hits: int = 1
+    time_since_update_sec: float = 0.0
+    last_update_ts: float = field(default_factory=time.perf_counter)
+    last_track_ts: float = field(default_factory=time.perf_counter)
+    consecutive_full_scan_misses: int = 0
+    attack_observation_hard_timeout_sec: float = ATTACK_OBSERVATION_MAX_AGE_SEC
+    attack_observation_hard_timeout_enabled: bool = True
+    # 滤波系数（来自 config.mot，照 §5 的 0.65/0.75/3.0/0.2 默认值）
+    ema_alpha: float = 0.65
+    pos_alpha: float = 0.75
+    vel_decay: float = 3.0
+    vel_floor: float = 0.2
+
+    # ---------------- 03 §5.1 物理预测外推 ----------------
+    def predict(self, dt_sec: float, now: Optional[float] = None) -> None:
+        if dt_sec <= 0:
+            return
+        decay = max(self.vel_floor, 1.0 - dt_sec * self.vel_decay)
+        self.cx += self.vx * dt_sec * 60.0 * decay
+        self.cy += self.vy * dt_sec * 60.0 * decay
+        self.bbox = (int(self.cx - self.w / 2), int(self.cy - self.h / 2),
+                     int(self.w), int(self.h))
+        self.time_since_update_sec += dt_sec
+        # now 只在离线回放/自测时用假时钟传进来；线上跑真实 perf_counter
+        self.last_track_ts = time.perf_counter() if now is None else float(now)
+
+    # ---------------- 03 §5.2 观测关联与平滑更新 ----------------
+    def update(self, det: Detection, current_ts: float) -> None:
+        # 中心直接用 Detection.cx/cy —— 那里带上了峰值邻域的亚像素偏移（03 §4）。
+        # 从 box 重算会把亚像素丢掉（box 是整数，画框/IoU 用它就够）。
+        new_w, new_h = float(det.box[2]), float(det.box[3])
+        new_cx = det.cx
+        new_cy = det.cy
+
+        dt = max(0.005, current_ts - self.last_update_ts)
+        inst_vx = (new_cx - self.cx) / (dt * 60.0)
+        inst_vy = (new_cy - self.cy) / (dt * 60.0)
+
+        self.vx = (1.0 - self.ema_alpha) * self.vx + self.ema_alpha * inst_vx
+        self.vy = (1.0 - self.ema_alpha) * self.vy + self.ema_alpha * inst_vy
+        self.cx = self.pos_alpha * new_cx + (1.0 - self.pos_alpha) * self.cx
+        self.cy = self.pos_alpha * new_cy + (1.0 - self.pos_alpha) * self.cy
+        self.w = 0.7 * new_w + 0.3 * self.w
+        self.h = 0.7 * new_h + 0.3 * self.h
+
+        self.bbox = (int(self.cx - self.w / 2), int(self.cy - self.h / 2),
+                     int(self.w), int(self.h))
+        self.score = det.score
+        self.corr = det.corr
+        self.anchor = det.anchor
+        self.block = det.block
+        self.mob_id = det.mob_id
+        self.name = det.name
+        self.hits += 1
+        self.time_since_update_sec = 0.0
+        self.last_update_ts = current_ts
+        self.last_track_ts = current_ts
+        self.consecutive_full_scan_misses = 0
+
+    def is_fresh_for_attack(self, now: Optional[float] = None) -> bool:
+        """03 §6：只看「真实模板命中」的时间，不看外推。"""
+        if not self.attack_observation_hard_timeout_enabled:
+            return True
+        return is_fresh_attack_observation(self, now)
+
+
+@dataclass
+class MonsterTarget:
+    """03 §2.2。上层战斗状态机只吃这个快照，不直接碰 TrackedMob。"""
+    name: str
+    bbox: Tuple[int, int, int, int]
+    center: Tuple[int, int]
+    score: float
+    distance: float
+    is_in_attack_range: bool = False
+    # 02 §6.2：不在前盒、但在「转身后能打到」的区域里。
+    # 有这个标记才允许进 ATTACKING —— 否则身后的怪 pick_target 直接丢掉，
+    # 战斗线程连「身后有只怪」都不知道（这正是 2026-12-01 之前的状态）。
+    needs_turn: bool = False
+    relative_direction: str = "right"
+    track_id: Optional[int] = None
+    last_update_ts: float = 0.0
+    consecutive_full_scan_misses: int = 0
+    is_fresh_for_attack: bool = False
+    mob_id: int = 0
+    anchor: Tuple[int, int] = (0, 0)          # 面部锚点，瞄准用（03 §3.2）
+    hits: int = 1
+
+    def describe(self) -> str:
+        return "%s#%s(%d,%d) d=%.0f %s%s" % (
+            self.name, self.track_id, self.center[0], self.center[1], self.distance,
+            self.relative_direction, " 新鲜" if self.is_fresh_for_attack else " 过期")
+
+
+# --------------------------------------------------------------------------- §6 硬门控
+
+def is_fresh_attack_observation(target, now: Optional[float] = None) -> bool:
+    """03 §6.2 逐条实现。判定「这个目标能不能打」，绝不打空挥、不打尸体。
+
+    怪物死亡后还有约 0.5s 消散动画，速度外推照样能画出框；一旦把外推位置
+    当真实观测，脚本就会对空气挥刀。
+    """
+    current = time.perf_counter() if now is None else float(now)
+    last_update = getattr(target, "last_update_ts", None)
+    if last_update is None:
+        return False
+    obs_age = current - float(last_update)
+    max_age = float(getattr(target, "attack_observation_hard_timeout_sec",
+                            ATTACK_OBSERVATION_MAX_AGE_SEC)
+                    or ATTACK_OBSERVATION_MAX_AGE_SEC)
+
+    # 1) 硬超时：超过时限没有真实模板命中 → 直接判死
+    if obs_age > max_age:
+        return False
+
+    # 2) 光流/外推仍在 300ms 内刷新 → 允许（框还能画，但下面第 3 条仍要过）
+    track_age = current - float(getattr(target, "last_track_ts", 0.0) or 0.0)
+    if track_age <= 0.30:
+        return obs_age <= max_age
+
+    # 3) 扫描漏检次数兜底
+    misses = int(getattr(target, "consecutive_full_scan_misses", 0) or 0)
+    return misses <= ATTACK_OBSERVATION_MAX_MISSES and obs_age <= max_age
+
+
+# --------------------------------------------------------------------------- §5 追踪器
+
+class MobTracker:
+    """贪心关联的多目标追踪。
+
+    用法（引擎每帧一次）：
+        tracks = tracker.step(det_result.detections, ts=det_result.ts,
+                              full_scan=did_full_scan, shift=(dx, dy))
+        target = tracker.pick_target(tracks, player_pos=(px, py), facing=1)
+    """
+
+    def __init__(self, cfg: Optional[dict] = None) -> None:
+        c = dict(cfg or {})
+        self.assoc_dist = float(c.get("assoc_dist", 65.0))
+        self.assoc_iou = float(c.get("assoc_iou", 0.05))
+        # 文档 0.12 是 60fps 口径（≈7 帧）；本机 10~20fps，按 3~5 帧取 0.35
+        self.buffer_sec = float(c.get("buffer_sec", 0.35))
+        # 自适应缓冲：真正用的阈值是 `_buf`（每帧按实测检测间隔算）。
+        # 固定模式下 `_buf` 恒等于 buffer_sec，与改动前完全一致。
+        self.buffer_adaptive = bool(c.get("buffer_adaptive", True))
+        self.buffer_frames = float(c.get("buffer_frames", 3.0))
+        self._dt_avg: Optional[float] = None
+        self._buf = self.buffer_sec
+        self.max_misses = int(c.get("max_misses", 3))
+        self.vel_decay = float(c.get("vel_decay", 3.0))
+        self.vel_floor = float(c.get("vel_floor", 0.2))
+        self.ema_alpha = float(c.get("ema_alpha", 0.65))
+        self.pos_alpha = float(c.get("pos_alpha", 0.75))
+        self.hold_sec = float(c.get("hold_sec", 0.15))
+        self.max_age = float(c.get("attack_max_age", ATTACK_OBSERVATION_MAX_AGE_SEC))
+        self.max_misses_for_attack = int(c.get("attack_max_misses",
+                                               ATTACK_OBSERVATION_MAX_MISSES))
+        self.min_hits = int(c.get("min_hits", 1))   # 起号即用；>1 会漏掉刚进屏的怪
+
+        self.tracks: List[TrackedMob] = []
+        self._next_id = 1
+        self._last_ts: Optional[float] = None
+        self._locked_id: Optional[int] = None
+        self._locked_until = 0.0
+        self.stats: Dict[str, float] = {}
+
+    # ---------------- 主循环 ----------------
+    def step(self, detections: Sequence[Detection], ts: Optional[float] = None,
+             full_scan: bool = True, shift: Tuple[float, float] = (0.0, 0.0)
+             ) -> List[TrackedMob]:
+        now = time.perf_counter() if ts is None else float(ts)
+        dt = 0.0 if self._last_ts is None else max(0.0, now - self._last_ts)
+        self._last_ts = now
+        # 回收阈值每帧重算（检测耗时浮动时固定值会过时）
+        self._buf = self._calc_buffer(dt)
+
+        # 1) 预测：所有人都往前推一步（包含相机位移）
+        for t in self.tracks:
+            t.attack_observation_hard_timeout_sec = self.max_age
+            t.predict(dt, now)
+            if shift != (0.0, 0.0):
+                t.cx += shift[0]
+                t.cy += shift[1]
+                t.bbox = (int(t.cx - t.w / 2), int(t.cy - t.h / 2),
+                          int(t.w), int(t.h))
+
+        # 2) 关联：同类 + (中心距 < 门限 或 IoU > 门限)，贪心取最近
+        pairs: List[Tuple[float, float, int, int]] = []
+        for ti, t in enumerate(self.tracks):
+            for di, d in enumerate(detections):
+                if d.mob_id and t.mob_id and d.mob_id != t.mob_id:
+                    continue
+                dist = ((t.cx - d.cx) ** 2 + (t.cy - d.cy) ** 2) ** 0.5
+                iou = _iou(t.bbox, d.box)
+                if dist > self.assoc_dist and iou < self.assoc_iou:
+                    continue
+                pairs.append((dist, -iou, ti, di))
+        pairs.sort()
+
+        used_t: set = set()
+        used_d: set = set()
+        matched = 0
+        for _dist, _noiu, ti, di in pairs:
+            if ti in used_t or di in used_d:
+                continue
+            used_t.add(ti)
+            used_d.add(di)
+            self.tracks[ti].update(detections[di], now)
+            matched += 1
+
+        # 3) 未匹配观测 → 新轨迹
+        #    刚建号的轨迹下面必须跳过「未匹配」分支：它们本来就不可能在 used_t 里，
+        #    不跳的话每只新怪一进屏就白背 1 次漏检（3 次就回收），实测回放能看见「漏1」。
+        born_ids: set = set()
+        for di, d in enumerate(detections):
+            if di in used_d:
+                continue
+            t = self._spawn(d, now)
+            born_ids.add(t.track_id)
+            self.tracks.append(t)
+
+        # 4) 未匹配轨迹 → 漏检计数 + 回收（03 §5.3）
+        alive: List[TrackedMob] = []
+        dropped = 0
+        for ti, t in enumerate(self.tracks):
+            if ti in used_t or t.track_id in born_ids:
+                alive.append(t)
+                continue
+            if full_scan:
+                t.consecutive_full_scan_misses += 1
+            if (t.time_since_update_sec > self._buf
+                    or t.consecutive_full_scan_misses >= self.max_misses):
+                dropped += 1
+                continue
+            alive.append(t)
+        self.tracks = alive
+
+        if self._locked_id is not None and not any(
+                t.track_id == self._locked_id for t in self.tracks):
+            self._locked_id = None
+
+        self.stats = {
+            "det": len(detections), "tracks": len(self.tracks),
+            "matched": matched, "born": len(born_ids), "dropped": dropped,
+            "dt": dt, "buffer": self._buf,
+        }
+        return self.tracks
+
+    def _calc_buffer(self, dt: float) -> float:
+        """本帧的轨迹回收阈值（秒）。
+
+        文档 §5.3 给的是固定 0.12s，那是 60fps 口径（≈7 帧）。本机检测频率一直
+        在变：精检提速前 1.5Hz（0.67s/次），提速后 3.7Hz（0.27s/次），固定值
+        要么太短（漏 1~2 次就删轨迹、track_id 跳号、锁敌丢目标），要么太长
+        （死怪的框在画面上多飘）。所以按实测间隔算：缓冲 = N 个检测周期。
+        """
+        if not self.buffer_adaptive:
+            return self.buffer_sec
+        if dt > 0:
+            # 用指数平滑而不是当次 dt：检测耗时本身会抖（一次 200ms 一次 400ms），
+            # 跟着当次跳会让阈值晃，轨迹时删时留。
+            a = 0.2
+            self._dt_avg = dt if self._dt_avg is None else (1.0 - a) * self._dt_avg + a * dt
+        if self._dt_avg is None:
+            return self.buffer_sec
+        return max(self.buffer_sec, self.buffer_frames * self._dt_avg)
+
+    def _spawn(self, det: Detection, now: float) -> TrackedMob:
+        x, y, w, h = det.box
+        t = TrackedMob(
+            track_id=self._next_id, name=det.name, mob_id=det.mob_id,
+            bbox=(int(x), int(y), int(w), int(h)),
+            cx=det.cx, cy=det.cy,          # 带亚像素偏移，和 update() 保持一致
+            w=float(w), h=float(h), score=det.score,
+            corr=det.corr, anchor=det.anchor, block=det.block,
+            last_update_ts=now, last_track_ts=now,
+            attack_observation_hard_timeout_sec=self.max_age,
+            ema_alpha=self.ema_alpha, pos_alpha=self.pos_alpha,
+            vel_decay=self.vel_decay, vel_floor=self.vel_floor,
+        )
+        self._next_id += 1
+        return t
+
+    # ---------------- 快照 ----------------
+    def snapshot(self, t: TrackedMob, player_pos: Optional[Tuple[float, float]] = None,
+                 attack_rect: Optional[Tuple[float, float, float, float]] = None,
+                 facing: int = 1, now: Optional[float] = None,
+                 rear_rect: Optional[Tuple[float, float, float, float]] = None
+                 ) -> MonsterTarget:
+        cur = time.perf_counter() if now is None else float(now)
+        px, py = (player_pos if player_pos else (t.cx, t.cy))
+        ax, ay = t.anchor if t.anchor != (0, 0) else (t.cx, t.cy)
+        dist = ((ax - px) ** 2 + (ay - py) ** 2) ** 0.5
+        in_range = True
+        needs_turn = False
+        if attack_rect is not None:
+            x0, y0, x1, y1 = attack_rect
+            in_range = (x0 <= ax <= x1) and (y0 <= ay <= y1)
+            if not in_range and rear_rect is not None:
+                rx0, ry0, rx1, ry1 = rear_rect
+                needs_turn = (rx0 <= ax <= rx1) and (ry0 <= ay <= ry1)
+        return MonsterTarget(
+            name=t.name, bbox=t.bbox, center=(int(t.cx), int(t.cy)),
+            score=t.score, distance=dist, is_in_attack_range=in_range,
+            needs_turn=needs_turn,
+            relative_direction="right" if ax >= px else "left",
+            track_id=t.track_id, last_update_ts=t.last_update_ts,
+            consecutive_full_scan_misses=t.consecutive_full_scan_misses,
+            is_fresh_for_attack=t.is_fresh_for_attack(cur),
+            mob_id=t.mob_id, anchor=t.anchor, hits=t.hits,
+        )
+
+    # ---------------- 03 §7 索敌 + 保持 ----------------
+    def pick_target(self, tracks: Optional[Sequence[TrackedMob]] = None,
+                    player_pos: Optional[Tuple[float, float]] = None,
+                    facing: int = 1,
+                    attack_rect: Optional[Tuple[float, float, float, float]] = None,
+                    rear_rect: Optional[Tuple[float, float, float, float]] = None,
+                    require_fresh: bool = True,
+                    prefer_facing: bool = True,
+                    now: Optional[float] = None) -> Optional[MonsterTarget]:
+        """技能/普攻要打谁。返回 None = 视野里没有可打的目标。
+
+        优先序（03 §7.1）：攻击盒内 > 方位一致 > 距离近。
+        保持（§7.2）：0.15s 内锁过且仍新鲜就继续打它，防单帧抖动来回换目标。
+
+        02 §6.2 补充：身后回身盒（rear_rect）命中的目标也算候选，标记
+        `needs_turn=True`，优先级低于前盒。战斗层看到它先转身再打。
+        没有这一条，身后的怪会被这里直接丢掉，状态机根本不知道它在。
+        """
+        cur = time.perf_counter() if now is None else float(now)
+        pool = list(self.tracks if tracks is None else tracks)
+        cands: List[MonsterTarget] = []
+        for t in pool:
+            snap = self.snapshot(t, player_pos, attack_rect, facing, cur, rear_rect)
+            if attack_rect is not None and not (snap.is_in_attack_range or snap.needs_turn):
+                continue
+            if require_fresh and not snap.is_fresh_for_attack:
+                continue
+            cands.append(snap)
+        if not cands:
+            self._locked_id = None
+            return None
+
+        # Hold Latch：先看上一轮锁的那只还在不在
+        if self._locked_id is not None and cur < self._locked_until:
+            for c in cands:
+                if c.track_id == self._locked_id:
+                    return c
+
+        def key(c: MonsterTarget):
+            # 02 §6.2：能直接打 > 只需转身 > 其它
+            reach = 0 if c.is_in_attack_range else (1 if c.needs_turn else 2)
+            same_side = 0 if (c.relative_direction == ("right" if facing >= 0 else "left")) else 1
+            return (reach, (same_side if prefer_facing else 0), c.distance)
+
+        best = min(cands, key=key)
+        if best.track_id != self._locked_id:
+            self._locked_id = best.track_id
+            self._locked_until = cur + self.hold_sec
+        return best
+
+    # ---------------- 其它 ----------------
+    def reset(self) -> None:
+        self.tracks.clear()
+        self._next_id = 1
+        self._last_ts = None
+        self._locked_id = None
+        self._locked_until = 0.0
+        self._dt_avg = None
+        self._buf = self.buffer_sec
+
+    def fresh_tracks(self, now: Optional[float] = None) -> List[TrackedMob]:
+        return [t for t in self.tracks if t.is_fresh_for_attack(now)]
+
+    def describe(self) -> str:
+        s = self.stats
+        return ("轨迹 %d（关联 %s 新生 %s 回收 %s）| dt %.0fms | 门限 %.0fpx 缓冲 %.2fs%s"
+                % (s.get("tracks", len(self.tracks)), s.get("matched", "-"),
+                   s.get("born", "-"), s.get("dropped", "-"),
+                   s.get("dt", 0.0) * 1000, self.assoc_dist,
+                   s.get("buffer", self.buffer_sec),
+                   "（自适应）" if self.buffer_adaptive else ""))

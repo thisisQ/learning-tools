@@ -1,0 +1,249 @@
+# -*- coding: utf-8 -*-
+"""L1 输入驱动：**只走 Pico 开发板**（USB HID 输出）。
+
+为什么不走 SendInput 扫描码（文档 05 §7）：你的按键是从开发板以真实 HID 报文
+发出去的，游戏侧看到的是硬件设备。塞进同一个类里会让人误以为两条路可以互换，
+实际上时序特性完全不同，所以这里只保留一条通道。
+
+协议（与固件约定）：
+    ID                       -> ID:SingleAutoPico
+    KD <hid>                 -> 按下
+    KU <hid>                 -> 抬起
+    PRESS <hid> <ms>         -> 端侧原子按下-延时-抬起（不受串口抖动影响）
+    RELEASE                  -> 全部松开
+"""
+
+from __future__ import annotations
+
+import random
+import time
+from typing import Iterable, List, Optional, Tuple
+
+# ---- USB HID Usage ID（Keyboard/Keypad page 0x07）----
+HID: dict = {
+    "ctrl": 0xE0, "lctrl": 0xE0, "rctrl": 0xE4,
+    "shift": 0xE1, "lshift": 0xE1, "rshift": 0xE5,
+    "alt": 0xE2, "lalt": 0xE2, "ralt": 0xE6,
+    "space": 0x2C, "enter": 0x28, "esc": 0x29, "tab": 0x2B,
+    "backspace": 0x2A, "delete": 0x4C,
+    "left": 0x50, "right": 0x4F, "up": 0x52, "down": 0x51,
+    "insert": 0x49, "home": 0x4A, "end": 0x4D, "pageup": 0x4B, "pagedown": 0x4E,
+    "minus": 0x2D, "equal": 0x2E, "leftbracket": 0x2F, "rightbracket": 0x30,
+    "backslash": 0x31, "semicolon": 0x33, "quote": 0x34, "comma": 0x36,
+    "period": 0x37, "slash": 0x38, "grave": 0x35, "capslock": 0x39,
+}
+for _i, _c in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    HID[_c] = 0x04 + _i
+for _i, _n in enumerate("123456789"):
+    HID[_n] = 0x1E + _i
+HID["0"] = 0x27
+for _i in range(1, 13):
+    HID["f%d" % _i] = 0x3A + _i - 1
+
+
+def hid_of(key: str) -> int:
+    k = str(key).strip().lower()
+    if k in HID:
+        return HID[k]
+    if len(k) == 1:
+        if "a" <= k <= "z":
+            return 0x04 + (ord(k) - ord("a"))
+        if "1" <= k <= "9":
+            return 0x1E + (ord(k) - ord("1"))
+        if k == "0":
+            return 0x27
+    raise ValueError("未知按键: %s" % key)
+
+
+def list_ports() -> List[Tuple[str, str]]:
+    try:
+        import serial.tools.list_ports as lp
+        return [(p.device, p.description or "") for p in lp.comports()]
+    except Exception:
+        return []
+
+
+def probe(port: str, timeout: float = 2.0) -> bool:
+    try:
+        import serial
+        with serial.Serial(port, baudrate=115200, timeout=timeout) as s:
+            s.reset_input_buffer()
+            s.write(b"ID\n")
+            s.flush()
+            end = time.time() + timeout
+            while time.time() < end:
+                line = s.readline().decode("utf-8", "ignore").strip()
+                if line.startswith("ID:SingleAutoPico"):
+                    return True
+        return False
+    except Exception:
+        return False
+
+
+def auto_detect(timeout: float = 1.5) -> str:
+    """找到刷过固件的板子就返回端口，找不到返回空串。
+
+    不做"看着像就猜"：没握手的串口写进去没人执行，上层只会以为按键无效，
+    进而把错误结论记进地图/轨迹。宁可报错让人去插板子。
+    """
+    ports = list_ports()
+    ok = [dev for dev, _d in ports if probe(dev, timeout=timeout)]
+    return ok[0] if len(ok) == 1 else ""
+
+
+class InputDriver:
+    """所有按键出口。上层只认这里的 key_down / key_up / tap，不碰串口。"""
+
+    def __init__(self, port: str = "", baudrate: int = 115200, timeout: float = 0.5,
+                 random_delay_ms: int = 8, log=None):
+        self.log = log or (lambda m: None)
+        self.random_delay_ms = max(0, int(random_delay_ms))
+        self.port = port or auto_detect()
+        self.baudrate = baudrate
+        self.timeout = timeout
+        self.verified = False
+        self._ser = None
+        self._held: set = set()
+        if self.port:
+            self._open()
+
+    # ---------------------------------------------------------------- 连接
+    def _open(self) -> bool:
+        import serial
+        try:
+            self._ser = serial.Serial(self.port, baudrate=self.baudrate, timeout=self.timeout)
+            self._ser.reset_input_buffer()
+            time.sleep(0.2)
+        except Exception as e:
+            self.log("[Pico] 打开串口 %s 失败: %s" % (self.port, e))
+            self._ser = None
+            self.verified = False
+            return False
+        self.verified = self.ping().startswith("ID:SingleAutoPico")
+        if not self.verified:
+            self.log("[Pico] %s 未应答固件握手，按键将被拦截" % self.port)
+        return self.verified
+
+    def ping(self) -> str:
+        if not self._ser:
+            return ""
+        try:
+            self._ser.reset_input_buffer()
+            self._ser.write(b"ID\n")
+            self._ser.flush()
+            end = time.time() + max(1.0, self.timeout)
+            while time.time() < end:
+                line = self._ser.readline().decode("utf-8", "ignore").strip()
+                if line.startswith("ID:"):
+                    return line
+        except Exception:
+            pass
+        return ""
+
+    def reconnect(self) -> bool:
+        """USB CDC 掉线（供电抖动 / 枚举重建）后原地重开，不用重启程序。"""
+        if not self.port:
+            self.port = auto_detect()
+            if not self.port:
+                return False
+        try:
+            if self._ser:
+                self._ser.close()
+        except Exception:
+            pass
+        time.sleep(0.3)
+        return self._open()
+
+    def close(self) -> None:
+        try:
+            self.release_all()
+            time.sleep(0.02)
+            if self._ser:
+                self._ser.close()
+        except Exception:
+            pass
+        self._ser = None
+
+    # ---------------------------------------------------------------- 底层
+    def _send(self, line: str) -> bool:
+        if not self._ser or not self.verified:
+            return False
+        try:
+            self._ser.write((line + "\n").encode("utf-8"))
+            self._ser.flush()
+        except Exception as e:
+            self.log("[Pico] 写入失败: %s" % e)
+            self.verified = False
+            return False
+        if self.random_delay_ms:
+            # 拟人化：给每帧按键周期加一点高斯扰动，避免固定节奏
+            time.sleep(random.uniform(0, self.random_delay_ms) / 1000.0)
+        return True
+
+    # ---------------------------------------------------------------- 键盘
+    def key_down(self, key: str) -> None:
+        code = hid_of(key)
+        if self._send("KD %d" % code):
+            self._held.add(code)
+
+    def key_up(self, key: str) -> None:
+        code = hid_of(key)
+        if self._send("KU %d" % code):
+            self._held.discard(code)
+
+    def tap(self, key: str, hold: float = 0.05) -> None:
+        """端侧原子 PRESS：按下和抬起在同一块板子上连着做，避免串口抖动拆成两次。"""
+        self._send("PRESS %d %d" % (hid_of(key), int(max(0.01, hold) * 1000)))
+
+    # 兼容文档里的命名（05 §5 用 tap_key）
+    tap_key = tap
+
+    def combo(self, keys: Iterable[str], gap: float = 0.02) -> None:
+        codes = [hid_of(k) for k in keys]
+        for c in codes:
+            self._send("KD %d" % c)
+            if gap:
+                time.sleep(gap)
+        time.sleep(0.02)
+        for c in reversed(codes):
+            self._send("KU %d" % c)
+
+    def macro(self, keys: Iterable[str], gap: float = 0.02, hold: float = 0.03) -> None:
+        parts = ["PRESS %d %d" % (hid_of(k), int(hold * 1000)) for k in keys]
+        self._send("MACRO " + ";".join(parts))
+
+    def release_all(self) -> None:
+        """松开全部按键。**不关串口**，停止后还能立刻再启动。"""
+        try:
+            self._send("RELEASE")
+        except Exception:
+            pass
+        self._held.clear()
+
+    def stop_all(self) -> None:
+        """急停：等价于 release_all，语义上给状态机用。"""
+        self.release_all()
+
+    @property
+    def ready(self) -> bool:
+        return bool(self._ser) and self.verified
+
+    # ---------------------------------------------------------------- 鼠标
+    def move_to(self, x: int, y: int) -> None:
+        self._send("MM %d %d" % (int(x), int(y)))
+
+    def move_by(self, dx: int, dy: int) -> None:
+        self._send("MR %d %d" % (int(dx), int(dy)))
+
+    def click(self, x: Optional[int] = None, y: Optional[int] = None,
+              hold: float = 0.04, button: str = "left") -> None:
+        if x is not None and y is not None:
+            self.move_to(x, y)
+            time.sleep(0.02)
+        b = {"left": 1, "right": 2, "middle": 3}.get(button, 1)
+        self._send("CLICK %d %d" % (b, int(max(0.01, hold) * 1000)))
+
+    def wheel(self, delta: int, x: Optional[int] = None, y: Optional[int] = None) -> None:
+        if x is not None and y is not None:
+            self.move_to(x, y)
+        self._send("WHEEL %d" % int(delta))

@@ -1,0 +1,342 @@
+# -*- coding: utf-8 -*-
+"""L3 小地图视口 → 物理世界坐标（01 §5 §6 §7）。
+
+三个坐标系必须分清，混了就是几百像素的错：
+    norm   (0~1)              黄点在**小地图面板**里的相对位置，来自 TrackerResult
+    canvas                    完整缩略图 png（只用于「这张图是不是当前地图」的校验）
+    world  (px，可负)         游戏物理坐标，等于 Foothold 那套，centerX/centerY 可负
+
+世界坐标与小地图分辨率无关：
+    world_x = norm_x * width - centerX
+
+小地图是**整张地图等比缩放进面板**的（104040000 实测：视口 144x118、图内容
+156x128，两向缩放比 0.923/0.922 一致），所以 norm 直接就是整图的归一化位置。
+不需要逆解 offset，也不需要跟 canvas 像素较劲。
+
+## 精度是怎么处理的（01 §6 §7，这是本质问题，别绕）
+
+黄点落在整数面板像素上（实测三叉路 6x6、质心恒 x.5），1 面板像素 ≈ 14~16 世界像素，
+单帧测量天生带 ±7 世界像素量级的误差。**压不下去，只能绕**：
+
+1. 站立时 Y 轴不用测量值，直接换成脚下平台表面高度（platformgraph.snap）
+2. 水平方向交给 HorizontalMotionModel 吃掉量化台阶（01 §7.2）
+3. 黄点与脚底之间的固定偏移用多帧中位数自标定（世界像素，实测 ≈109 ≈ 角色身高）
+
+顺序：norm → world → 运动学 → 吸附。
+"""
+
+from __future__ import annotations
+
+import statistics
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Deque, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from .motionmodel import HorizontalMotionModel
+from .platformgraph import PlatformGraph
+
+# canvas 可信度校验失败后多久重试一次（秒）。成功则永久缓存。
+# 取 1 秒：一次坏帧（对话框遮住小地图）不该让坐标永久消失，也不该每帧重算 Sobel。
+_VERIFY_RETRY_SEC = 1.0
+
+
+@dataclass
+class WorldPos:
+    """最终世界坐标。x/y 是「黄点」口径（与文档一致），要脚底就加 bias。"""
+    x: float
+    y: float
+    source: str = "direct"     # direct 直算 / scroll 卷轴逆解 / geom 几何兜底
+    confident: bool = True
+    offset: Optional[Tuple[float, float]] = None
+    canvas_score: float = 1.0  # canvas 与视口的结构相关分，< verify_min 说明数据不可信
+    # ---- 以下给校准与日志用，不参与决策 ----
+    raw_x: float = 0.0         # 未过运动模型的水平坐标
+    raw_y: float = 0.0         # 未吸附的 Y
+    snap: str = "none"         # platform / ladder / none
+    snap_dy: float = 0.0       # 脚底 - 平台面（世界 px），站立时应接近 0
+    platform_id: Optional[int] = None
+    bias_canvas: float = 0.0   # 当前使用的黄点抬高偏移（画布像素）
+
+
+def _sobel(gray: np.ndarray) -> np.ndarray:
+    """Sobel 梯度幅值 + 轻高斯。用于结构比对，不受亮度极性影响。"""
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    return cv2.GaussianBlur(cv2.magnitude(gx, gy), (3, 3), 0)
+
+
+class FootBiasCalibrator:
+    """黄点高出脚底多少 —— 多帧中位数自标定（01 §6 里那个常数）。
+
+    为什么必须标定：01 §6 写死 `- 45` 世界像素，但这版客户端实测 ≈109（接近角色身高，
+    即黄点画在角色头顶而不是身体中心）。常数错了会把人生按到地面以下几十像素。
+
+    为什么用中位数不用均值：单帧残差被整数网格量化，是 ±8 世界像素的均匀分布，
+    中位数无偏且不怕个别「站错层」的离群样本。MAD 超过门槛就判样本不纯，不采纳。
+
+    **只写内存，绝不写回 config.json。**
+    """
+
+    def __init__(self, cfg: dict = None):
+        c = (cfg or {}).get("snap", {}) if isinstance(cfg, dict) else {}
+        self.enabled = bool(c.get("auto_bias", True))
+        self.min_samples = int(c.get("auto_min_samples", 24))
+        self.max_spread = float(c.get("auto_max_spread_world", 13.0))
+        self.max_dev = float(c.get("auto_max_dev_world", 48.0))
+        self.samples: Deque[float] = deque(maxlen=240)   # 世界残差
+        self.adopted: Optional[float] = None             # 已采纳的偏移（世界像素）
+        self.rejects = 0
+
+    def feed(self, residual_world: float, current: float, ratio: float = 0.0) -> Optional[float]:
+        """喂一帧「平台面 - 黄点」（世界px）。返回新采纳的偏移，没变就 None。"""
+        if not self.enabled or not np.isfinite(residual_world):
+            return None
+        if abs(residual_world - current) > self.max_dev:
+            self.rejects += 1          # 站错层 / 空中 / 数据缺平台，不收
+            return None
+        self.samples.append(float(residual_world))
+        if len(self.samples) < self.min_samples:
+            return None
+        med = statistics.median(self.samples)
+        mad = statistics.median([abs(v - med) for v in self.samples])
+        if mad > self.max_spread:
+            return None
+        if self.adopted is not None and abs(med - self.adopted) < 1.0:
+            return None
+        self.adopted = round(float(med), 1)
+        return self.adopted
+
+    def report(self, ratio: float = 0.0) -> str:
+        if not self.samples:
+            return "样本 0"
+        med = statistics.median(self.samples)
+        mad = statistics.median([abs(v - med) for v in self.samples])
+        s = "样本 %d  MAD %.1f 世界px | 中位数 %.1f 世界px" % (len(self.samples), mad, med)
+        if ratio > 0:
+            s += " (= %.2f 画布px)" % (med / ratio)
+        return s + "  范围 %.0f~%.0f" % (min(self.samples), max(self.samples))
+
+
+class WorldCoord:
+    """把一帧 TrackerResult 解成世界坐标，并做完 01 那条完整流水线。"""
+
+    def __init__(self, md, cfg: dict = None):
+        self.md = md
+        c = (cfg or {}).get("worldcoord", {}) if isinstance(cfg, dict) else {}
+        s = (cfg or {}).get("snap", {}) if isinstance(cfg, dict) else {}
+        self.verify_min = float(c.get("verify_min", 0.45))  # canvas 可信度门槛
+
+        self._verified: Optional[bool] = None
+        self._verify_score = 1.0
+        self._verify_t = 0.0
+
+        # ---- 吸附与偏移 ----
+        self.bias_world = float(s.get("dot_offset_world", 109.0))
+        self.stand_tol = float(s.get("stand_tol_world", 40.0))
+        self.ladder_prefer = float(s.get("ladder_prefer_world", 24.0))
+        self.ladder_tol = float(s.get("ladder_tol_world", 24.0))
+        self.calibrator = FootBiasCalibrator(cfg)
+        self.graph: Optional[PlatformGraph] = PlatformGraph.of(md, cfg) if md is not None else None
+
+        # ---- 运动学 ----
+        mm_cfg = (cfg or {}).get("motion_model", {}) if isinstance(cfg, dict) else {}
+        self.motion: Optional[HorizontalMotionModel] = None
+        if mm_cfg.get("enabled", True):
+            self.motion = HorizontalMotionModel(cfg)
+            # quantum（观测量化步长）不在这里定 —— 它由**视口宽度**决定，
+            # 每帧都不一样，见 solve()。以前拿 world_w/canvas_w，那个分母含
+            # canvas 右侧黑边，算出来偏小 44%，观测每跨一格都被当成「跳变」。
+
+    # ------------------------------------------------------------ 比例尺
+    @property
+    def ratio_x(self) -> float:
+        md = self.md
+        if md is None or md.canvas_w <= 0:
+            return 0.0
+        return md.world_w / md.canvas_w
+
+    @property
+    def ratio_y(self) -> float:
+        md = self.md
+        if md is None or md.canvas_h <= 0:
+            return 0.0
+        return md.world_h / md.canvas_h
+
+    @property
+    def bias_canvas(self) -> float:
+        """只给显示用：偏移换算成画布像素。"""
+        r = self.ratio_y
+        return self.bias_world / r if r > 0 else 0.0
+
+    # ------------------------------------------------------------ canvas 可信度
+    def verify_canvas(self, inner_bgr: np.ndarray, canvas: np.ndarray = None) -> float:
+        """校验 canvas 与视口是不是同一张图，返回结构相关分（约 0~1）。
+
+        为什么必须校验：地图数据并非全部可信，旧 io_json 库就是残次品——射手村西部
+        树林(104020000) 的 canvas 159x168 跟游戏视口 269x124 形状都不对（边缘分 0.21），
+        换成新解包库后同一张图 canvas 270x124、边缘分 0.64。数据错了还走 direct 公式，
+        会算出几十到几百像素偏差的世界坐标，并且照样报 confident=True ——
+        这种「静默错误」比直接失败危险。
+
+        用 Sobel 边缘而不是像素灰度：canvas 是灰度示意图、视口是彩色渲染，
+        亮度与配色都不同。新库实测同一张图灰度 0.58 / 边缘 0.64，边缘对
+        亮度和色偏不敏感，换图不会忽高忽低，所以一律用边缘。
+        """
+        md = self.md
+        cv_img = canvas if canvas is not None else getattr(md, "canvas", None)
+        if cv_img is None or inner_bgr is None or inner_bgr.size == 0:
+            return 0.0
+        g = cv_img if cv_img.ndim == 2 else cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
+        # canvas 顶部/底部常有纯黑 padding，留着会把缩放比例带偏
+        nz = g > 10
+        if nz.any():
+            rs = np.where(nz.any(axis=1))[0]
+            cs = np.where(nz.any(axis=0))[0]
+            g = g[rs.min():rs.max() + 1, cs.min():cs.max() + 1]
+        if g.shape[0] < 8 or g.shape[1] < 8:
+            return 0.0
+        hv = inner_bgr if inner_bgr.ndim == 2 else cv2.cvtColor(inner_bgr, cv2.COLOR_BGR2GRAY)
+        h, w = hv.shape[:2]
+        if h < 8 or w < 8:
+            return 0.0
+        try:
+            sg = _sobel(g)
+            sv = _sobel(hv).astype(np.float32)
+            if g.shape[0] >= h and g.shape[1] >= w:
+                # 新库 1:1：canvas 可能比视口大（卷轴），直接在原尺寸上滑窗取最好位置。
+                # 实测三叉路 1:1 滑窗 0.69，缩放整图只有 0.008。
+                r = cv2.matchTemplate(sg.astype(np.float32), sv, cv2.TM_CCOEFF_NORMED)
+                return float(np.nan_to_num(r.max(), nan=0.0))
+            a = cv2.resize(sg, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+            r = cv2.matchTemplate(a, sv, cv2.TM_CCOEFF_NORMED)
+            return float(np.nan_to_num(r[0, 0], nan=0.0))
+        except cv2.error:
+            return 0.0
+
+    def _canvas_verified(self, res, frame: Optional[np.ndarray]) -> float:
+        """懒校验并缓存分数。没有帧可校验时返回 1.0（不误判成不可信）。
+
+        **成功一次永久缓存，失败每 `_VERIFY_RETRY_SEC` 重试一次。**
+        原先不管成功失败都永久缓存，于是首帧一旦低于门槛（那一帧可能小地图被
+        对话框挡住、或抓屏刚切过图），confident 就永久为 False，`cache["pos"]`
+        永远是 None —— 日志里每秒 5 次「[走位] 全程没读到坐标」就是这么来的。
+        画面本身没问题（同一画面新建实例测到 0.56），坏的是这个一次性的缓存。
+        """
+        if self._verified is True:
+            return self._verify_score
+        now = time.monotonic()
+        if self._verified is False and (now - self._verify_t) < _VERIFY_RETRY_SEC:
+            return self._verify_score
+        if frame is None or res.inner_box is None:
+            return 1.0
+        bx, by, bw, bh = res.inner_box
+        H, W = frame.shape[:2]
+        img = frame[max(0, by):min(H, by + bh), max(0, bx):min(W, bx + bw)]
+        self._verify_score = self.verify_canvas(img)
+        self._verified = self._verify_score >= self.verify_min
+        self._verify_t = now
+        return self._verify_score
+
+    def reset(self) -> None:
+        """换图必须调：清可信度缓存与运动模型。
+
+        自标定的样本**保留** —— 偏移是世界像素、与地图无关，攒得越多越准。
+        """
+        self._verified = None
+        self._verify_score = 1.0
+        self._verify_t = 0.0
+        if self.motion is not None:
+            self.motion.reset()
+
+    # ------------------------------------------------------------ 主入口
+    def solve(self, res, frame: Optional[np.ndarray] = None,
+              now: Optional[float] = None, climbing: Optional[bool] = None) -> Optional[WorldPos]:
+        """res 是 TrackerResult。frame 只用于 canvas 可信度校验。
+
+        流水线：norm → world → 运动学 → 吸附。
+        now 不传就用 res.timestamp（运动模型必须有时间轴，否则推不动）。
+        """
+        raw = self._raw_world(res, frame)
+        if raw is None:
+            return None
+        raw_x, raw_y, source, confident, off, score = raw
+        t = float(now if now is not None else getattr(res, "timestamp", 0.0) or 0.0)
+        md_w = float(getattr(self.md, "world_w", 0.0) or 0.0)
+
+        # ---- 5. 运动学（只做水平；Y 交给吸附，绝不平滑）----
+        # 01 §7.1 的顺序是「先按推力积分推进，再有观测时软校准」。只做 correct
+        # 等于把模型降级成 0.3 系数的滞后平滑：人走一格（16px）读数只挪 4.8px，
+        # 走位永远判「还没到」，实机表现为走过头再来回摆。
+        x = raw_x
+        if self.motion is not None:
+            # quantum = 黄点动一个视口像素对应的世界像素，也就是观测的量化步长。
+            # 必须用**视口宽**算：这张图 2317 世界px 摊在 144 视口像素上 → 16.09。
+            # 用 world_w/canvas_w=9.05（canvas 宽 256 含右侧黑边）会偏小 44%，
+            # 观测每跨一格都超过门槛 → correct() 判「跳变」→ x 硬跳 + 速度清零，
+            # 实机表现就是每走 16px 顿一下、读数往回退 4~6px。
+            box = getattr(res, "inner_box", None)
+            if box and box[2] > 0 and md_w > 0:
+                self.motion.quantum = md_w / float(box[2])
+            self.motion.predict(t)
+            x = self.motion.correct(raw_x, t)
+
+        # ---- 6. 拓扑吸附 ----
+        # 数据不可信时不许吸附：错的 foothold 比不吸附更坑，会把人生按到别层去。
+        snap_mode, snap_dy, pid, y = "none", 0.0, None, raw_y
+        if self.graph is not None and confident:
+            bias = self.bias_world
+            sr = self.graph.snap(x, raw_y + bias, bias=bias,
+                                 climbing=climbing,
+                                 y_tol=self.stand_tol,
+                                 ladder_tol=self.ladder_tol,
+                                 ladder_prefer=self.ladder_prefer)
+            if sr.snapped:
+                snap_mode, snap_dy, pid, y = sr.mode, sr.dy, sr.platform_id, sr.y
+                if sr.mode == "ladder":
+                    # 爬绳时横向物理上不可能移动，X 直接锁到绳轴，并把运动模型一起
+                    # 重置 —— 不重置的话下一帧模型还按旧速度往外推，人会在绳上左右飘。
+                    x = sr.x
+                    if self.motion is not None:
+                        self.motion.reset(sr.x)
+            # 站立样本喂标定：只有「平台吸附成立」才是有效观测
+            if sr.mode == "platform" and sr.surface is not None:
+                newb = self.calibrator.feed(sr.surface - raw_y, self.bias_world, self.ratio_y)
+                if newb is not None:
+                    self.bias_world = newb
+
+        return WorldPos(x=x, y=y, source=source, confident=confident, offset=off,
+                        canvas_score=score, raw_x=raw_x, raw_y=raw_y,
+                        snap=snap_mode, snap_dy=snap_dy, platform_id=pid,
+                        bias_canvas=self.bias_canvas)
+
+    # ------------------------------------------------------------ 解 raw
+    def _raw_world(self, res, frame: Optional[np.ndarray]):
+        """算未吸附的世界坐标。返回 (x, y, source, confident, offset, score) 或 None。
+
+        小地图是**整张地图等比缩放进面板**，不是 1:1 局部滚动。实测 104040000：
+        视口 144x118、图内容 156x128，两个方向的缩放比 0.923 / 0.922 完全一致；
+        三个不同时刻的截图做 1:1 滑窗，匹配位置全落在 (0,10)，纹丝不动 —— 整图都在
+        面板里，不存在「滚到哪」的问题。
+
+        所以 norm_pos 就是**整张地图**的归一化位置，直接线性换算即可，不需要
+        offset 逆解、不需要几何兜底，也不依赖 canvas 的分辨率。
+        （早期按 pixel_1to1 当成卷轴处理，分母取 canvas 全宽 256 而不是内容宽，
+         算出来的 x 被压到真实值的 55%，这正是「人物坐标和地图对不上」的根因。）
+        """
+        if res is None or not res.is_detected or res.norm_pos is None:
+            return None
+        md = self.md
+        if md is None or md.world_w <= 0 or md.world_h <= 0:
+            return None
+
+        nx, ny = res.norm_pos
+        # 数据不可信时不许吸附：错的 foothold 比不吸附更坑。canvas 校验保留，
+        # 它在这里的职责只是「这张 canvas 和当前画面是不是同一张图」。
+        sc = self._canvas_verified(res, frame)
+        return (nx * md.world_w - md.center_x,
+                ny * md.world_h - md.center_y,
+                "direct", sc >= self.verify_min, None, sc)

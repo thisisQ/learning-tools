@@ -1,0 +1,540 @@
+# -*- coding: utf-8 -*-
+"""L3 追踪层验证工具（03 §5~§7）。
+
+两种用法：
+  1. 纯合成自测，不依赖画面也不依赖游戏窗口：
+        python tools/probe_track.py --selftest
+     逐条验「关联不串号 / 外推 / 漏检回收 / 攻击新鲜度 / 锁敌保持 / 相机位移补偿」。
+  2. 真帧回放，验证一批检测喂进追踪器后的稳定性：
+        python tools/probe_track.py --image logs/mobtest.png [--frames 6]
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from core.combat import to_rect
+from core.config import load
+from core.matcher import Detection, Matcher
+from core.tracker import MobTracker, is_fresh_attack_observation
+
+
+# --------------------------------------------------------------------------- 工具
+
+def det(mob_id: int, name: str, cx: float, cy: float, w: float = 54.0, h: float = 55.0,
+        score: float = 0.70, corr: float = 0.99) -> Detection:
+    return Detection(mob_id=mob_id, name=name,
+                     box=(int(cx - w / 2), int(cy - h / 2), int(w), int(h)),
+                     score=score, corr=corr, block="frames/f00.png",
+                     anchor=(int(cx), int(cy - h * 0.2)))
+
+
+class Check:
+    def __init__(self) -> None:
+        self.ok = 0
+        self.bad: List[str] = []
+
+    def __call__(self, cond: bool, title: str, detail: str = "") -> bool:
+        if cond:
+            self.ok += 1
+            print("  [PASS] %s" % title)
+        else:
+            self.bad.append(title)
+            print("  [FAIL] %s   %s" % (title, detail))
+        return cond
+
+
+def ids(tracks) -> List[int]:
+    return sorted(t.track_id for t in tracks)
+
+
+def find(tracks, cx: float, tol: float = 25.0):
+    for t in tracks:
+        if abs(t.cx - cx) <= tol:
+            return t
+    return None
+
+
+# --------------------------------------------------------------------------- 自测
+
+def selftest() -> int:
+    ck = Check()
+    cfg = load().get("mot", {})
+
+    # ---------------------------------------------------------------- 1 关联
+    print("\n[1] 同类关联：两只绿水灵一起走，id 不能换")
+    tr = MobTracker(cfg)
+    a = det(210100, "绿水灵", 700, 140)
+    b = det(210100, "绿水灵", 900, 140)
+    tr.step([a, b], ts=0.0)
+    ck(len(tr.tracks) == 2, "首帧建 2 条轨迹", "实际 %d" % len(tr.tracks))
+    id_a, id_b = ids(tr.tracks)
+    tr.step([det(210100, "绿水灵", 712, 141), det(210100, "绿水灵", 888, 139)], ts=0.10)
+    ck(ids(tr.tracks) == [id_a, id_b], "轻微移动后 id 不变", "实际 %s" % ids(tr.tracks))
+    ta = find(tr.tracks, 712)
+    ck(ta is not None and ta.hits == 2, "命中次数累加到 2",
+       "hits=%s" % (ta.hits if ta else "?"))
+
+    # ---------------------------------------------------------------- 2 同类门限
+    print("\n[2] 跨类不关联：红蜗牛和蓝蜗牛贴在一起也不串号")
+    tr = MobTracker(cfg)
+    tr.step([det(100100, "红蜗牛", 700, 300), det(100101, "蓝蜗牛", 715, 300)], ts=0.0)
+    ck(len(tr.tracks) == 2, "两只不同怪各建一条轨迹", "实际 %d" % len(tr.tracks))
+    snap = {t.mob_id for t in tr.tracks}
+    ck(snap == {100100, 100101}, "轨迹保留各自 mob_id", "实际 %s" % snap)
+
+    # ---------------------------------------------------------------- 3 外推
+    print("\n[3] 受击闪白外推：0.2s 内没检测到框仍往前画，位置随速度推进")
+    tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 600, 300)], ts=0.0)
+    tr.step([det(210100, "绿水灵", 640, 300)], ts=0.10)   # 40px/0.1s → 明显速度
+    t = tr.tracks[0]
+    vx = t.vx
+    ck(vx > 0.2, "速度估计为正（向右走）", "vx=%.3f" % vx)
+    x0 = t.cx
+    tr.step([], ts=0.20, full_scan=False)                 # 本帧没检测
+    t = tr.tracks[0]
+    ck(t.cx > x0, "无观测时仍按速度外推", "x %.1f → %.1f" % (x0, t.cx))
+    ck(t.time_since_update_sec > 0.09, "未更新时间在累积",
+       "%.3fs" % t.time_since_update_sec)
+
+    # ---------------------------------------------------------------- 4 新鲜度
+    print("\n[4] 攻击新鲜度硬门控（§6）：500ms 没真实命中就不许打")
+    tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 600, 300)], ts=0.0)
+    tr.step([], ts=0.20, full_scan=False)
+    t = tr.tracks[0]
+    ck(t.is_fresh_for_attack(now=0.20), "0.20s 还可打")
+    ck(t.is_fresh_for_attack(now=0.40), "0.40s 还可打（未超 0.50）")
+    ck(not t.is_fresh_for_attack(now=t.last_update_ts + 0.51), "0.51s 判过期")
+    ck(not is_fresh_attack_observation(t, now=t.last_update_ts + 0.9), "0.90s 判过期")
+
+    # ---------------------------------------------------------------- 5 回收
+    print("\n[5] 失活回收（§5.3）：超过 buffer_sec 没命中就删（固定缓冲模式）")
+    tr = MobTracker(dict(cfg, buffer_adaptive=False))
+    tr.step([det(210100, "绿水灵", 600, 300)], ts=0.0)
+    buf = tr.buffer_sec
+    tr.step([], ts=buf * 0.6, full_scan=True)
+    ck(len(tr.tracks) == 1, "%.2fs 内先留着" % (buf * 0.6))
+    tr.step([], ts=buf * 1.3, full_scan=True)
+    ck(len(tr.tracks) == 0, "超时后回收", "剩余 %d" % len(tr.tracks))
+
+    print("\n[5b] 自适应缓冲：检测 271ms/次（精检提速后实测值）时缓冲跟着放大")
+    tr = MobTracker(cfg)
+    for i in range(4):
+        tr.step([det(210100, "绿水灵", 600, 300)], ts=i * 0.271)
+    ebuf = tr.stats["buffer"]
+    ck(0.70 <= ebuf <= 0.90, "缓冲 = 3×0.271 ≈ 0.81s", "实测 %.2fs" % ebuf)
+    tr.step([], ts=4 * 0.271, full_scan=False)
+    tr.step([], ts=5 * 0.271, full_scan=False)
+    ck(len(tr.tracks) == 1, "连漏 2 次（0.54s）轨迹还在，固定 0.35s 会删",
+       "剩余 %d" % len(tr.tracks))
+
+    print("\n[5c] 检测很快时缓冲退回下限，不会无限放大")
+    tr = MobTracker(cfg)
+    for i in range(6):
+        tr.step([det(210100, "绿水灵", 600, 300)], ts=i * 0.05)
+    ck(abs(tr.stats["buffer"] - tr.buffer_sec) < 1e-6,
+       "50ms 间隔 → 缓冲 = 下限 %.2fs" % tr.buffer_sec,
+       "实测 %.2fs" % tr.stats["buffer"])
+
+    print("\n[6] 连续 3 次完整扫描未见 → 回收（哪怕还在 buffer 内）")
+    tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 600, 300)], ts=0.0)
+    for i in range(1, 4):
+        tr.step([], ts=i * 0.02, full_scan=True)   # 间隔极小，靠 misses 而非时间
+    ck(len(tr.tracks) == 0, "misses=3 后回收", "剩余 %d" % len(tr.tracks))
+
+    print("\n[7] 快路径（full_scan=False）不累加 misses")
+    tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 600, 300)], ts=0.0)
+    for i in range(1, 6):
+        tr.step([], ts=i * 0.02, full_scan=False)
+    ck(len(tr.tracks) == 1, "只扫活跃集时漏检不删轨迹",
+       "剩余 %d" % len(tr.tracks))
+
+    # ---------------------------------------------------------------- 8 相机位移
+    print("\n[8] 相机位移补偿：整屏平移 70px，超过 65px 关联门限")
+    tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 700, 300)], ts=0.0)
+    tr.step([det(210100, "绿水灵", 630, 300)], ts=0.10, shift=(-70, 0))
+    ck(len(tr.tracks) == 1 and tr.stats["matched"] == 1,
+       "带 shift 时关联上同一条轨迹", "tracks=%d matched=%d" % (
+           len(tr.tracks), tr.stats["matched"]))
+    tr2 = MobTracker(cfg)
+    tr2.step([det(210100, "绿水灵", 700, 300)], ts=0.0)
+    tr2.step([det(210100, "绿水灵", 630, 300)], ts=0.10)
+    ck(len(tr2.tracks) == 2, "不带 shift 会新建轨迹（这就是走动时 id 乱跳的原因）",
+       "tracks=%d" % len(tr2.tracks))
+
+    # ---------------------------------------------------------------- 9 锁敌保持
+    print("\n[9] 锁敌 + 保持窗口（§7.2）：0.15s 内不许换目标")
+    tr = MobTracker(cfg)
+    wide = (0.0, 0.0, 1366.0, 768.0)
+    tr.step([det(210100, "绿水灵", 800, 300), det(210100, "绿水灵", 812, 300)], ts=0.0)
+    p = tr.pick_target(player_pos=(790, 300), facing=1, attack_rect=wide, now=0.0)
+    ck(p is not None and p.center[0] == 800, "先锁最近的（cx=800）",
+       "锁了 %s" % (str(p.center) if p else "None"))
+    locked = p.track_id
+    # 锁定的那只往右跑远了，另一只站着不动 —— 严格按距离已经该换了
+    tr.step([det(210100, "绿水灵", 830, 300), det(210100, "绿水灵", 812, 300)], ts=0.05)
+    p = tr.pick_target(player_pos=(790, 300), facing=1, attack_rect=wide, now=0.05)
+    ck(p is not None and p.track_id == locked, "保持窗口内不换目标",
+       "换成 %s（d=%.0f）" % (p.track_id if p else "None", p.distance if p else -1))
+    tr.step([det(210100, "绿水灵", 860, 300), det(210100, "绿水灵", 812, 300)], ts=0.20)
+    p = tr.pick_target(player_pos=(790, 300), facing=1, attack_rect=wide, now=0.20)
+    ck(p is not None and p.track_id != locked and abs(p.center[0] - 812) <= 3,
+       "窗口过期后改锁更近的那只（cx≈812）",
+       "锁了 %s" % (str(p.center) if p else "None"))
+
+    print("\n[10] 只打攻击盒内 + 只打新鲜目标")
+    tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 400, 300), det(210100, "绿水灵", 900, 300)], ts=0.0)
+    box = (700.0, 200.0, 1000.0, 400.0)
+    p = tr.pick_target(player_pos=(850, 300), facing=1, attack_rect=box, now=0.0)
+    ck(p is not None and p.center[0] == 900, "盒外的怪物不选",
+       "锁了 %s" % (str(p.center) if p else "None"))
+    p2 = tr.pick_target(player_pos=(850, 300), facing=1, attack_rect=box, now=0.80)
+    ck(p2 is None, "全部过期时返回 None（不许空挥）",
+       "返回 %s" % (p2.describe() if p2 else "None"))
+
+    # ------------------------------------------------------------------ 02 §6.2 身后回身盒
+    # 攻击盒改成「前方单侧、身后 0」之后，身后的怪只能靠 rear_attack_box 进来。
+    # 不传 rear_rect 就是老行为：身后那只对它而言根本不存在。
+    print("\n[11] 身后回身盒（02 §6.2）：前方 0 身后也有怪时，不许当作没怪")
+    tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 430, 300)], ts=0.0)
+    front = (500.0, 218.0, 662.0, 382.0)      # 朝右：前方 162px
+    rear = (338.0, 218.0, 500.0, 382.0)       # 转身后能打到：左侧 162px
+    p3 = tr.pick_target(player_pos=(500, 300), facing=1,
+                        attack_rect=front, rear_rect=rear, now=0.0)
+    ck(p3 is not None and p3.needs_turn and not p3.is_in_attack_range,
+       "身后 70px 的怪被锁到，标记 needs_turn",
+       "返回 %s turn=%s" % (p3.describe() if p3 else "None",
+                            getattr(p3, "needs_turn", None)))
+    p4 = tr.pick_target(player_pos=(500, 300), facing=1, attack_rect=front, now=0.0)
+    ck(p4 is None, "不给后盒时丢掉（旧行为，说明这条改动确实是必须的）",
+       "返回 %s" % (p4.describe() if p4 else "None"))
+
+    # 转身之后：同一只怪应该落进前盒，不许再要求转身（否则会左右抽）
+    tr2 = MobTracker(cfg)
+    tr2.step([det(210100, "绿水灵", 430, 300)], ts=0.0)
+    front_l = (338.0, 218.0, 500.0, 382.0)    # 朝左：前方 162px
+    rear_l = (500.0, 218.0, 662.0, 382.0)
+    p5 = tr2.pick_target(player_pos=(500, 300), facing=-1,
+                         attack_rect=front_l, rear_rect=rear_l, now=0.0)
+    ck(p5 is not None and p5.is_in_attack_range and not p5.needs_turn,
+       "转身后同一只怪进前盒，不再要求转身（防左右抽）",
+       "返回 %s" % (p5.describe() if p5 else "None"))
+
+    print("\n[11b] 前盒优先：前方和身后各有一只，先打前面那只")
+    tr3 = MobTracker(cfg)
+    tr3.step([det(210100, "绿水灵", 560, 300), det(210100, "绿水灵", 420, 300)], ts=0.0)
+    p6 = tr3.pick_target(player_pos=(500, 300), facing=1,
+                         attack_rect=front, rear_rect=rear, now=0.0)
+    ck(p6 is not None and p6.center[0] == 560 and p6.is_in_attack_range,
+       "前盒目标优先于后盒目标",
+       "锁了 %s" % (str(p6.center) if p6 else "None"))
+
+    # ---------------------------------------------------------------- 汇总
+    print("\n" + "=" * 62)
+    total = ck.ok + len(ck.bad)
+    print("自测 %d/%d 通过" % (ck.ok, total))
+    if ck.bad:
+        for b in ck.bad:
+            print("  未通过：%s" % b)
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------------- 真帧回放
+
+def replay(image: str, frames: int, loop: bool) -> int:
+    import cv2
+    from core import mobs as moblib
+
+    cfg = load()
+    mot_cfg = cfg.get("mot", {})
+    b = np.fromfile(image, dtype=np.uint8)
+    frame = cv2.imdecode(b, cv2.IMREAD_UNCHANGED)
+    if frame is None:
+        print("读不到图：%s" % image)
+        return 1
+    H, W = frame.shape[:2]
+    print("画面 %dx%d   %s" % (W, H, image))
+
+    m = Matcher(cfg)
+    print(m.info())
+    tr = MobTracker(mot_cfg)
+    print("追踪器：关联 %.0fpx / 缓冲 %.2fs%s / 攻击时限 %.2fs / 保持 %.2fs\n" % (
+        tr.assoc_dist, tr.buffer_sec,
+        "（自适应 ×%.0f 个检测周期）" % tr.buffer_frames if tr.buffer_adaptive else "",
+        tr.max_age, tr.hold_sec))
+
+    ts = 0.0
+    for i in range(frames):
+        r = m.detect(frame, ts=ts)
+        # 第 3 帧起故意丢掉一半检测，模拟受击闪白/漏检，看轨迹能不能扛住
+        dets = r.detections
+        if i >= 2 and len(dets) > 1:
+            dets = dets[::2]
+        tr.step(dets, ts=ts, full_scan=True)
+        tgt = tr.pick_target(player_pos=(W / 2, H / 2), facing=1, now=ts)
+        print("帧%d ts=%.2f 检测 %d（喂 %d）→ 轨迹 %d | 锁：%s" % (
+            i, ts, len(r.detections), len(dets), len(tr.tracks),
+            tgt.describe() if tgt else "无"))
+        for t in tr.tracks:
+            print("    #%-3d %-8s(%d) cx=%.0f cy=%.0f %dx%d hits=%d 漏%d 未更新%.2fs %s" % (
+                t.track_id, t.name, t.mob_id, t.cx, t.cy, t.w, t.h, t.hits,
+                t.consecutive_full_scan_misses, t.time_since_update_sec,
+                "新鲜" if t.is_fresh_for_attack(ts) else "过期"))
+        ts += 0.10
+        print("    耗时 %s" % r.summary())
+        if not loop:
+            break
+    m.close()
+    return 0
+
+
+def pipeline(image: str, frames: int) -> int:
+    """验证 03 §8.2：抓帧不阻塞，检测跟不上时丢帧而不是堵画面。"""
+    import time
+
+    import cv2
+
+    from core.detectworker import DetectWorker
+
+    cfg = load()
+    b = np.fromfile(image, dtype=np.uint8)
+    frame = cv2.imdecode(b, cv2.IMREAD_UNCHANGED)
+    if frame is None:
+        print("读不到图：%s" % image)
+        return 1
+    print("画面 %dx%d   %s" % (frame.shape[1], frame.shape[0], image))
+    m = Matcher(cfg)
+    w = DetectWorker(m)
+    tr = MobTracker(cfg.get("mot", {}))
+
+    # 第一档：全库扫一帧，拿到活跃怪种
+    print("第 1 档 全库扫描（159 只全比）：")
+    w.submit(frame.copy(), 0.0)
+    res = w.wait(3.0)
+    if res is None:
+        print("  全库扫描超时")
+        w.close()
+        return 1
+    active = {d.mob_id for d in res.detections}
+    tr.step(res.detections, ts=0.0, full_scan=True)
+    print("  %s" % res.summary())
+    print("  活跃怪种 %s → 后续帧只扫这几种\n" % (sorted(active) or "无"))
+
+    print("第 2 档 活跃集快路径（抓帧 10fps、每帧 submit、主循环每帧 poll）：")
+    got = 0
+    t0 = time.perf_counter()
+    for i in range(1, frames + 1):
+        ts = i * 0.10
+        w.submit(frame.copy(), ts, mob_ids=active)   # 抓帧侧：立刻返回
+        res = w.poll()                               # 主循环侧：有就吃，没有靠外推
+        if res is not None:
+            got += 1
+            tr.step(res.detections, ts=res.ts, full_scan=False)
+            print("  帧%d poll 拿到 %-32s 轨迹 %d" % (i, res.summary(), len(tr.tracks)))
+        else:
+            tr.step([], ts=ts, full_scan=False)
+            print("  帧%d poll 空（靠外推）%s  轨迹 %d" % (
+                i, " " * 30, len(tr.tracks)))
+        time.sleep(0.08)          # 凑够 ~10fps 的真实间隔（20ms 抓帧 + 80ms 等下一帧）
+    res = w.wait(2.0)
+    if res is not None:
+        got += 1
+        tr.step(res.detections, ts=res.ts, full_scan=False)
+        print("  收尾拿到 %-32s 轨迹 %d" % (res.summary(), len(tr.tracks)))
+    total = (time.perf_counter() - t0) * 1000
+    print("\n主循环 %.0fms / %d 帧 = %.0fms/帧（含 20ms 模拟抓帧间隔）" % (
+        total, frames, total / max(1, frames)))
+    print("流水线：%s" % w.describe())
+    print("拿到检测结果的轮次 %d / %d 帧" % (got, frames))
+    w.close()
+    return 0
+
+
+def live(frames: int) -> int:
+    """实机跑一遍 L2+L3：抓屏 → 后台检测 → 追踪，看 track_id 是否稳定。"""
+    import time
+
+    import cv2
+
+    from core.capture import ScreenCapture
+    from core.detectworker import DetectWorker
+    from core.window import find_by_keyword
+
+    cfg = load()
+    kw = (cfg.get("window") or {}).get("title_keyword", "冒险岛")
+    hw = find_by_keyword(kw)
+    if not hw:
+        print("找不到游戏窗口（关键词 %s）" % kw)
+        return 1
+    crop = cfg["capture"].get("crop")
+    cap = ScreenCapture(hw, crop=tuple(crop) if crop else None)
+    m = Matcher(cfg)
+    w = DetectWorker(m)
+    tr = MobTracker(cfg.get("mot", {}))
+    # 人物坐标由 02 主视口模块提供（名字牌）。没有模板就不锁敌，绝不用画面中心凑数。
+    mv = None
+    try:
+        from core.mainview import MainViewDetector
+        mv = MainViewDetector(cfg)
+        print("人物识别：%s" % mv.info())
+    except Exception as exc:
+        print("人物识别不可用（%s）→ 本轮只验追踪，不锁敌" % exc)
+    active = None
+    print("实机运行 %d 帧（约 %.1fs）。全库首帧较慢，之后走活跃集。\n" % (
+        frames, frames * 0.1))
+
+    seen: Dict[int, List[float]] = {}
+    last_frame = None
+    last_mvr = None
+
+    # 首帧同步做一次全库扫描，拿到「这张图现在有哪几种怪」当活跃集。
+    # 实时循环里不每帧全库扫是**性能**考虑（1707 宽帧实测 1s/次），不是为了绕开丢弃：
+    # 03 §8.2 只丢「因切图导致晚到」的批次，滞后本身不丢。
+    frame = None
+    for _ in range(5):
+        frame = cap.grab()
+        if frame is not None:
+            break
+        time.sleep(0.05)
+    if frame is None:
+        print("抓帧失败：窗口最小化 / 被别的窗口全屏遮挡。")
+        cap.close()
+        w.close()
+        return 1
+    print("首帧全库扫描（同步，约 0.5s）…")
+    w.submit(frame, time.perf_counter())
+    res = w.wait(4.0)
+    if res is not None and not res.error:
+        tr.step(res.detections, ts=res.ts, full_scan=True)
+        if res.detections:
+            active = {d.mob_id for d in res.detections}
+        last_frame = frame
+        print("  %s → 活跃怪种 %s\n" % (res.summary(), sorted(active or [])))
+    else:
+        print("  全库扫描失败/超时，继续按全库扫\n")
+
+    t_start = time.perf_counter()
+    for i in range(frames):
+        t = time.perf_counter()
+        frame = cap.grab()
+        if frame is None:
+            print("抓帧失败：窗口最小化 / 被别的窗口全屏遮挡。")
+            break
+        w.submit(frame, t, mob_ids=active)
+        res = w.poll()
+        if res is not None and not res.error:
+            tr.step(res.detections, ts=res.ts, full_scan=(active is None))
+            if res.detections:
+                active = {d.mob_id for d in res.detections}
+            stat = res.summary()
+            last_frame = frame
+        else:
+            tr.step([], ts=t, full_scan=False)
+            stat = "（等检测）" if not res else "检测异常 %s" % res.error
+        for tk in tr.tracks:
+            seen.setdefault(tk.track_id, []).append(tk.cx)
+        # 02 → 03 §7：人物坐标 + 朝向 + 攻击盒喂给锁敌
+        self_pos, atk, fac = None, None, 1
+        if mv is not None:
+            mvr = mv.detect(frame, t)
+            if mvr.player_found:
+                self_pos = mvr.player_pos
+                atk = mvr.attack_box
+                fac = 1 if mvr.facing_direction == "right" else -1
+                last_mvr = mvr
+        # attack_box 是 (x,y,w,h)，tracker 要四角 (x0,y0,x1,y1)，必须转换
+        pick = tr.pick_target(player_pos=self_pos, facing=fac,
+                              attack_rect=to_rect(atk), now=t, require_fresh=False)
+        print("帧%-3d %-40s 轨迹 %d 人%s 锁%s  %s" % (
+            i, stat, len(tr.tracks),
+            "%d,%d" % self_pos if self_pos else "-",
+            pick.describe() if pick else "无",
+            " ".join("#%d@%.0f%s" % (tk.track_id, tk.cx,
+                                     "" if tk.is_fresh_for_attack(t) else "过期")
+                     for tk in tr.tracks)))
+        gap = 0.1 - (time.perf_counter() - t)
+        if gap > 0:
+            time.sleep(gap)
+
+    cost = (time.perf_counter() - t_start) * 1000
+    print("\n%d 帧 %.0fms（%.0fms/帧）| 流水线：%s" % (
+        frames, cost, cost / max(1, frames), w.describe()))
+    print("\ntrack_id 存活情况（同一只怪的 cx 抖动）= 追踪是否稳定：")
+    for tid, xs in sorted(seen.items()):
+        span = max(xs) - min(xs)
+        print("  #%-3d 出现 %2d 帧  cx %.0f~%.0f  跨度 %.0fpx%s" % (
+            tid, len(xs), min(xs), max(xs), span,
+            "  ← 跨度大，可能在追不同的怪或相机在动" if span > 35 else ""))
+
+    if last_frame is not None and (tr.tracks or last_mvr is not None):
+        vis = last_frame.copy()
+        if last_mvr is not None:
+            if last_mvr.attack_box:
+                ax, ay, aw, ah = last_mvr.attack_box
+                cv2.rectangle(vis, (ax, ay), (ax + aw, ay + ah), (60, 60, 255), 1)
+            if last_mvr.player_pos:
+                cv2.drawMarker(vis, last_mvr.player_pos, (0, 0, 255),
+                               cv2.MARKER_CROSS, 14, 2)
+                cv2.putText(vis, "SELF %s" % last_mvr.facing_direction,
+                            (last_mvr.player_pos[0] - 26, last_mvr.player_pos[1] - 26),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1)
+        for tk in tr.tracks:
+            x, y, wd, hh = tk.bbox
+            color = (0, 255, 255) if tk.is_fresh_for_attack() else (128, 128, 128)
+            cv2.rectangle(vis, (x, y), (x + wd, y + hh), color, 2)
+            cv2.putText(vis, "#%d %s" % (tk.track_id, tk.name), (x, max(12, y - 5)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+            if tk.anchor != (0, 0):
+                cv2.drawMarker(vis, tk.anchor, (0, 0, 255), cv2.MARKER_CROSS, 9, 1)
+        out = os.path.normpath(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "logs", "track_live.png"))
+        cv2.imwrite(out, vis)
+        print("\n标注图：%s" % out)
+    cap.close()
+    w.close()
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if "--selftest" in argv or not argv:
+        return selftest()
+    frames = 6
+    if "--frames" in argv:
+        i = argv.index("--frames")
+        frames = int(argv[i + 1])
+    if "--live" in argv:
+        return live(frames)
+    img = None
+    for flag in ("--image", "--pipeline"):
+        if flag in argv:
+            i = argv.index(flag)
+            img = argv[i + 1] if i + 1 < len(argv) else None
+    if not img:
+        print("用法：\n"
+              "  python tools/probe_track.py --selftest              合成自测（不用开游戏）\n"
+              "  python tools/probe_track.py --live [--frames 30]    实机抓屏跑 L2+L3\n"
+              "  python tools/probe_track.py --image <png> [--frames N]   历史截图回放\n"
+              "  python tools/probe_track.py --pipeline <png> [--frames N] 后台流水线两档对比")
+        return 1
+    if "--pipeline" in argv:
+        return pipeline(img, frames)
+    return replay(img, frames, loop=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

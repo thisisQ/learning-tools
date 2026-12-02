@@ -1,0 +1,1243 @@
+# -*- coding: utf-8 -*-
+"""L4 战斗层验证工具（05 §2 状态机 / §3 中断 / §4 动作 / §6 脱困）。
+
+三种用法：
+  1. 纯合成自测，**不开游戏、不发真按键**：
+        python tools/probe_combat.py --selftest
+     假驱动 + 假人跑完「走位 / 跑跳 / 下跳 / 爬绳 / 状态迁移 / 卡死 / 边惩罚」。
+  2. 实机演练（默认只打印决策，**不按任何键**）：
+        python tools/probe_combat.py --live --frames 200
+  3. 确认要真按键（角色会动，先确保游戏窗口有焦点、人站在安全平台）：
+        python tools/probe_combat.py --live --send --frames 200 --stops 88,90
+  4. 先跨图再开打（04 §6 步骤 2~4，会走到出口门、发 Up、等 OCR 确认换图）：
+        python tools/probe_combat.py --live --send --to 104000400 --stops 24,17
+
+`--live` 不带 `--send` 是**只读演练**：会抓屏、会识别、会打印「我要做什么」，
+但一个按键都不发。这是故意的——战斗状态机一跑就是满屏乱走，误触代价太大。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from types import SimpleNamespace
+from typing import Dict, List, Optional
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.combat import BotState, CombatFSM, PatrolPhase, WorldState, to_rect  # noqa: E402
+from core.config import load  # noqa: E402
+from core.motion import MotionController  # noqa: E402
+from core.topology import PlatformEdge  # noqa: E402
+
+
+# --------------------------------------------------------------------------- 自测工具
+
+class Check:
+    def __init__(self) -> None:
+        self.ok = 0
+        self.bad: List[str] = []
+
+    def __call__(self, cond: bool, title: str, detail="") -> bool:
+        if cond:
+            self.ok += 1
+            print("  [PASS] %s" % title)
+        else:
+            self.bad.append(title)
+            print("  [FAIL] %s   %s" % (title, detail))
+        return bool(cond)
+
+    def report(self) -> int:
+        print("\n通过 %d 条，失败 %d 条" % (self.ok, len(self.bad)))
+        for t in self.bad:
+            print("  ×", t)
+        return 0 if not self.bad else 1
+
+
+class FakeDriver:
+    """记录每次按键的假驱动。`held` 与 FakePlayer 联动，所以走位是闭环的。"""
+
+    def __init__(self) -> None:
+        self.events: List[tuple] = []
+        self.held: set = set()
+        self.on_tap = None
+
+    def _push(self, kind: str, key: str, hold: float = 0.0) -> None:
+        self.events.append((time.perf_counter(), kind, key, hold))
+
+    def key_down(self, k: str) -> None:
+        self.held.add(k)
+        self._push("down", k)
+
+    def key_up(self, k: str) -> None:
+        self.held.discard(k)
+        self._push("up", k)
+
+    def tap(self, k: str, hold: float = 0.05) -> None:
+        self._push("tap", k, float(hold))
+        if self.on_tap is not None:
+            self.on_tap(k)
+
+    def release_all(self) -> None:
+        self.held.clear()
+        self._push("release", "")
+
+    # ---- 断言用
+    def seq(self) -> List[tuple]:
+        return [(e[1], e[2]) for e in self.events]
+
+    def first_index(self, kind: str, key: str) -> int:
+        for i, e in enumerate(self.events):
+            if e[1] == kind and e[2] == key:
+                return i
+        return -1
+
+    def clear(self) -> None:
+        self.events.clear()
+        self.held.clear()
+
+
+class FakePlayer:
+    """按 held 里的方向键推算位置。时间用真实时钟推，所以走位函数照常闭环。"""
+
+    def __init__(self, driver: FakeDriver, x: float = 0.0, y: float = 400.0,
+                 speed: float = 1200.0, climb_speed: float = 900.0) -> None:
+        self.d = driver
+        self.x = float(x)
+        self.y = float(y)
+        self.speed = float(speed)
+        self.climb_speed = float(climb_speed)
+        self.climb_enabled = True
+        self.frozen = False
+        self._t = time.perf_counter()
+        driver.on_tap = self._on_tap
+
+    def _advance(self) -> None:
+        now = time.perf_counter()
+        dt = now - self._t
+        self._t = now
+        if self.frozen:
+            return
+        if "left" in self.d.held:
+            self.x -= self.speed * dt
+        if "right" in self.d.held:
+            self.x += self.speed * dt
+        if "up" in self.d.held and self.climb_enabled:
+            self.y -= self.climb_speed * dt
+        if "down" in self.d.held:
+            self.y += self.climb_speed * dt
+
+    def _on_tap(self, key: str) -> None:
+        # 下跳：按住 Down 时按 Alt → 角色掉一格
+        if self.frozen:
+            return
+        if key == "alt" and "down" in self.d.held:
+            self._advance()
+            self.y += 60.0
+
+    def x_now(self) -> float:
+        self._advance()
+        return self.x
+
+    def y_now(self) -> float:
+        self._advance()
+        return self.y
+
+
+def make_cfg(**kw) -> dict:
+    """`patrol` 是顶层配置键，其余都塞进 combat 段（与 config.json 的结构一致）。"""
+    cfg = load()
+    # 自测不能跟着用户当前选的模式走：config.json 里 patrol.mode 一旦是 hold，
+    # 逼近/跨层这类平台模式的断言会连带变红（实测用户切定点后 3 条误报）。
+    cfg.setdefault("patrol", {})["mode"] = "platform"
+    for k, v in kw.items():
+        if k == "patrol":
+            cfg["patrol"].update(v or {})
+        else:
+            cfg["combat"][k] = v
+    return cfg
+
+
+# --------------------------------------------------------------------------- 自测：动作层
+
+def _test_walk(ck: Check) -> None:
+    print("\n§4.1 地面走位 walk_to_x")
+    cfg = make_cfg(walk={"tolerance": 18, "timeout": 3.5, "safe_margin": 25,
+                         "duty_scale": 0.4, "period": 0.005})
+
+    # 1) 正常到位
+    d = FakeDriver()
+    p = FakePlayer(d, x=0.0, speed=1500.0)
+    m = MotionController(d, cfg)
+    ok = m.walk_to_x(300, p.x_now, timeout_sec=1.5)
+    ck(ok and abs(p.x_now() - 300) <= 20, "走到 300 并停在容差内",
+       (ok, round(p.x_now(), 1)))
+    ck("right" not in d.held, "到位后方向键已松开", d.held)
+
+    # 2) 向左走
+    d.clear()
+    ok = m.walk_to_x(-200, p.x_now, timeout_sec=2.0)
+    ck(ok and abs(p.x_now() + 200) <= 20, "反向走到 -200", (ok, round(p.x_now(), 1)))
+
+    # 3) 防跌落：目标越界被夹到 [x_min+margin, x_max-margin]
+    d.clear()
+    m.walk_to_x(9999, p.x_now, platform_bounds=(-400.0, 400.0), timeout_sec=2.0)
+    ck(p.x_now() <= 400 - 25 + 20, "目标 9999 被安全边距夹进平台内（≤395）",
+       round(p.x_now(), 1))
+
+    # 4) 超时：人冻住不动
+    d.clear()
+    p.frozen = True
+    t0 = time.perf_counter()
+    ok = m.walk_to_x(300, p.x_now, timeout_sec=0.25)
+    dt = time.perf_counter() - t0
+    ck(not ok and dt < 0.6, "人不动时按时超时返回 False（%.2fs）" % dt)
+    ck("right" not in d.held, "超时后方向键已松开")
+    p.frozen = False
+
+    # 5) 提前起跳门控
+    d.clear()
+    p.x = 0.0
+    p._t = time.perf_counter()
+    ok = m.walk_to_x(2000, p.x_now, early_takeoff_x=200,
+                     preserve_direction_on_arrival=True, timeout_sec=2.0)
+    ck(ok and "right" in d.held and p.x_now() >= 199,
+       "过起跳线即返回且方向键保持按下（接力跑跳）",
+       (ok, round(p.x_now(), 1), sorted(d.held)))
+    m.release_dir()
+
+    # 6) 攻击中断让行
+    d.clear()
+    p.x = 0.0
+    p._t = time.perf_counter()
+    ok = m.walk_to_x(2000, p.x_now, interrupt=lambda: True, timeout_sec=2.0)
+    ck(not ok and m.last_walk_priority_interrupted,
+       "中断回调为真时立即刹车并置 last_walk_priority_interrupted")
+    ck(not d.held, "中断后所有键已释放", d.held)
+
+    # 7) 连续看不见人 → 刹车（不许一直按着方向键）
+    d.clear()
+    calls = {"n": 0}
+
+    def lost_x():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else None
+
+    t0 = time.perf_counter()
+    ok = m.walk_to_x(2000, lost_x, timeout_sec=3.0)
+    dt = time.perf_counter() - t0
+    ck(not ok and dt < 1.2, "连续丢人 0.5s 就刹车，不等满超时（%.2fs）" % dt)
+    ck(not d.held, "丢人刹车后方向键已松开")
+
+    # 8) 冲过起跳线也要返回（target==line 时最易踩：跑过线后 dx 变号，旧代码
+    #    用实时 dx 判方向 → 条件永远不成立 → 一路按到超时。实机"差-8 超时"就是这个）
+    d.clear()
+    p2 = FakePlayer(d, x=160.0, speed=6000.0)   # 每 5ms 走 30px，必然越过线
+    m2 = MotionController(d, cfg)
+    ok = m2.walk_to_x(200, p2.x_now, tolerance=1, early_takeoff_x=200,
+                      preserve_direction_on_arrival=True, timeout_sec=1.5)
+    ck(ok and p2.x_now() > 200,
+       "冲过起跳线（x>线）也立即返回 True，不等超时",
+       (ok, round(p2.x_now(), 1)))
+    m2.release_dir()
+    ck(not d.held, "起跳返回后调用方能收干净方向键", sorted(d.held))
+
+    # 9) 方向回调喂运动模型：点按的「松」不许把意图方向归零（01 §7.1）
+    d.clear()
+    p3 = FakePlayer(d, x=0.0, speed=1500.0)
+    m3 = MotionController(d, cfg)
+    h = []
+    m3.dir_hook = lambda v: h.append(v)
+    ok = m3.walk_to_x(60, p3.x_now, timeout_sec=2.0)   # 末段进入自动点按
+    ck(ok and len(h) > 5 and set(h[:-1]) == {1} and h[-1] == 0,
+       "点按期间意图方向恒为 +1，结束后归零（共 %d 次回调）" % len(h),
+       (sorted(set(h)), h[-1:]))
+
+    # 10) 05 §4.1：**有起跳线时容差作废**，只认过线。
+    #     人停在「线前 10px」（在容差 18 内），旧代码会立刻返回 True →
+    #     带着不足的速度起跳 → 落不到目标平台 → JUMP_RIGHT 连续失败被惩罚改路。
+    d.clear()
+    p4 = FakePlayer(d, x=190.0, speed=1500.0)          # 线 200，还差 10px
+    m4 = MotionController(d, cfg)
+    ok = m4.walk_to_x(200, p4.x_now, tolerance=18, early_takeoff_x=200,
+                      preserve_direction_on_arrival=True, timeout_sec=1.5)
+    ck(ok and p4.x_now() >= 200,
+       "差在容差内但有起跳线时不过线不返回（实到 >= 线）",
+       (ok, round(p4.x_now(), 1)))
+    m4.release_dir()
+    ck(not d.held, "收尾干净", sorted(d.held))
+
+    # 11) 按键心跳：全速段按住方向键、人却不动（串口丢了那一行 KD）要补发。
+    #     2026-12-02 实跑日志「目标+675 实到+570 差+105 | 2.51s 超时」——2.5 秒
+    #     一步没挪，就是 KD 只发了一次且丢了，上层以为一直按着，只能等超时。
+    d.clear()
+    p5 = FakePlayer(d, x=0.0, speed=1500.0)
+    m5 = MotionController(d, cfg)
+    p5.frozen = True
+    m5.walk_to_x(600, p5.x_now, timeout_sec=1.6)
+    downs = [e for e in d.events if e[1] == "down" and e[2] == "right"]
+    ck(m5.stats["rekey"] >= 1 and len(downs) >= 2,
+       "人不动时每 0.6s 补发一次 KD（重发 %d 次 / KD 共 %d 条）"
+       % (m5.stats["rekey"], len(downs)), (m5.stats["rekey"], len(downs)))
+    p5.frozen = False
+
+    # 12) 正常走动**不许**触发心跳（否则变成每 0.6s 多打一条串口指令）
+    #     末段会切自动点按，点按本来就有 up/down 交替，所以只数心跳计数。
+    d.clear()
+    p6 = FakePlayer(d, x=0.0, speed=3000.0)
+    m6 = MotionController(d, cfg)
+    ok = m6.walk_to_x(400, p6.x_now, timeout_sec=2.0)
+    ck(ok and m6.stats["rekey"] == 0,
+       "正常走动不触发心跳（重发计数必须为 0）", (ok, m6.stats["rekey"]))
+
+
+def _test_jump(ck: Check) -> None:
+    print("\n§4.2 跑跳接力 / 原地跳")
+    cfg = make_cfg(jump={"run_delay": 0.02, "hold": 0.06, "land_wait": 0.12, "nudge": 0.04})
+
+    d = FakeDriver()
+    p = FakePlayer(d, x=0.0, y=300.0)
+    m = MotionController(d, cfg)
+
+    # 跑跳：必须先按住方向、再按 Alt
+    d.clear()
+    m.jump_step("right", get_player_y=p.y_now, is_grounded=lambda: True)
+    i_dir = d.first_index("down", "right")
+    i_jump = d.first_index("tap", "alt")
+    ck(0 <= i_dir < i_jump, "跑跳先按方向再按跳（方向=%d 跳=%d）" % (i_dir, i_jump))
+    ck("right" not in d.held, "落地后方向键已松开")
+    ck(all(k not in d.held for k in ("alt", "right", "left")), "无按键残留", d.held)
+
+    # 原地跳：不许发方向键
+    d.clear()
+    m.jump_step(None, stationary=True, get_player_y=p.y_now)
+    seq = d.seq()
+    ck(("down", "left") not in seq and ("down", "right") not in seq,
+       "原地跳不发方向键", seq[:6])
+    ck(("tap", "alt") in seq, "原地跳确实按了跳键")
+
+
+def _test_down_jump(ck: Check) -> None:
+    print("\n§4.3 平台下跳 down_jump")
+    cfg = make_cfg(down_jump={"hold_down": 0.03, "hold_alt": 0.05, "gap": 0.02,
+                             "drop_min": 40, "timeout": 0.8})
+    d = FakeDriver()
+    p = FakePlayer(d, y=400.0)
+    m = MotionController(d, cfg)
+    ok = m.down_jump(p.y_now)
+    i_down = d.first_index("down", "down")
+    i_alt = d.first_index("tap", "alt")
+    i_up = d.first_index("up", "down")
+    ck(ok, "下跳成功（下落 ≥40px）")
+    ck(0 <= i_down < i_alt, "Down 必须先于 Alt（%d < %d）" % (i_down, i_alt))
+    ck(i_up > i_alt, "Alt 抬起后 Down 才松开（%d > %d）" % (i_up, i_alt))
+    ck("down" not in d.held, "下跳结束后 Down 已松开")
+
+    # 没掉下去 → 必须返回 False，不能瞎报成功
+    d.clear()
+    p.frozen = True
+    p.climb_enabled = False
+    ok2 = MotionController(d, cfg).down_jump(p.y_now)
+    ck(not ok2, "Y 没下落时返回 False（不许谎报成功）")
+    p.frozen = False
+
+
+def _test_climb(ck: Check) -> None:
+    print("\n§4.4 梯绳对齐与攀爬 climb_ladder")
+    cfg = make_cfg(climb={"align_tol": 3, "align_scale": 0.4, "grab_hold": 0.08,
+                          "check_sec": 0.02, "climb_timeout": 3.0, "top_hop": 0.02},
+                   walk={"tolerance": 18, "timeout": 3.0, "safe_margin": 25,
+                         "duty_scale": 0.4, "period": 0.005})
+    d = FakeDriver()
+    p = FakePlayer(d, x=0.0, y=500.0, climb_speed=1200.0)
+    m = MotionController(d, cfg)
+
+    ok = m.climb_ladder(0.0, target_y=200.0, get_player_x=p.x_now,
+                        get_player_y=p.y_now, timeout_sec=2.0)
+    ck(ok, "对齐后抓绳并爬到顶（y=%.0f）" % p.y_now())
+    ck("up" not in d.held, "爬完 Up 已松开")
+    ck(("tap", "alt") in d.seq(), "到顶做了翻越动作")
+
+    # 抓不住绳：Y 不下降 → 必须失败退出，不能一直按着 Up
+    d.clear()
+    p.y = 500.0
+    p.climb_enabled = False
+    ok2 = MotionController(d, cfg).climb_ladder(0.0, target_y=200.0, get_player_x=p.x_now,
+                                                get_player_y=p.y_now, timeout_sec=2.0)
+    ck(not ok2, "Y 不下降时判抓绳失败")
+    ck("up" not in d.held, "抓绳失败后 Up 已松开", d.held)
+    p.climb_enabled = True
+
+
+# --------------------------------------------------------------------------- 自测：状态机
+
+def _tgt(**kw) -> SimpleNamespace:
+    base = dict(is_fresh_for_attack=True, is_in_attack_range=True,
+                relative_direction="right", center=(120, 400), distance=60,
+                track_id=1, name="蓝蜗牛", is_in_range=True)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _mk_fsm(topo=None, hwnd: int = 0, **combat) -> tuple:
+    cfg = make_cfg(**combat)
+    d = FakeDriver()
+    p = FakePlayer(d, x=100.0, y=400.0)
+    m = MotionController(d, cfg)
+    box: Dict[str, object] = {}
+
+    def snap():
+        ws = box.get("ws")
+        if isinstance(ws, dict):
+            ws = WorldState(**ws)
+            box["ws"] = ws
+        return ws
+
+    fsm = CombatFSM(d, m, topo, cfg, snapshot=snap, hwnd=hwnd)
+    return fsm, box, d, p
+
+
+def _test_states(ck: Check) -> None:
+    print("\n§2/§5 战斗状态迁移")
+    # 0) 攻击盒格式：02 给 (x,y,w,h)，tracker 要四角。混用不报错但锁敌恒空。
+    ck(to_rect((636, 267, 280, 280)) == (636.0, 267.0, 916.0, 547.0),
+       "attack_box (x,y,w,h) → 四角 (x0,y0,x1,y1)")
+    ck(to_rect((60, 120, 280, 280)) == (60.0, 120.0, 340.0, 400.0),
+       "人物在屏幕左侧（x0 < w）也照样按宽高算，不做猜测")
+    ck(to_rect(None) is None, "None 透传不炸")
+
+    # 前台自检（用户 2026-12-02 实跑根因：点完 HUD 按钮，前台留在 HUD 上，
+    # Pico 的 HID 按键全被 HUD 吃掉 —— 抓屏照常、坐标照读，角色一步不动）。
+    # 这里只验「只报不停」：没填 hwnd 不许误报，填了且不符要留日志但不阻断。
+    fsm0, _b0, _d0, _p0 = _mk_fsm()
+    ck(fsm0._check_focus("t") is True, "没填 hwnd 时前台自检恒为真（不误报）")
+
+    logs: List[str] = []
+    fsm1, _b1, _d1, _p1 = _mk_fsm(hwnd=1234567)      # 一个绝不可能是前台的句柄
+    fsm1.log = logs.append
+    r = fsm1._check_focus("t", every=0.0)
+    ck(r is False and any("不在前台" in s for s in logs),
+       "hwnd 与前台不符 → 报「按键大概率无效」但不阻断",
+       (r, logs[:1]))
+
+    fsm, box, d, p = _mk_fsm()
+    fsm.state = BotState.PATROLLING
+
+    # 1) 攻击盒内新鲜怪 → ATTACKING
+    box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0), facing=1,
+                           target=_tgt(is_in_attack_range=True), player_found=True)
+    fsm.tick()
+    ck(fsm.state is BotState.ATTACKING, "攻击盒内有新鲜怪 → ATTACKING", fsm.state)
+
+    # 2) 打一刀 + 冷却
+    d.clear()
+    fsm.attack_cd_until = 0.0
+    fsm.tick()
+    ck(("tap", "ctrl") in d.seq(), "ATTACKING 里发攻击键")
+    n1 = len([e for e in d.events if e[1] == "tap" and e[2] == "ctrl"])
+    fsm.tick()
+    n2 = len([e for e in d.events if e[1] == "tap" and e[2] == "ctrl"])
+    ck(n2 == n1, "后摇冷却内不重复出手（%d → %d）" % (n1, n2))
+
+    # 3) 怪在身后 → 先转身
+    d.clear()
+    fsm.attack_cd_until = 0.0
+    box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0), facing=1,
+                           target=_tgt(relative_direction="left"), player_found=True)
+    fsm.tick()
+    seq = d.seq()
+    i_turn = seq.index(("tap", "left")) if ("tap", "left") in seq else -1
+    i_hit = seq.index(("tap", "ctrl")) if ("tap", "ctrl") in seq else -1
+    ck(0 <= i_turn < i_hit, "怪在身后先点方向转身再出手", (seq[:4], i_turn, i_hit))
+
+    # 4) 怪消失 → 回 PATROLLING
+    box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                           target=None, player_found=True)
+    fsm.tick()
+    ck(fsm.state is BotState.PATROLLING, "目标不新鲜/消失 → 回 PATROLLING", fsm.state)
+
+    # 5) 同层远处怪 → APPROACHING
+    d.clear()
+    box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0), facing=1,
+                           target=_tgt(is_in_attack_range=False, distance=260,
+                                       center=(320, 400)), player_found=True)
+    fsm.state = BotState.PATROLLING
+    fsm.tick()
+    ck(fsm.state in (BotState.APPROACHING, BotState.ATTACKING),
+       "同层远处怪 → 进入逼近（或已在盒内直接打）", fsm.state)
+
+    # 6) 跨层怪不追
+    fsm2, box2, _d, _p = _mk_fsm()
+    fsm2.state = BotState.PATROLLING
+    box2["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                            target=_tgt(is_in_attack_range=False, distance=200,
+                                        center=(300, 250)), player_found=True)
+    fsm2.tick()
+    ck(fsm2.state is BotState.PATROLLING, "跨层怪（Y 差 150）不逼近", fsm2.state)
+
+    # 7) 仅攻击待命模式不巡逻
+    fsm3, box3, _d3, _p3 = _mk_fsm()
+    fsm3.start()
+    ck(fsm3.state is BotState.ATTACK_ONLY_WAIT, "没有拓扑图时 start() 进 ATTACK_ONLY_WAIT")
+    box3["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                            target=_tgt(), player_found=True)
+    fsm3.tick()
+    ck(fsm3.state is BotState.ATTACKING, "待命模式下贴脸怪照样打", fsm3.state)
+
+
+    # 8) pos_getter 优先于 tick 快照（走位闭环全靠它拿到新鲜 X）
+    fsm4, box4, _d4, _p4 = _mk_fsm()
+    live_x = {"v": 111.0}
+    fsm4.pos_getter = lambda: (live_x["v"], 400.0)
+    box4["ws"] = WorldState(player_xy=(999.0, 400.0), player_found=True)
+    fsm4.state = BotState.PATROLLING
+    fsm4.tick()
+    ck(fsm4.get_player_x() == 111.0, "pos_getter 实时坐标优先于 tick 快照",
+       fsm4.get_player_x())
+    live_x["v"] = 222.0
+    ck(fsm4.get_player_x() == 222.0, "pos_getter 变了立刻能读到（不停在快照上）",
+       fsm4.get_player_x())
+    # 世界坐标解不出来时必须返回 None，**不许回落快照**（快照是画面坐标）。
+    # 回落不报错，只会让 walk_to_x 拿 712 去追世界坐标 -135，一路走到墙边。
+    fsm4.pos_getter = lambda: None
+    ck(fsm4.get_player_x() is None, "实时坐标缺失时不回落画面坐标（防坐标系混用）",
+       fsm4.get_player_x())
+    fsm4.pos_getter = None
+    ck(fsm4.get_player_x() == 999.0, "没注入读取器时才用 tick 快照",
+       fsm4.get_player_x())
+
+
+def _test_hold(ck: Check) -> None:
+    """定点守桩（文档外补丁）：桩位 + 半径 + 偏离回位。"""
+    print("\n定点守桩（文档外：桩位 / 半径 / 偏离回位优先）")
+
+    def mk(anchor=None, world=(100.0, 400.0), target=None, plat=None):
+        fsm, _box, d, _p = _mk_fsm(patrol={"mode": "hold",
+                                           "hold": {"k": 1.0, "body_w": 38,
+                                                    "tol_ratio": 0.3, "min_tol": 16,
+                                                    "timeout_sec": 3.5}})
+        fsm.state = BotState.PATROLLING
+        fsm.anchor = anchor
+        calls = []
+
+        def rec(target_x, getter=None, **kw):
+            calls.append({"x": target_x, "interrupt": kw.get("interrupt"),
+                          "tol": kw.get("tolerance")})
+            return True
+
+        fsm.motion.walk_to_x = rec          # 不真走，只记录参数
+        ws = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                        world_pos=world, target=target, player_found=True,
+                        platform_id=plat)
+        return fsm, ws, calls, d
+
+    # 1) 半径 = k × 一个身位宽
+    fsm, ws, calls, _d = mk()
+    ck(abs(fsm.hold_radius - 38.0) < 0.01, "k=1.0 → 半径 38px（一个身位）",
+       fsm.hold_radius)
+    fsm.hold_k = 3.0
+    ck(abs(fsm.hold_radius - 114.0) < 0.01, "k=3.0 → 半径 114px（不设上限）",
+       fsm.hold_radius)
+
+    # 2) 无桩位 → 退回文档原本的原地炮台，绝不自己走
+    fsm, ws, calls, _d = mk(anchor=None)
+    fsm._t_hold(ws)
+    ck(not calls, "无桩位时绝不走位（退回原地炮台）", calls)
+
+    # 3) 偏离超半径 → 回位；回位途中不打；容差守住下限
+    fsm, ws, calls, _d = mk(anchor={"x": 500.0, "y": 400.0, "pid": None})
+    fsm._t_hold(ws)
+    ck(bool(calls) and abs(calls[0]["x"] - 500.0) < 0.01,
+       "偏离 400px > 半径 → 走向桩位的**世界**坐标 500", calls[:1])
+    ck(bool(calls) and calls[0]["interrupt"] is None,
+       "回位途中 interrupt=None（用户定：不打，优先归位）", calls[:1])
+    ck(bool(calls) and calls[0]["tol"] >= 16,
+       "回位容差 ≥16px（0.3R=11px 会让闭环左右摆）", calls[:1])
+    ck(fsm.state is not BotState.ATTACKING, "回位时不进 ATTACKING（哪怕有怪）", fsm.state)
+
+    # 4) 2026-12-02 实测 bug：射手训练场Ⅰ的 P1/P6/P12/P18 x 区间互相重叠，
+    #    只比 x 会让站在底层、x 恰好压在桩位上的角色判定「到了」，永远不上绳。
+    fsm, ws, calls, _d = mk(anchor={"x": 100.0, "y": -325.0, "pid": 12}, plat=1)
+    fsm._t_hold(ws)
+    ck(bool(calls), "x 压在桩位上但在 P1（桩位 P12）→ 仍要回位，不能站桩", calls[:1])
+
+    fsm, ws, calls, _d = mk(anchor={"x": 100.0, "y": -325.0, "pid": 12}, plat=12)
+    fsm._t_hold(ws)
+    ck(not calls, "同平台且 x 在半径内 → 不走位", calls)
+
+    # 5) 两条「什么都不做」的静默分支现在必须说话（限流 3s）
+    logs = []
+    fsm, ws, calls, _d = mk(anchor=None)
+    fsm.log = lambda m: logs.append(m)
+    fsm._t_hold(ws)
+    ck(any("没有桩位" in m for m in logs), "无桩位 → 打一行说明（不再静默）", logs)
+
+    fsm, ws, calls, _d = mk(anchor={"x": 500.0, "y": 400.0, "pid": None}, world=None)
+    fsm.log = lambda m: logs.append(m)
+    logs.clear()
+    fsm._t_hold(ws)
+    ck(not calls and any("世界坐标" in m for m in logs),
+       "世界坐标没解出 → 不走位且说明原因", (calls, logs))
+
+    # 4) 圈内 → 不回位；能打就打
+    fsm, ws, calls, _d = mk(anchor={"x": 120.0, "y": 400.0, "pid": None},
+                            target=_tgt(is_in_attack_range=True))
+    fsm._t_hold(ws)
+    ck(not calls, "在定点圈内（偏 20px < 38）不回位", calls)
+    ck(fsm.state is BotState.ATTACKING, "圈内能打就打", fsm.state)
+
+    # 5) 圈内够不着 → 站着等，不追（定点模式不追怪）
+    fsm, ws, calls, _d = mk(anchor={"x": 120.0, "y": 400.0, "pid": None},
+                            target=_tgt(is_in_attack_range=False, distance=300,
+                                        center=(400, 400)))
+    fsm._t_hold(ws)
+    ck(not calls and fsm.state is BotState.PATROLLING,
+       "圈内够不着也不追（定点不追怪）", (calls, fsm.state))
+
+    # 6) 世界坐标缺失 → 不乱走（地图没认出时宁可原地）
+    fsm, ws, calls, _d = mk(anchor={"x": 500.0, "y": 400.0, "pid": None}, world=None)
+    fsm._t_hold(ws)
+    ck(not calls, "世界坐标缺失时不乱走", calls)
+
+
+def _test_topo_backfill(ck: Check) -> None:
+    """拓扑回填（工程补丁，2026-12-02 实测「定点走不到桩位」的根因）。
+
+    `build()` 在启动那一拍构造 FSM，那时还没认图，`vision.topo` 是 None，
+    FSM 与 patrol 各拿一份 None 的副本且永不再更新 —— 于是 platform_of 恒 None、
+    goto_platform 直接 return False、巡逻死在 OBSERVE。这里钉住三件事：
+    认图后能补进来、补进来层判定才有效、启动落在「仅攻击待命」的要回巡逻。
+    """
+    print("\n拓扑回填（认图晚于 build() 的补丁）")
+    from types import SimpleNamespace
+    from core.platformgraph import PlatformGraph
+    from core.topology import TopologyGraph
+
+    cfg = make_cfg()
+    md = SimpleNamespace(mapid=999002,
+                         footholds=[{"id": 1, "x1": -500, "y1": 400, "x2": 500, "y2": 400,
+                                     "prev": 0, "next": 0},
+                                    {"id": 2, "x1": -300, "y1": 100, "x2": 300, "y2": 100,
+                                     "prev": 0, "next": 0}],
+                         ladders=[])
+    pg = PlatformGraph(md, cfg)
+    tg = TopologyGraph(pg, cfg)
+    bottom = [p for p in pg.platforms if abs(p.y - 400) < 5][0]
+    top = [p for p in pg.platforms if abs(p.y - 100) < 5][0]
+
+    ws = WorldState(player_found=True, player_xy=(0.0, 400.0),
+                    world_pos=(0.0, 400.0))
+
+    # 1) 没有拓扑时：层判定必须如实返回 None（这时只能退化比 x，是有意的）
+    fsm, _box, _d, _p = _mk_fsm(topo=None)
+    ck(fsm.platform_of(ws) is None, "无拓扑时 platform_of = None（不瞎猜层）",
+       fsm.platform_of(ws))
+
+    # 2) set_topo 的幂等与防空
+    ck(fsm.set_topo(None) is False, "set_topo(None) 不动现有拓扑", True)
+    ck(fsm.set_topo(tg) is True, "认图后 set_topo 成功接管", True)
+    ck(fsm.patrol.topo is tg, "patrol 也拿到同一个拓扑（巡逻靠它）", fsm.patrol.topo)
+    ck(fsm.set_topo(tg) is False, "同一个拓扑重复注入返回 False（不白清路径）", True)
+
+    # 3) 补进来之后：层判定只认吸附结果，不再拿「最近平台」硬塞
+    ws_snapped = WorldState(player_found=True, player_xy=(0.0, 400.0),
+                            world_pos=(0.0, 400.0), platform_id=bottom.id)
+    ck(fsm.platform_of(ws_snapped) == bottom.id,
+       "platform_id 有值时 platform_of 直接返回它", fsm.platform_of(ws_snapped))
+    ck(fsm.platform_of(ws) is None,
+       "platform_id 为空时返回 None（不再用最近平台硬猜：y=45 被判成 P6 就是这条）",
+       fsm.platform_of(ws))
+
+    # 4) 启动那拍没拓扑 → ATTACK_ONLY_WAIT；拓扑一到要自己回巡逻
+    fsm2, _b2, _d2, _p2 = _mk_fsm(topo=None)
+    fsm2.state = BotState.ATTACK_ONLY_WAIT
+    fsm2.set_topo(tg)
+    ck(fsm2.state is BotState.PATROLLING,
+       "「仅攻击待命」在拓扑到位后回 PATROLLING（否则平台/全图永远不迈步）",
+       fsm2.state)
+
+    # 5) 回位超时按距离推，不再固定 3.5s
+    fsm3, _b3, d3, _p3 = _mk_fsm(topo=tg, patrol={"mode": "hold"})
+    fsm3.state = BotState.PATROLLING
+    fsm3.anchor = {"x": 1000.0, "y": 400.0, "pid": bottom.id}
+    fsm3.get_player_x = lambda: 100.0          # 当前 x，离桩位 900px
+    got = {}
+
+    def rec(tx, getter=None, **kw):
+        got["timeout"] = kw.get("timeout_sec")
+        return True
+
+    fsm3.motion.walk_to_x = rec
+    fsm3._t_hold(ws)
+    ck(got.get("timeout", 0) > 3.6,
+       "900px 回位的超时 > 默认 3.5s（否则每 3.5 秒断一次重走）", got)
+
+    # 6) engine.tick 每拍对一眼「FSM 的拓扑是不是视觉线程那一份」，不是就补
+    from core.engine import CombatEngine
+    eng = CombatEngine.__new__(CombatEngine)
+    eng.log = lambda m: None
+    eng.vision = SimpleNamespace(topo=tg)
+    eng.fsm = fsm2
+    fsm2.topo, fsm2.patrol.topo = None, None
+    eng.tick()
+    ck(fsm2.topo is tg and fsm2.patrol.topo is tg,
+       "engine.tick 自动回填拓扑（换图也会跟着换，不用重启）",
+       (fsm2.topo, fsm2.patrol.topo))
+
+    # 7) 这条是用户实测现象的直接复现：x 与桩位**完全重合**，但人在下层。
+    #    拓扑在位时必须走「换层」，拓扑缺席时才会退化站桩 —— 两者都钉住。
+    ws_bottom = WorldState(player_found=True, player_xy=(0.0, 400.0),
+                           world_pos=(0.0, 400.0), platform_id=bottom.id)
+    fsm4, _b4, _d4, _p4 = _mk_fsm(topo=tg, patrol={"mode": "hold"})
+    fsm4.state = BotState.PATROLLING
+    fsm4.anchor = {"x": 0.0, "y": 100.0, "pid": top.id}   # 桩位在上层，x 与人相同
+    hit = []
+    fsm4.goto_platform = lambda pid, deadline=None: hit.append(pid) or True
+    fsm4.motion.walk_to_x = lambda *a, **kw: True
+    fsm4._t_hold(ws_bottom)
+    ck(hit == [top.id], "x 与桩位重合但在下层 → 先换层，不是原地开打", hit)
+
+    # 7b) 层解不出来时，宁可停着等吸附，也不能因为 x 对了就开打
+    ws_unknown = WorldState(player_found=True, player_xy=(0.0, 100.0),
+                            world_pos=(0.0, 100.0), platform_id=None)
+    fsm4b, _b4b, _d4b, _p4b = _mk_fsm(topo=tg, patrol={"mode": "hold"})
+    fsm4b.state = BotState.PATROLLING
+    fsm4b.anchor = {"x": 0.0, "y": 100.0, "pid": top.id}
+    walked = []
+    fsm4b.motion.walk_to_x = lambda *a, **kw: walked.append(a) or True
+    fsm4b.goto_platform = lambda pid, deadline=None: walked.append(pid) or True
+    fsm4b._t_hold(ws_unknown)
+    ck(not walked and fsm4b.state is not BotState.ATTACKING,
+       "x 到位但层未知 → 不横走也不开打（等吸附恢复）",
+       (walked, fsm4b.state))
+
+    fsm5, _b5, _d5, _p5 = _mk_fsm(topo=None, patrol={"mode": "hold"})
+    fsm5.state = BotState.PATROLLING
+    fsm5.anchor = {"x": 0.0, "y": 100.0, "pid": top.id}
+    fsm5.goto_platform = lambda pid, deadline=None: True
+    logs5 = []
+    fsm5.log = logs5.append
+    fsm5.motion.walk_to_x = lambda *a, **kw: True
+    fsm5._t_hold(ws_unknown)
+    ck(any("拓扑" in m or "吸附" in m for m in logs5),
+       "层判不了时如实说出来，不假装已到位", logs5)
+
+
+def _test_walk_speed(ck: Check) -> None:
+    """2026-12-02 实跑「走不到桩位」的三条硬原因。
+
+    实测（只读探针，游戏在前台）：静止时世界坐标 8 帧一丝不变、移动时单调递增
+    （坐标没问题）；全速按住 2 秒只走 126.7px = 64.7px/s；`walk_to_x` 全速
+    68px/s、点按 speed_scale=0.4 只有 9.7px/s。而配置按 125px/s 算超时，
+    爬绳又要用 0.4 点按走完 531px —— 两件事叠加，CLIMB_UP 永远超时。
+    """
+    print("\n走位速度 / 爬绳对齐（2026-12-02 实测标定）")
+
+    cfg = make_cfg()
+    pf = dict(cfg.get("pathfind") or {})
+    ck(abs(float(pf.get("walk_speed", 0)) - 70.0) < 0.01,
+       "pathfind.walk_speed 默认 70（125 是 01 §7.1 理论值，实测全速 68）",
+       pf.get("walk_speed"))
+
+    fsm, _box, d, _p = _mk_fsm()
+    ck(abs(float(fsm.patrol.walk_speed) - 70.0) < 0.01,
+       "巡航/换层用的 walk_speed 同一口径（70）", fsm.patrol.walk_speed)
+    # 900px 按 70px/s × 1.6 算 = 18.3s；旧值 125 只给 11.5s，必然半路断
+    _box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                            world_pos=(100.0, 400.0), player_found=True)
+    fsm._read()                          # 填 _ws_cache，_walk_timeout 才读得到坐标
+    to900 = fsm.patrol._walk_timeout(900.0)
+    ck(to900 > 18.0, "900px 走位超时 > 18s（按实测速度算，不再提前断）", to900)
+
+    # ---- 换层途中不许「让行」打断（用户定：回位途中不打，优先归位）
+    fsm, _box, d, _p = _mk_fsm()
+    seen = []
+    fsm.motion.walk_to_x = lambda *a, **kw: (seen.append(kw.get("interrupt")), True)[1]
+    fsm.motion.jump_step = lambda *a, **kw: True
+    ws = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                    world_pos=(100.0, 400.0), player_found=True)
+    e = PlatformEdge(from_id=1, to_id=2, action="JUMP_UP", cost=1.0, takeoff_x=100.0)
+    fsm.patrol._run_edge(e, ws, allow_interrupt=False)
+    ck(bool(seen) and seen[0] is None,
+       "换层途中 walk_to_x 的 interrupt=None（否则 0.06s 就被打断）", seen[:1])
+    seen.clear()
+    fsm.interrupt_check = lambda: True   # 假装攻击盒里有怪
+    fsm.patrol._run_edge(e, ws, allow_interrupt=True)
+    # 2026-12-02 用户改口：动作一开始就锁死，巡逻途中也不许让行。
+    # 旧断言是 `seen[0] is not None`（保留让行）—— 实跑表现就是
+    # `[走位] 0.14s 让行中断` 与 CLIMB_UP / JUMP_UP 之间来回换，永远出不了底层。
+    ck(bool(seen) and seen[0] is None,
+       "巡逻途中也锁死（攻击盒有怪不再打断动作边）", seen[:1])
+
+    # ---- 换层失败后不许在本层横走（否则会「到达」一个假的桩位坐标）
+    fsm, _box, d, _p = _mk_fsm(patrol={"mode": "hold",
+                                       "hold": {"k": 1.0, "body_w": 38,
+                                                "tol_ratio": 0.3, "min_tol": 16,
+                                                "timeout_sec": 3.5}})
+    fsm.state = BotState.PATROLLING
+    fsm.anchor = {"x": 500.0, "y": -325.0, "pid": 12}
+    fsm.topo = object()                       # 只为让 _hold_return 走换层分支
+    calls = []
+    fsm.motion.walk_to_x = lambda *a, **kw: (calls.append(a[0]), True)[1]
+    went = []
+    fsm.goto_platform = lambda pid, deadline=None: (went.append(pid), False)[1]
+    ws = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                    world_pos=(100.0, 400.0), player_found=True, platform_id=1)
+    fsm._t_hold(ws)
+    ck(went == [12], "层不对 → 先去 P12 换层", went)
+    ck(not calls, "换层失败 → 本拍不横走（否则死循环：走到假桩位→又换层）", calls)
+
+    # ---- 爬绳对齐：远距离必须全速，只有最后十几 px 才点按
+    d2 = FakeDriver()
+    m2 = MotionController(d2, cfg)
+    recs = []
+    m2.walk_to_x = lambda tx, gx=None, **kw: (
+        recs.append((tx, kw.get("tolerance"), kw.get("speed_scale"))), True)[1]
+    m2.climb_ladder(1000.0, 0.0, get_player_x=lambda: 700.0,
+                    get_player_y=lambda: 400.0)
+    ck(len(recs) >= 1 and recs[0][2] in (None, 1.0),
+       "离绳 300px 时第一段是全速（不再用 0.4 点按走完全程）", recs[:1])
+    ck(len(recs) >= 2 and abs(float(recs[1][2]) - 0.4) < 1e-6,
+       "最后一段才降到 0.4 点按微调", recs[1:2])
+
+
+def _test_replan(ck: Check) -> None:
+    """运行中改计划（文档外补丁，用户 2026-12-02：换模式不用重启程序）。"""
+    print("\n热重排（运行中换模式 / 桩位 / 平台）")
+    fsm, box, _d, _p = _mk_fsm()
+    fsm.motion.walk_to_x = lambda *a, **kw: True   # 不真走
+    box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                           world_pos=(100.0, 400.0), player_found=True)
+    fsm.start(stops=[5], mode="platform")
+    fsm.tick()
+    ck(fsm.state is BotState.ATTACK_ONLY_WAIT,
+       "无拓扑的图起手 platform → 原地待命（05 §5 原行为）", fsm.state)
+
+    # 1) 投递只挂请求：跨线程直接改 motion 会把走位停半格上
+    fsm.request_replan(stops=[24, 17], mode="platform")
+    ck(fsm._pending is not None, "request_replan 只投递，不立刻改状态")
+    ck(fsm.stop_event.is_set(), "_halt 置位：正在走的这一段能被打断")
+
+    # 2) 下一拍应用
+    fsm.tick()
+    ck(fsm.patrol.stops == [24, 17], "下一拍平台序列已换", fsm.patrol.stops)
+    ck(fsm._pending is None, "请求已消费")
+    ck(not fsm.stop_event.is_set(), "应用后 _halt 清掉（不误伤后续走位）")
+
+    # 3) 切定点：桩位 + k 一起应用
+    fsm.request_replan(stops=None, mode="hold",
+                       anchor={"x": 800.0, "y": 400.0, "pid": 3, "k": 2.0})
+    fsm.tick()
+    ck(fsm.mode == "hold" and bool(fsm.anchor)
+       and abs(fsm.anchor["x"] - 800.0) < 0.01,
+       "热切到定点：桩位生效", (fsm.mode, fsm.anchor))
+    ck(abs(fsm.hold_radius - 76.0) < 0.01,
+       "同一次请求里的 k 一起应用（k=2 → 半径 76）", fsm.hold_radius)
+    ck(fsm.state is BotState.PATROLLING,
+       "无拓扑 + 定点也进 PATROLLING（否则守桩永远不跑）", fsm.state)
+
+    # 4) 切回平台：桩位清空
+    fsm.request_replan(stops=[9], mode="platform", anchor=None)
+    fsm.tick()
+    ck(fsm.mode == "platform" and fsm.anchor is None,
+       "切回平台：桩位清空", (fsm.mode, fsm.anchor))
+
+
+def _test_stuck(ck: Check) -> None:
+    print("\n§6.1 卡死检测")
+    fsm, box, d, p = _mk_fsm(stuck={"dx": 12, "dy": 12, "sec": 0.06,
+                                    "climb_sec": 2.0, "edge_fail": 2})
+    fsm.state = BotState.PATROLLING
+    ws = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0), player_found=True)
+    fsm._watch_stuck(ws, want_move=True)
+    time.sleep(0.08)
+    fsm._watch_stuck(ws, want_move=True)
+    ck(fsm.state is BotState.UNSTUCK, "位移停滞超时 → UNSTUCK", fsm.state)
+
+    # 有位移就不该判卡死
+    fsm2, _b, _d, _p = _mk_fsm(stuck={"dx": 12, "dy": 12, "sec": 0.06,
+                                      "climb_sec": 2.0, "edge_fail": 2})
+    fsm2.state = BotState.PATROLLING
+    fsm2._watch_stuck(WorldState(player_xy=(100.0, 400.0)), want_move=True)
+    time.sleep(0.08)
+    fsm2._watch_stuck(WorldState(player_xy=(300.0, 400.0)), want_move=True)
+    ck(fsm2.state is not BotState.UNSTUCK, "有位移时不算卡死", fsm2.state)
+
+    # 不该动的时候（站着打怪）不判卡死
+    fsm3, _b3, _d3, _p3 = _mk_fsm(stuck={"dx": 12, "dy": 12, "sec": 0.06,
+                                         "climb_sec": 2.0, "edge_fail": 2})
+    fsm3.state = BotState.PATROLLING
+    fsm3._watch_stuck(WorldState(player_xy=(100.0, 400.0)), want_move=True)
+    time.sleep(0.08)
+    fsm3._watch_stuck(WorldState(player_xy=(100.0, 400.0)), want_move=False)
+    ck(fsm3.state is not BotState.UNSTUCK, "want_move=False 时清空计时不误判", fsm3.state)
+
+
+def _test_penalty(ck: Check) -> None:
+    print("\n§6.2 失败边惩罚")
+    fsm, _b, _d, _p = _mk_fsm()
+    e = SimpleNamespace(from_id=1, to_id=2, action="JUMP_RIGHT")
+    ck(fsm.edge_penalty(e) == 0.0, "未失败过的边惩罚为 0")
+    fsm.penalize_edge(e)
+    ck(abs(fsm.edge_penalty(e) - fsm.penalty_sec) < 1e-6,
+       "惩罚生效后 = %.0fs" % fsm.penalty_sec, fsm.edge_penalty(e))
+    fsm._edge_pen[(1, 2, "JUMP_RIGHT")] = time.perf_counter() - 1.0
+    ck(fsm.edge_penalty(e) == 0.0, "TTL 过期后惩罚自动失效")
+
+
+def _test_patrol(ck: Check) -> None:
+    print("\n§2.2 巡航验证与恢复")
+    from core.platformgraph import PlatformGraph
+    from core.topology import TopologyGraph, PlatformEdge
+
+    cfg = make_cfg()
+    md = SimpleNamespace(mapid=999001,
+                         footholds=[{"id": 1, "x1": -500, "y1": 400, "x2": 500, "y2": 400,
+                                     "prev": 0, "next": 0},
+                                    {"id": 2, "x1": -300, "y1": 200, "x2": 100, "y2": 200,
+                                     "prev": 0, "next": 0}],
+                         ladders=[{"x": -250, "y1": 200, "y2": 400, "is_ladder": True}])
+    pg = PlatformGraph(md, cfg)
+    tg = TopologyGraph(pg, cfg)
+    bottom = [p for p in pg.platforms if abs(p.y - 400) < 5][0]
+    top = [p for p in pg.platforms if abs(p.y - 200) < 5][0]
+
+    fsm, box, d, p = _mk_fsm(topo=tg,
+                             patrol={"verify_sec": [0.02, 0.03], "empty_sec": 0.02,
+                                     "dwell_max": 0.03, "platforms": [top.id]})
+    fsm.patrol.stops = [top.id]
+    fsm.patrol.cur = bottom.id
+    fsm.patrol._last_edge = PlatformEdge(from_id=bottom.id, to_id=top.id,
+                                        action="CLIMB_UP", cost=2.0,
+                                        trigger_x=-250.0, target_y=200.0)
+    fsm.patrol._last_ok = False
+    fsm.patrol.phase = PatrolPhase.VERIFY
+
+    box["ws"] = WorldState(player_found=True, player_xy=(100.0, 400.0),
+                           platform_id=bottom.id)
+    ph = fsm.patrol.tick(box["ws"])
+    ck(ph is PatrolPhase.RECOVER, "落错平台 → RECOVER", ph)
+
+    ph = fsm.patrol.tick(box["ws"])
+    ck(ph is PatrolPhase.PLAN and fsm.patrol.fails.get((bottom.id, top.id, "CLIMB_UP")) == 1,
+       "恢复后回 PLAN 且失败计数 +1", (ph, fsm.patrol.fails))
+
+    # 落地正确 → 边计数 +1，末尾到 ARRIVED
+    fsm.patrol.phase = PatrolPhase.VERIFY
+    fsm.patrol.ei = 0
+    fsm.patrol.edges = [fsm.patrol._last_edge]
+    box["ws"] = WorldState(player_found=True, player_xy=(100.0, 200.0),
+                           platform_id=top.id)
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=top.id))
+    ck(ph is PatrolPhase.ARRIVED and fsm.patrol.cur == top.id,
+       "落点正确 → ADVANCE 到 ARRIVED", (ph, fsm.patrol.cur))
+
+    # 到位 → 站位 → 驻留 → 下一站
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=top.id))
+    ck(ph is PatrolPhase.POSITIONING, "ARRIVED → POSITIONING", ph)
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=top.id))
+    ck(ph is PatrolPhase.DWELLING, "POSITIONING → DWELLING", ph)
+    time.sleep(0.05)
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=top.id))
+    ck(ph is PatrolPhase.OBSERVE and fsm.patrol.idx == 1,
+       "驻留结束 → 下一站", (ph, fsm.patrol.idx))
+
+
+def _test_sweep_dwell(ck: Check) -> None:
+    """2026-12-02：宽台扫屏 + 空台秒切 + 超时兜底。
+
+    05 §2.2 原文只有「走到平台中部驻留」「停留 3~8 秒」——实现里前者是空的
+    （算出 mid 就扔），后者是随机罚站。用户定的新规则：
+      · 宽台先走向离自己远的那一端，再回中心；
+      · 屏幕里没怪 → empty_sec 连续确认后立刻换站；
+      · 看得见怪 → 最多 dwell_max 强制换站。
+    """
+    print("\n§2.2 宽台扫屏 + 空台秒切（2026-12-02）")
+    from core.platformgraph import PlatformGraph
+    from core.topology import TopologyGraph
+
+    cfg = make_cfg()
+    md = SimpleNamespace(mapid=999002,
+                         footholds=[{"id": 1, "x1": -500, "y1": 400, "x2": 500, "y2": 400,
+                                     "prev": 0, "next": 0}],
+                         ladders=[])
+    pg = PlatformGraph(md, cfg)
+    tg = TopologyGraph(pg, cfg)
+    pid = pg.platforms[0].id
+
+    def new_fsm(**patrol):
+        p2 = {"platforms": [pid], "sweep_min_w": 320.0, "sweep_edge": 40.0,
+              "sweep_tol": 18.0, "sweep_step": 150.0, "empty_sec": 0.02, "dwell_max": 0.05}
+        p2.update(patrol)
+        return _mk_fsm(topo=tg, patrol=p2)
+
+    # ---- 1. 站在左端 → 先扫右端（离自己远的那一侧），扫完回中心
+    fsm, _box, _d, p = new_fsm()
+    fsm.pos_getter = lambda pp=p: (pp.x_now(), pp.y_now())   # 扫屏闭环读假人实时位置
+    p.x = -420.0
+    fsm.patrol.cur = pid
+    fsm.patrol.phase = PatrolPhase.ARRIVED
+    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
+    far = []
+    for _ in range(80):
+        if fsm.patrol.phase is not PatrolPhase.POSITIONING:
+            break
+        if fsm.patrol._sweep_x is not None:
+            far.append(fsm.patrol._sweep_x)
+        fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
+    ck(bool(far) and abs(far[0] - 460.0) < 1.0,
+       "站在左端(x=-420) → 先扫右端 x_max-40=460", far[:1])
+    ck(fsm.patrol._sweep_leg == 1, "远端到点后转回中心段", fsm.patrol._sweep_leg)
+    ck(fsm.patrol.phase is PatrolPhase.DWELLING, "扫完回中心 → DWELLING", fsm.patrol.phase)
+    ck(abs(p.x) <= 25.0, "最终停在平台中心附近（x≈0）", p.x)
+
+    # ---- 2. 视野无怪：第一帧只起表，连续空了才走（防屏幕边缘一帧有一帧无）
+    fsm, _box, _d, p = new_fsm()
+    fsm.patrol.cur = pid
+    fsm.patrol.phase = PatrolPhase.DWELLING
+    fsm.patrol.dwell_until = time.perf_counter() + 99.0     # 上限给足，只考秒切
+    idx0 = fsm.patrol.idx
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+    ck(ph is PatrolPhase.DWELLING and fsm.patrol.idx == idx0,
+       "空台第一帧只起表，不立刻切", (ph, fsm.patrol.idx))
+    time.sleep(0.05)
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+    ck(ph is PatrolPhase.OBSERVE and fsm.patrol.idx == idx0 + 1,
+       "视野连续无怪 ≥ empty_sec → 立刻换站（不等 8 秒）", (ph, fsm.patrol.idx))
+
+    # ---- 3. 看得见怪：不秒切；到 dwell_max 才兜底换站
+    fsm, _box, _d, p = new_fsm(dwell_max=0.06)
+    fsm.patrol.cur = pid
+    fsm.patrol.phase = PatrolPhase.DWELLING
+    fsm.patrol.dwell_until = time.perf_counter() + 99.0
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=2))
+    ck(ph is PatrolPhase.DWELLING and fsm.patrol.idx == 0,
+       "有怪且没到上限 → 留在原地打（不换站）", (ph, fsm.patrol.idx))
+    fsm.patrol.dwell_until = time.perf_counter() + 0.06
+    time.sleep(0.10)
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=2))
+    ck(ph is PatrolPhase.OBSERVE and fsm.patrol.idx == 1,
+       "有怪但到了 dwell_max → 强制换站（防卡角怪拖死）", (ph, fsm.patrol.idx))
+
+    # ---- 4. 窄台（< sweep_min_w）不扫远端，直接回中心
+    fsm, _box, _d, p = new_fsm(sweep_min_w=99999.0)
+    fsm.pos_getter = lambda pp=p: (pp.x_now(), pp.y_now())
+    p.x = -150.0
+    fsm.patrol.cur = pid
+    fsm.patrol.phase = PatrolPhase.ARRIVED
+    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
+    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
+    ck(fsm.patrol._sweep_x is not None and abs(fsm.patrol._sweep_x) < 1.0,
+       "窄台不扫远端，_sweep_x 直接指向中心", fsm.patrol._sweep_x)
+
+
+# --------------------------------------------------------------------------- 入口
+def selftest() -> int:
+    ck = Check()
+    print("=" * 62)
+    print("L4 战斗层自测（假驱动 + 假人，不发任何真实按键）")
+    print("=" * 62)
+    _test_walk(ck)
+    _test_jump(ck)
+    _test_down_jump(ck)
+    _test_climb(ck)
+    _test_states(ck)
+    _test_hold(ck)
+    _test_topo_backfill(ck)
+    _test_walk_speed(ck)
+    _test_replan(ck)
+    _test_stuck(ck)
+    _test_penalty(ck)
+    _test_patrol(ck)
+    _test_sweep_dwell(ck)
+    return ck.report()
+
+
+# --------------------------------------------------------------------------- 日志
+class _Tee:
+    """stdout/stderr 同时写文件。
+
+    每次 write 立即 flush：实跑中途按 Ctrl+C 或进程被杀时，日志结尾不会丢
+    （默认 8KB 缓冲会整段丢掉，只剩开头）。
+    """
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for st in self.streams:
+            try:
+                st.write(s)
+                st.flush()
+            except Exception:
+                pass
+        return len(s) if s else 0
+
+    def flush(self):
+        for st in self.streams:
+            try:
+                st.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+
+def _log_path_of(spec: str) -> str:
+    """`--log logs` 生成带时间戳的文件名；`--log a/b.txt` 直接用。"""
+    ext = os.path.splitext(spec)[1]
+    if ext.lower() in (".txt", ".log"):
+        d = os.path.dirname(spec)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        return spec
+    os.makedirs(spec, exist_ok=True)
+    return os.path.join(spec, "live_%s.txt" % time.strftime("%Y%m%d_%H%M%S"))
+
+
+def _close_log(old_out, old_err, fp) -> None:
+    """恢复 stdout/stderr 并关掉日志文件（收尾顺序错了最后几行就进不了日志）。"""
+    sys.stdout, sys.stderr = old_out, old_err
+    if fp is not None:
+        try:
+            fp.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- 实机
+def live(frames: int = 200, send: bool = False, stops: Optional[List[int]] = None,
+         mapid: int = 0, log: str = "", to_map: int = 0) -> int:
+    """实机演练。send=False 时只打印决策，一个键都不发。"""
+    import cv2  # noqa: F401
+
+    _old_out, _old_err = sys.stdout, sys.stderr
+    _log_fp = None
+    if log:
+        try:
+            _log_fp = open(_log_path_of(log), "w", encoding="utf-8", buffering=1)
+            sys.stdout = _Tee(_old_out, _log_fp)
+            sys.stderr = _Tee(_old_err, _log_fp)
+        except Exception as _e:
+            print("日志文件打不开（%s），只输出到控制台" % _e)
+            _log_fp = None
+
+    from core.engine import CombatEngine
+    from core.window import find_by_keyword
+
+    cfg = load()
+    hw = find_by_keyword((cfg.get("window") or {}).get("title_keyword", "冒险岛"))
+    if not hw:
+        print("找不到游戏窗口")
+        _close_log(_old_out, _old_err, _log_fp)
+        return 1
+
+    # 组件、双线程、FSM 全部由 core/engine 统一构建（与 ui/hud.py 共用一份实现）。
+    eng = CombatEngine(cfg, hw, mapid=mapid, send=send, log=print)
+    if not eng.start(stops):
+        _close_log(_old_out, _old_err, _log_fp)
+        return 1
+
+    # 视觉线程、快照 cache、CombatFSM 全部在 core/engine.py 里建好了
+    # （05 §8.1 的双线程只有一份实现，probe 与 GUI 共用）。
+    fsm = eng.fsm
+    motion = eng.motion
+
+    # 04 §6 步骤 2~4：先换图再开打。travel 期间由它独占动作，不跑战斗 tick。
+    if to_map:
+        print("\n[换图] 目标 %d，开始执行（走到门 → 发 Up → 等 OCR 确认）" % to_map)
+        tr = eng.travel_to(to_map)
+        print("[换图] %s" % tr.describe())
+        if not tr.ok:
+            eng.stop()
+            _close_log(_old_out, _old_err, _log_fp)
+            return 1
+        # 换图成功后引擎已自动重载新图拓扑（01 §地图切换重置）
+        print("[换图] 新图 %s 平台 %d"
+              % (eng.vision.mapid, len(eng.vision.pg.platforms) if eng.vision.pg else 0))
+
+    tick_hz = float((cfg.get("combat") or {}).get("tick_hz", 40))
+    period = 1.0 / max(1.0, tick_hz)
+    t_end = time.perf_counter() + max(1.0, frames * 0.1)
+    print("实机演练 %d 帧（约 %.0fs），战斗线程 %.0fHz\n"
+          % (frames, frames * 0.1, tick_hz))
+    last_log = 0.0
+    try:
+        while time.perf_counter() < t_end and not eng.vision.stop_ev.is_set():
+            t0 = time.perf_counter()
+            eng.tick()
+            if t0 - last_log > 1.0:
+                last_log = t0
+                res = eng.vision.result()
+                print("  [视] %.1ffps %s" % (eng.vision.fps(),
+                                            res.describe() if res is not None else "-"))
+                wp = eng.vision.wpos()
+                if eng.vision.wc is not None:
+                    # 走位喂的坐标必须与世界坐标一致，差一个量级就是坐标系混用了
+                    px = eng.vision.pos()
+                    feed = ("(%.0f,%.0f)" % (px[0], px[1])) if px else "None→走位必超时"
+                    if wp is not None and wp.confident:
+                        print("  [地] 世界(%.0f,%.0f) 吸附%s 平台%s 画布分%.2f | 走位喂%s"
+                              % (wp.x, wp.y, wp.snap, wp.platform_id,
+                                 wp.canvas_score, feed))
+                    elif wp is not None:
+                        print("  [地] 未定（画布分%.2f < 门槛，坐标不可信）| 走位喂%s"
+                              % (wp.canvas_score, feed))
+                    else:
+                        print("  [地] 小地图没解出坐标（黄点/内框丢失）| 走位喂%s" % feed)
+                print("  [战] %s" % fsm.describe())
+                print("  [动] %s\n" % motion.describe())
+            dt = period - (time.perf_counter() - t0)
+            if dt > 0:
+                time.sleep(dt)
+    except KeyboardInterrupt:
+        print("\n用户中断")
+    finally:
+        eng.stop()
+        # 收尾信息必须在恢复 stdout 之前打，否则不进日志
+        print("\n结束。%s" % fsm.describe())
+        if _log_fp is not None:
+            print("日志已保存：%s" % _log_fp.name)
+        _close_log(_old_out, _old_err, _log_fp)
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv or "--help" in argv or "-h" in argv:
+        print(__doc__)
+        return 0
+    if "--selftest" in argv:
+        return selftest()
+    if "--live" in argv:
+        n = 200
+        if "--frames" in argv:
+            n = int(argv[argv.index("--frames") + 1])
+        stops = None
+        for a in argv:
+            if a.startswith("--stops="):
+                stops = [int(v) for v in a.split("=", 1)[1].replace(",", " ").split()]
+        # 也认空格写法 `--stops 24,17`：文档和记忆里一直是这么写的，只认等号容易踩
+        if stops is None and "--stops" in argv:
+            k = argv.index("--stops")
+            if k + 1 < len(argv) and not argv[k + 1].startswith("--"):
+                stops = [int(v) for v in argv[k + 1].replace(",", " ").split()]
+        mid = 0
+        if "--map" in argv:
+            mid = int(argv[argv.index("--map") + 1])
+        log = ""
+        if "--log" in argv:
+            k = argv.index("--log")
+            log = argv[k + 1] if k + 1 < len(argv) else "logs"
+        to_map = 0
+        if "--to" in argv:
+            to_map = int(argv[argv.index("--to") + 1])
+        return live(n, send=("--send" in argv), stops=stops, mapid=mid, log=log,
+                    to_map=to_map)
+    print(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

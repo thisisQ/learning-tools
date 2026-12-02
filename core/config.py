@@ -1,0 +1,510 @@
+# -*- coding: utf-8 -*-
+"""全局配置：路径 + 全部可调参数。
+
+分组严格对齐架构文档：
+    window / capture          -> 00 §1 Layer1
+    minimap / motion_model    -> 01
+    mainview                  -> 02
+    mobdetect / mot           -> 03
+    platform / action_edges   -> 04
+    patrol / combat / input   -> 05
+
+约定：这里只放「谁都要读」的数值，业务状态一律不进配置文件。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOGS = os.path.join(ROOT, "logs")
+CONF_FILE = os.path.join(ROOT, "config.json")
+
+# 资源仍用旧项目那份（地图 io_json 301 张 + 怪物 sprite 89 只，几个 G 不复制）
+DEFAULT_ASSETS = os.path.abspath(os.path.join(ROOT, "..", "StudyTools", "assets"))
+
+# 地图库（唯一来源，旧 io_json 已废弃）：原始解包数据。
+# 狩猎地图/<中文名>_<9位ID>_json.json + 同名 _小地图.png，共 332 张。
+# 怪种来自地图 json 的 life（type=="m"），坐标不读。
+DEFAULT_MAPLIB = r"C:/Users/43432/Desktop/冒险岛资源/解包数据"
+
+# 怪物模板源：解包数据的「怪物」目录（163 种，每只 _怪物贴图.png 图集 + _json.json）。
+# 模板已切好放在 config.monsters.tpl（assets/mobs），日常不扫源目录。
+DEFAULT_MONSTER_SRC = os.path.join(DEFAULT_MAPLIB, "怪物")
+
+# 逐帧素材：io下载/GMS83帧/<ID>_<名字>/<ID>_<名字>_<动作>_<帧号>.png
+# 每帧一个独立 PNG（4 通道），动作名与帧号写在文件名里 —— 建库不再需要
+# 从紧凑图集猜帧集合，也不需要锚点图反查块归属。
+DEFAULT_MONSTER_FRAMES = os.path.join(DEFAULT_MAPLIB, "io下载", "GMS83帧")
+
+DEFAULTS: dict = {
+    "assets": DEFAULT_ASSETS,
+    "maplib": {
+        "root": DEFAULT_MAPLIB,      # 解包数据根目录，空串 = 地图全不可用
+    },
+
+    # ---------------- 地图识别（00 §1 B4 MapResolver） ----------------
+    # 只做「读小地图标题 → map_id」。怪物种类映射走 mapdata 的 life，不在这里。
+    "ocr": {
+        "enabled": True,
+        # 标题带：内框往上取多少像素（01 §1 只说 1~3 行，没给高度，实测再调）
+        "band_h": 64,
+        "band_pad": 4,               # 横向外扩，防止首字贴边被切掉
+        "score_min": 0.50,           # OCR 自带置信度下限
+        "scale": 1.0,                # 实测 11px 中文 1x 就够，放大无收益
+        # 模糊匹配：形近字（三叉路→三又路）靠它兜。0.60 以下宁可判不认识。
+        "fuzzy_cutoff": 0.60,
+        "gap_min": 0.05,             # 前两名咬太近算歧义，不给答案
+        "vote_first": 2,             # 首次认定要连续几次一致（无图时赶紧定下来）
+        "vote_need": 3,              # 已认定后换图要连续几次一致（宁可不换）
+        # 单次 OCR 实测 200~240ms，已认定后多久复查一次
+        "interval_sec": 4.0,
+        # 还没认出地图时的重试间隔（视觉 30fps 每帧都塞只会全是丢帧）
+        "interval_cold": 0.5,
+        # 小地图指纹（core/mapfinger.py）：OCR 只缩到一族、或干脆认不出时的第二证据。
+        # 起因：OCR 把「射手训练场Ⅰ」的 Ⅰ 稳定读成「！」（1x~6x 全错，置信度 0.83），
+        # 而库里 Ⅰ/Ⅱ/Ⅲ 是三张不同的图（104040000/001/002），文字层面分不开。
+        # 实测：正确图 0.70，第二名 0.40；建库 296 张 252ms，单帧比对 0.21ms。
+        "fp_enabled": True,
+        "fp_min": 0.55,              # 指纹相关下限，低于它宁可继续"未识别"
+        "fp_gap": 0.12,              # 第一必须领先第二这么多，否则算分不开
+        "fp_occl": 0.35,             # 已认定地图掉到这以下 = 小地图被压住，只提示不换图
+        "fp_warn_sec": 10.0,         # 遮挡提示限流（同一状态 10s 内只记一次）
+    },
+    "monsters": {
+        "src": DEFAULT_MONSTER_SRC,  # 解包数据/怪物（<名>_<ID>_json.json + 同名图集）
+        # 逐帧素材库：<ID>_<名字>/<ID>_<名字>_<动作>_<帧号>.png
+        # 用户 2026-12-01 拍板：建库只用这一套，动作名和帧号直接来自文件名，
+        # 不再从紧凑图集猜帧集合，也不再依赖锚点图反查块。
+        "frames": DEFAULT_MONSTER_FRAMES,
+        # 建库只保留这些动作（其余 die1/attack/skill/regen 一律不进模板库）
+        # hit1 = 受击僵直，怪挨打时会切过去，旧库没有它，站桩输出时那批怪全漏。
+        "keep_acts": ["stand", "move", "fly", "jump", "hit1"],
+        # 模板库输出目录（03 §3.1 的 templates/<MobID>/），必须放本项目内
+        "tpl": os.path.join(ROOT, "assets", "mobs"),
+        # 锚点素材库：<名>_<ID>/<名>_<ID>_<动作>_<帧号>_锚点.png
+        # 建库时拿它做两件事：①反查哪几个切块才是真帧 ②锚点直接用它的位置。
+        # 不再跑 03 §3.2 的 Sobel 自动提取（见 mobs.py 顶部说明）。
+        "anchors": os.path.join(os.path.dirname(DEFAULT_MAPLIB), "怪物锚点"),
+        # 图集切帧：alpha 连通域当模板，碎块过滤门槛（相对最大块面积 / 绝对像素）
+        # keep_ratio 0.12 而不是 0.25：绿水灵有个 31x40 的窄姿态块只有最大块的
+        # 23%，按 0.25 会被当成碎块丢掉，直接少一个姿态覆盖（实测漏检就出在这）。
+        "keep_ratio": 0.12,
+        "min_area": 120,
+        "min_side": 10,
+    },
+
+    # ---------------- L1 窗口与捕获 ----------------
+    "window": {
+        "title_keyword": "冒险岛",   # 空串 = 按 pick 时记录的 hwnd
+        "hwnd": 0,                   # 上次绑定的窗口，0 = 重新找
+        "client_only": True,         # 只抓客户区，混进标题栏会让坐标全错
+    },
+    "capture": {
+        "fps": 60,
+        "fast_path": True,           # BitBlt + DIBSection 复用，比 ImageGrab 快一倍
+        # 相对客户区的裁剪 [x, y, w, h]。窗口被拉大时游戏本体仍是 1:1 渲染，
+        # 右下会留大片黑边，不裁掉会让画面中心、宽高比、模板尺度全部失真。
+        # null = 不裁（selfcheck 会自动量出建议值）。
+        "crop": None,
+    },
+
+    # ---------------- L1 输入（只用 Pico 开发板） ----------------
+    "input": {
+        "port": "",                  # 空 = 自动探测 CDC/COM
+        "baudrate": 115200,
+        "timeout": 0.5,
+        "random_delay_ms": 8,        # 拟人化扰动 ±ms
+        "release_all_on_exit": True,
+    },
+
+    # ---------------- L2 小地图（01） ----------------
+    "minimap": {
+        "roi": [0.40, 0.35],         # 只在左上 40% x 35% 找内框
+        "canny": [30, 100],
+        # 位置只排除「贴到画面外」和「掉到画面中部」的离谱候选。实测 4 张不同地图的
+        # 画布原点恒为 (6, 72)，所以 y 下限给到 40 足够，不必收到文档的 60。
+        # 尺寸门槛按「画布」定：视口实测 144x118 / 210x90 / 210x70 / 269x124，
+        # 新库 296 张 canvas 宽 48~326、高 50~420；min 100/80 会漏掉一半以上的图。
+        "geom": {"x": [0, 30], "y": [40, 130], "min_w": 36, "min_h": 36, "aspect": [0.12, 6.0]},
+        # ratio_gt 0.55：实测画布原始暗度 0.60/0.67/0.79/0.81，干扰项全部 <= 0.45，
+        # fill_gt 0.60 是「矩形度」主判据（画布 0.66~0.97，干扰项 <= 0.45）。
+        "dark": {"bgr_lt": 85, "ratio_gt": 0.55, "fill_gt": 0.60, "mean_lt": 140},
+        "yellow_hsv": [[22, 80, 185], [32, 255, 255]],
+        "dot_sizes": [[4, 4], [4, 5], [5, 4], [5, 5], [6, 5], [5, 6], [6, 6], [6, 7], [7, 6], [7, 7]],
+        "dot_area": [5, 60],
+        "dot_density": 0.28,
+        "dot_score_w": {"core": 1.35, "std": 1.00, "area": 0.55, "square": 0.35, "density": 0.45, "sym": 0.55},
+        # 质心细化：黄点是硬边 sprite（实测 6x6、质心恒 x.5），拿不到真亚像素，
+        # 只能把抗锯齿的亮度差用上，并且限幅 —— 粘到黄色平台线时质心会被拖走。
+        "dot_refine": True,
+        "dot_refine_limit": 0.5,
+        "template_lock_score": 0.92, # 掩膜模板续跟踪门槛
+        "template_search_radius": 20,
+        "red_bgr": [180, 75, 75],    # R>180 G<75 B<75
+        "portal_bgr": [180, 130, 100],  # B>180 G>130 R<100
+    },
+
+    # ---------------- L3 小地图 → 世界坐标（01 §5） ----------------
+    "worldcoord": {
+        # canvas 可信度门槛（边缘结构相关）。新库实测：西部树林 104020000 视口
+        # 269x124 对 canvas 270x124 得 0.64、第二名只有 0.28，配得很干净。
+        # 旧库同图是 0.21（旧库这张 canvas 159x168 根本是别的形状）。
+        # 低于它就 confident=False，上层必须降级成画面内坐标，不能拿错的去导航。
+        "verify_min": 0.45,
+    },
+
+    # ---------------- L3 运动学（01 §7） ----------------
+    "motion_model": {
+        # 实测全速 68px/s（2026-12-02 实机标定，与 pathfind.walk_speed 同源）。
+        # 原来写 125 是理论值，模型每帧比实际多推 4px，再被观测拉回来 —— 锯齿的一半。
+        "v_max": 70.0,
+        "speed_percent": 100.0,
+        "push_accel": 1500.0,
+        "drag_accel": 900.0,
+        # quantum 不在这里写死：运行时按**视口宽**覆盖（world_w / 视口像素），
+        # 这张图 16.1、三叉路 9~11。见 worldcoord.solve()。
+        "quantum": 40.0,
+        "soft_weight": 0.30,         # 量化误差内观测占比（文档 0.3×raw + 0.7×pred）
+        # 开：模型的价值在于「按键推力积分」填补两次观测之间的空档（01 §7.1）。
+        # 推力由 MotionController.dir_hook 每帧喂 set_direction()，probe_combat 里
+        # 已接到 wc.motion。关掉的话 solve 里只剩 raw 量化台阶（1 格 16px），
+        # 走位容差比台阶还小时必然反复超时 —— 这是实机三轮"差±8"的真因。
+        "enabled": True,
+    },
+
+    # ---------------- L3 拓扑吸附（01 §6） ----------------
+    "snap": {
+        # 黄点高出脚底平台面的距离，**世界像素**。
+        # 三叉路 104010000 实机标定：1227 帧全命中、MAD 0.0、恒定 56
+        # （= 3.51 画布px，该图 1 画布px = 16.09 世界px）。
+        # 01 §6 写的 `- 45` 同是世界口径（按「身体判定中心 = 半身高」算），
+        # 实测 56 比它大 11，量级对得上，说明文档那套机制成立、只是数值要按客户端量。
+        # 之前的 109 是爬绳帧反推出来的假数，已作废。
+        "dot_offset_world": 56.0,
+        # 站立容差（世界 px）。单帧误差来源：黄点落整数网格 ±8、offset 整数峰 ±8、
+        # 抛物线插值后 ±1.6，合计 ≈ ±18。给 40 是「量化误差 + 平台数据 1px 偏差」余量。
+        # **不能给大**：抓绳时人离下面平台才 30~100px，容差放到 145 就会把正在爬绳的人
+        # 按回地面（实跑已撞到：绳底 33、人在 -110，被吸到平台 35）。
+        "stand_tol_world": 40.0,
+        # 离平台面超过这个距离、且人在绳身中段 → 判爬绳而不是站平台。
+        # 留 24 是为了「绳穿过平台、人站在平台边缘」：脚下就是平台面，绳的 y 区间
+        # 也覆盖你，这时必须让平台赢。
+        "ladder_prefer_world": 24.0,
+        "ladder_tol_world": 24.0,
+        # 偏移自标定：站在平台上时用「平台面 - 黄点」反推偏移，多帧取中位数。
+        # 只改内存里的值，**不写回 config.json** —— 自动改配置跟自动改手绘一样危险。
+        "auto_bias": True,
+        "auto_min_samples": 24,
+        "auto_max_spread_world": 13.0,   # MAD 上限，超过说明样本里混了别的层
+        "auto_max_dev_world": 48.0,      # 单帧偏离当前估计超过它就不收
+    },
+
+    # ---------------- L2 主视口（02） ----------------
+    "mainview": {
+        # §3.1 只给一张切片：h<=50 或 w/h>=1.8 判为「名牌长条」，脚底=名牌顶边；
+        # 否则按全身竖框，脚底=底边向上 45px。
+        "nametag_template": "assets/templates/player_nametag.png",
+        "facing_templates": "assets/templates/facing",   # 里面放 left*.png / right*.png
+        "facing": {
+            "visible": 0.60, "min_score": 0.60, "min_margin": 0.025,
+            "imm_score": 0.75, "imm_margin": 0.10, "confirm_frames": 2,
+            # §4.3 硬件旁路：方向键按下直接翻。10fps 下「等 2 帧确认」＝200ms，
+            # 攻击判定盒会晚一整刀，所以按键优先。
+            "key_immediate": True,
+            "key_bonus": 0.12,       # 按键方向给视觉分数加权
+            "vx_min": 12.0,          # 运动学模态生效的最低速度 px/s
+            "roi_pad": 1.6,          # 朝向视觉 ROI 外扩：身体框只有 16px 宽，不外扩会裁掉脸
+        },
+        "attack_lock_sec": 0.45,     # §5.2 挥刀/施法期间锁朝向
+        "color_fp": {"hue_tol": 18, "sat_min": 25, "sat_drop": 75,
+                     "val_min": 35, "val_drop": 75},
+        # §3.3 多部件投票（数值按 1366×768 实机帧标定：自匹配 1.00）
+        "part_gate": 0.55,           # 单块响应门槛
+        "min_votes": 2,              # 至少两块预测中心重合才认
+        "single_gate": 0.80,         # 只剩 full 一块时，它单独过这个分也认
+        "vote_radius": 6,            # 中心聚类门限 px
+        "part_min_std": 8.0,         # 部件方差低于它没意义（纯色条），直接不做
+        "part_min_side": 6,
+        # 粗搜尺度：1:1 单块 12.5ms、0.5x 3.3ms、0.45x ≈2.6ms，精检再回原图小 ROI。
+        # 0.4 也够用但更小的名牌（36x20→14x8）会把形状细节抹平，取 0.45 折中。
+        "coarse_scale": 0.45,
+        "fine_pad": 8,
+        # 【已弃用，2026-11-30】原为「底色占比硬门」，属 02 §3.4 之外的补丁。
+        # 本客户端名字牌半透明，底色随背景变（木屋 H20 vs 模板 H45），
+        # 会把牌子分 0.90 的真候选毙掉。现按文档改为只进代价函数（w_color），
+        # 这里保留键仅为兼容旧配置，代码不再读它做判据。
+        "color_min": 0.30,
+        # §3.4 代价 = w_score*(1-模板分) + w_color*(1-底色占比) + w_center*离中心
+        # 【2026-11-30 按文档重标定】文档只给公式、没给系数与门限，这几个是实测选的：
+        #  · w_color=0：本客户端名字牌半透明，底色 = 身后场景（草地 H45 / 木屋 H20），
+        #    真牌子底色占比实测只有 0.02，与假候选（0.00~0.06）无法区分，这一项已无信息量。
+        #  · 权重并到分数项：等效门限「整块名牌 CCOEFF ≥ 0.71」，实测真牌子 0.90~1.00、
+        #    画面里其它候选 0.17~0.31，分隔干净。
+        # w_center 仍只当平票先验，不是「人在画面中心」的假设（地图边缘镜头会夹住）。
+        "cost": {"w_score": 0.85, "w_color": 0.0, "w_center": 0.15, "max": 0.25},
+        "char_w_ratio": 0.45,        # §3.1 的身体框宽度系数，只用于画框/朝向 ROI
+        # 【已弃用，2026-12-01】攻击盒不再读死值，改由 core/skills.py 按所选技能算。
+        # 保留键只为兼容旧 config.json；代码只在 skills 表缺失时回落这几个数。
+        "attack_box": {
+            "reach_x": 240, "reach_y_up": 140, "reach_y_down": 140,
+            "behind_x": 40, "skirmish": 60,
+        },
+    },
+
+    # ---------------- 技能范围（02 §6.1 的 reach_x/reach_y 真实来源） ----------------
+    # 文档 02 §6.1 给的是「普通近战 240 / 魔法 400」这类经验值，对具体技能不准。
+    # 真实范围来自客户端技能数据，tools/build_skills.py 落库到 assets/skills.json。
+    # 口径：射程类 = 前方单侧、身后 0；矩形类（范围技能）= 以自身为中心、前后对称；
+    #       射程类纵向 = ry_factor × 人物高度。
+    "skills": {
+        "active": "",            # 技能ID；空 = 未选，按 default_rx 兜底
+        "path": "",              # 空 = assets/skills.json
+        # 技能数据单位 → 画面 px 的标定系数。写死（用户 2026-12-01 定）。
+        # 实测标定：蜗牛投掷术（数据 130）弹道飞行极限 270 画面px，故 130×2≈270。
+        # 之前取 1.25 是按「1366×768 游戏 × 1.25 = 1707×960 抓屏」推的，那个推理
+        # 被实测推翻（抓屏多出来的部分是黑边，crop 已裁掉，画面 1:1）。
+        "game_scale": 2.0,
+        "ry_factor": 1.5,        # 射程类纵向 = 1.5 倍人物高度（char_h=55 → ±82px）
+        "default_rx": 130,       # 未选技能时的兜底射程（56 个技能里 49 个是 130）
+        "behind_x": 0,           # 射程类身后没有打击范围（矩形类由 skills.py 覆盖为对称）
+    },
+
+    # ---------------- L2 怪物识别（03 §4 粗精双级） ----------------
+    # 参数按既定方案：0.6x 粗检 / gate 0.55 / 精检三档 0.9-1.0-1.1 / fine 0.75，
+    # 由 NMS 0.35 合并多尺度重叠框（03 §4.2 唯一硬性要求）。阈值留作实测再调。
+    #
+    # 对照基准（1366×768 实机帧 logs/mapgrab_full.png，159 只旧模板）：
+    #   0.6x 全库最高峰 0.477，0.45x 是 0.436 → gate 0.55 时本帧 0 候选
+    #   精检真怪 CCORR 0.63~0.70 → fine 0.75 时同样 0 只
+    #   粗检 gate 0.35 时只剩 4 个候选；NMS0.35 能把 198 个压到 49 个
+    "mobdetect": {
+        # 0.6x 是 03 §4 的方案值（用户要求与文档保持一致，不用 0.8x 折中）。
+        # 代价：降采样直接吃分。同一只红蜗牛 f03 原图 0.590 / 0.8x 0.524 / 0.6x 0.512，
+        # 所以 0.6x 下 gate 必须相应下调才可能出怪（实测见 tools/probe_detect.py 输出）。
+        "coarse_scale": 0.6,
+        "coarse_gate": 0.55,         # 单只怪自己的粗检响应门槛（分数不可跨怪比较）
+                                     # 0.55 → 0.40（12-01 实机）→ 0.55：粗检补了图像侧
+                                     # 局部零均值后分数整体上移，按新分布重新标定
+        "coarse_mask": True,         # 03 §8.3：matchTemplate 必传 Alpha 掩膜
+        "coarse_topk": 3,            # 同一只怪最多出几个候选框（同屏多只同类怪）
+        "peak_min_dist": 10,         # 粗检图上峰间最小距离，防同一只怪出多个峰
+        "verify_gate": 0.28,         # 第三级彩色验证的 CCORR 下限（快筛，不放行就没必要精检）
+        "verify_blocks": 4,          # 验证用几块代表帧（按填充率排；绿水灵第 4 块才覆盖横躺姿态）
+        "fine_gate": 0.65,           # 精检 CCORR 门槛（唯一判据）
+                                     # 0.75 → 0.60 → 0.65：精检补了图像侧局部零均值，
+                                     # 真怪位普遍 0.82~0.98，假框集中在 0.60~0.65
+        "score_floor": 0.15,         # CCORR 下限，只防「纯色区域相关性退化」的假高
+        "scales": [0.9, 1.0, 1.1],   # 精检层三档；三档框全部产出，统一交 NMS 0.35 合并
+        # 03 §4 给精检的定位是「原分辨率精检校准置信度」，不是再搜一遍。
+        # 实测（本图 7 种 / live3 帧）：24 候选 × 3 档 × 12~24 块 = 精检 629ms，
+        # 而 1.0 全帧出框后，0.9/1.1 只是补「大小差一档」的边缘情况。
+        # 所以主档（最接近 1.0 的那档）跑全帧，其余档只跑前 fine_probe_blocks 块；
+        # 主档都没过 fine_gate 的候选直接放弃（整只都不像，缩放两档基本也不会过）。
+        "fine_probe_blocks": 4,
+        "nms_iou": 0.35,             # 03 §4.2 硬性阈值
+        # 03 §4.2 原文讲的是「同一只怪物身上」的重叠框，语义是同目标去重，不是跨类压制。
+        # 跨类压制有实际代价：实测红蜗牛 0.621 / 蓝蜗牛 0.619 只差 0.002，按分排序等于
+        # 抛硬币，蓝蜗牛必丢；而精检层其实分得开（蓝蜗牛自己 0.633 vs 红模板测同位置
+        # 0.519）。所以只在同类内抑制，跨类的交给精检分和 MOT 关联去判。
+        "nms_same_class": True,
+        "subpixel": True,            # 03 §4：峰值邻域抛物面拟合，给亚像素中心
+        # 模板水平镜像增广（粗检 + 精检都做）。WZ 里每个动作只存一个朝向，游戏渲染
+        # 另一侧靠像素翻转，所以镜像不是虚构姿态。实测 1366 帧红蜗牛 3 峰 → 11 峰、
+        # 绿水灵 3 → 4。代价：粗检模板数翻倍（本图 7 只 55ms → 约 110ms），精检块数翻倍。
+        "mirror_blocks": True,
+        "workers": 4,                # matchTemplate 释放 GIL，实测 159 只 616ms→4线程195ms
+        "scale": 1.0,                # 全局模板缩放校准（本客户端 1:1，文档 §8.1 的 1.41 不适用）
+        "exclude_ui": True,          # 03 §4.1：小地图/血条/快捷栏置零（粗检 + 精检都乘）
+        "exclude_rects": [           # 相对画面比例 (x0,y0,x1,y1)
+            # 小地图面板。原值 0.22/0.36 在 1366x768 下是 x<300、y<276，而真面板只到
+            # x<131、y<189 —— 框大了一倍多，把左上平台那只绿水灵（峰在 212,104）连
+            # 同一整片场景一起置零。按实测收到 0.10/0.25。
+            [0.00, 0.00, 0.10, 0.25],
+            [0.00, 0.90, 1.00, 1.00],
+        ],
+        "max_tpl_ratio": 0.5,        # 模板超过搜索区这个比例就跳过（大 BOSS 图集块）
+        "roi_pad": 0.30,             # 精检 ROI 相对模板的外扩比例（容忍粗检定位误差）
+    },
+
+    # ---------------- L3 MOT（03 §5~§7） ----------------
+    # 文档基数是 60fps；本机 10~20fps，凡是「秒」的门限都按帧率换算了（注释里写明）。
+    "mot": {
+        "assoc_dist": 65.0,          # §5.2 观测关联中心距离门限 px（配 shift 补偿才成立）
+        "assoc_iou": 0.05,           # 距离不够近时用 IoU 兜（怪小、速度快时距离会超门限）
+        # §5.3 原文 0.12s ≈ 60fps 的 7 帧。本机 10fps 下一帧就是 0.1s，
+        # 0.12s 会让漏一帧就删轨迹 → track_id 狂跳、锁敌永远保不住。
+        # 取 0.35s ≈ 3~5 帧，刚好扛住受击闪白（约 0.2s）+ 一两帧漏检。
+        # 注意：buffer_adaptive 打开时它退化为**下限**（见 buffer_frames）。
+        "buffer_sec": 0.35,
+        # 自适应缓冲（文档外，用户 2026-12-01 同意）：
+        # 缓冲 = buffer_frames × 实测检测间隔，且不低于 buffer_sec。
+        # 起因：精检提速后检测 271ms/次（3.7Hz），固定 0.35s 只剩 1.3 帧，
+        # 连漏 2 次就删轨迹。以后检测耗时再变（加粗检帧/换机器）不用再手调。
+        "buffer_adaptive": True,
+        "buffer_frames": 3.0,       # 缓冲折合几个检测周期
+        "max_misses": 3,             # 连续完整扫描漏检上限（§5.3，只在全扫时累加）
+        "min_hits": 1,               # 起号即用；>1 会漏掉刚进屏的怪
+        "ema_alpha": 0.65,           # 速度 EMA（§5.2 系数）
+        "pos_alpha": 0.75,           # 位置 EMA
+        "vel_decay": 3.0,            # 阻尼
+        "vel_floor": 0.2,
+        "attack_max_age": 0.50,      # §6 攻击判定硬超时：500ms 没真实命中就不许打
+        "attack_max_misses": 20,     # §6 最大容忍连续漏检
+        "hold_sec": 0.15,            # §7.2 锁定保持窗口
+    },
+
+    # ---------------- L3 拓扑（04） ----------------
+    "platform": {
+        "vertical_eps": 2,           # |x2-x1| < 此值视为侧墙，不参与平台
+        "merge_dy": 12,              # 同层合并高差
+        "merge_gap": 20,             # 同层合并水平缝隙
+    },
+    "action_edges": {
+        "down": {"overlap_trim": 15, "overlap_min": 20, "dy": [50, 600], "cost_base": 1.0, "cost_dy": 400.0},
+        "jump": {"flat_max": 180, "run_max": 280, "rise_max": 115,
+                 "takeoff_right": [35, 10], "takeoff_left": [10, 35]},
+        # bottom_tol 文档写 35，实测绳底端离地 42~95px（游戏里绳下端本来就悬空一段），
+        # 35 只连上 6/44 把绳。放到 80 后 38/44 可用，剩下 6 把是真的悬空绳（顶或底没平台）。
+        "climb": {"bottom_tol": 80, "top_tol": [-20, 40], "up_base": 2.0, "up_len": 80.0,
+                  "down_base": 1.5, "down_len": 100.0},
+        # JUMP_UP 是**文档外补充边**（04 §4.2 只有左右平跳）。原因：有些小平台就在源平台
+        # 正上方、横向完全重叠，左右跳的起跳门控锁在平台边缘，这类平台永远没有入边、
+        # 上不去（三叉路 P97 就是）。原地跳上去代价比跑跳高，所以 base 给 1.4s。
+        # 起跳点上方必须无遮挡（中间有平台就跳过），否则会撞在半空。
+        "jump_up": {"enable": True, "overlap_min": 30, "cost_base": 1.4, "cost_rise": 0.4},
+        "penalty_sec": 50.0,         # 失败边惩罚
+    },
+    # heuristic_speed：A* 启发式的等效速度上限。文档用 125（走速），但下跳边 cost 里
+    # 含 ΔY/400，也就是垂直方向实际有 400px/s，用 125 会高估代价、A* 退化成贪心。
+    # 400 = 「任何动作都不会更快」的保守上界，保证 h 恒为低估；设 0 则退化成纯 Dijkstra。
+    "pathfind": {"walk_speed": 70.0, "heuristic_speed": 400.0},   # 125 是 01 §7.1 的理论值，2026-12-02 实测 68
+
+    # 04 §6 换图执行层（core/travel.py）
+    "travel": {
+        "wait_map_sec": 8.0,      # 按 Up 后等 OCR 确认换图的最长时间
+        "leg_timeout_sec": 60.0,  # 单段（图内导航+走门）上限
+        "max_legs": 12,           # 一次 travel 最多执行几段，防路径异常时无限跳
+    },
+
+    # 04 §7 航点回放（core/waypoint.py WaypointPlayer）
+    "waypoint": {
+        "wait_sec": 1.0,          # WAIT 点没有下一个点时的默认停留
+        "walk_tolerance": 18,     # 回放走位容差（05 §4.1 的值）
+    },
+
+    # ---------------- L4 巡逻与战斗（05） ----------------
+    "patrol": {
+        "verify_sec": [0.2, 0.4],
+        # 05 §2.2 原文「驻留 3~8 秒」。用户 2026-12-02 拆成两条出口：
+        #   empty_sec：视野连续这么久没有新鲜怪 → 立刻换站（空台秒切）；
+        #   dwell_max：有怪 / 判据没稳时最多等这么久 → 强制换站（防卡角怪拖死）。
+        "empty_sec": 0.35,
+        "dwell_max": 8.0,
+        # 扫屏（宽台先走远端再回中心）。宽度 < sweep_min_w 的台子不扫，只回中心。
+        # 刻意不用「屏幕视野宽」做判据：画面px:世界px 没标定过。
+        "sweep_min_w": 320.0,
+        "sweep_edge": 40.0,           # 远端留的边距（04 §5 边缘安全冗余 15~25 的放大）
+        "sweep_tol": 18.0,            # 到点容差，与 walk_to_x 的默认容差同口径
+        "sweep_step": 150.0,          # 每 tick 最多走这么远，再回状态机（别阻塞太久）
+        "platforms": [],              # 用户勾选的平台 id
+        # 战斗模式（用户 2026-12-01 定）：
+        #   hold     定点守桩（世界坐标 + 半径；偏离先回位，路上一律不打）
+        #   platform 勾选平台闭环巡逻（04 §5.2）
+        #   full     全图巡逻（= 把本图所有平台当成勾选集合，文档没这个概念）
+        # 默认 platform：与改动前行为一致（不勾平台就原地），避免默认值偷偷改语义。
+        "mode": "platform",
+        "hold": {
+            # 一个身位宽（画面 px）。来源 mainview 的 char_w = 牌宽×0.45（现役牌子算出 38）。
+            # 战斗层拿不到 detector，所以在这里落一份常量；换角色/换牌子后要跟着改。
+            "body_w": 38,
+            # 定点系数 k：半径 = k × 一个身位宽（char_w=38px）。1.0 = 前后各 38px。
+            # 用户 2026-12-01：不设上限，填多大走多大。
+            "k": 1.0,
+            # 回位容差 = 半径 × tol_ratio（滞回：偏离用 R，回位收到圈内更紧处才停，
+            # 否则停在圈边轻微一漂就又触发回位，来回抽）。
+            "tol_ratio": 0.3,
+            # 容差下限。实测走速只有 60~92px/s、走位闭环容差 <16px 会左右摆动，
+            # 所以 k=1.0 时 0.3R=11px 不可用，抬到这个下限（仍有 38-16=22px 滞回带）。
+            "min_tol": 16,
+            "timeout_sec": 3.5,       # 单次回位超时，超了交给上层判卡死
+            "dir": "",                # 桩位文件目录（空 = data/routes）
+        },
+    },
+    "combat": {
+        "attack_key": "ctrl",
+        "jump_key": "alt",           # 左侧 Alt（用户 2026-11-30 确认）
+        "pickup_key": "z",
+        "attack_delay": 0.35,        # 技能后摇（近战双手剑 450~500ms 自己调）
+        "facing_turn_tap": 0.03,     # 转身轻点方向键时长
+        "facing_lock_sec": 0.45,     # 挥刀期间锁朝向，防技能特效干扰视觉
+        "approach_tolerance": 80,
+        "stuck": {"dx": 12, "dy": 12, "sec": 3.5, "climb_sec": 2.0, "edge_fail": 2},
+        "walk": {"tolerance": 18, "timeout": 3.5, "safe_margin": 25, "duty_scale": 0.4,
+                 "period": 0.01},
+        "interrupt_check_ms": 10,
+        # 跑跳接力（05 §4.2）：保方向 → 20ms 进奔跑 → Alt 按 60ms
+        "jump": {"run_delay": 0.02, "hold": 0.06, "land_wait": 0.45, "nudge": 0.04},
+        # 平台下跳（05 §4.3）：Down 稳定按住 → Alt → 松 Down → 等下落 ≥40px
+        "down_jump": {"hold_down": 0.06, "hold_alt": 0.08, "gap": 0.08,
+                      "drop_min": 40, "timeout": 1.2},
+        # 梯绳（05 §4.4）：±3px 对齐 → Up 150ms 抓梯 → 每 100ms 看 Y 递减 → 顶部翻越
+        "climb": {"align_tol": 8, "align_scale": 0.4, "grab_hold": 0.15,
+                  "check_sec": 0.1, "climb_timeout": 8.0, "top_hop": 0.12},
+        "tick_hz": 40,
+    },
+}
+
+
+def _deep_merge(base: dict, over: dict) -> dict:
+    """深合并：配置文件只写想改的键，其余保持默认（老配置免迁移）。"""
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+_cfg: dict | None = None
+
+
+def load(path: str = "") -> dict:
+    global _cfg
+    p = path or CONF_FILE
+    over = {}
+    if os.path.exists(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                over = json.load(f) or {}
+        except Exception:
+            over = {}
+    _cfg = _deep_merge(DEFAULTS, over)
+    return _cfg
+
+
+def get() -> dict:
+    global _cfg
+    if _cfg is None:
+        _cfg = _deep_merge(DEFAULTS, {})
+    return _cfg
+
+
+def save(cfg: dict, path: str = "") -> None:
+    p = path or CONF_FILE
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+def asset(*parts: str) -> str:
+    """拼资源路径（指向旧项目 assets）。"""
+    return os.path.join(get()["assets"], *parts)
+
+
+def ensure_dirs() -> None:
+    for d in (LOGS, os.path.join(ROOT, "templates")):
+        os.makedirs(d, exist_ok=True)
