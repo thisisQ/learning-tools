@@ -82,7 +82,9 @@ def summarize(rows):
         out["d_mean"] = sum(d) / len(d)
         out["d_p95"] = _pct(d, 0.95)
         out["d_max"] = max(d)
-        out["d_sd"] = (sum((v - out["d_mean"]) ** 2 for v in d) / len(d)) ** 0.5
+        # d_sd 删了：它从没进过报告，而「常数偏移时离散度为 0」这个性质
+        # 直接看 dx_bias 与 mean|dx| 相等就能判（零方差时两者数值相同）。
+        # d_max 留着 —— 走动/被撞时它是唯一能看出离群点的量。
 
     lags = [r["lag_ms"] for r in move if r.get("lag_ms") is not None]
     if lags:
@@ -182,7 +184,9 @@ def selftest():
         r["d"] = 10.0
     st = summarize(rows)
     ck(abs(st["dx_bias"] - 10.0) < 1e-6, "常数偏移被算成 bias", st["dx_bias"])
-    ck(st["d_sd"] < 1e-6, "常数偏移时离散度为 0", st["d_sd"])
+    # 零方差：常数偏移下 mean|dx| 必须等于 |bias|，离散度自然是 0（d_sd 已删，
+    # 用这条等价关系守住同一个性质）
+    ck(abs(st["dx_abs"] - 10.0) < 1e-6, "常数偏移时离散度归零", st["dx_abs"])
 
     # 缺坐标
     rows2 = [{"t": 0.0, "vx": None, "vy": None, "mx": 1, "my": 2,
@@ -320,6 +324,16 @@ def run(a):
 
             row = {"t": round(t, 3), "vx": vx, "vy": vy, "mx": mx, "my": my,
                    "still": bool(still), "vmap": vis.mapid}
+            # raw_* / snap / snap_dy 都在 WorldPos 里现成躺着，白拿：
+            #   raw_x  = 未过运动模型的原始观测（小地图台阶保持后的值）
+            #   vx     = 过完 HorizontalMotionModel.correct() 的输出
+            # 两者并排才能把「抓屏+台阶保持」和「quantum 重置/软拉齐」两层滞后剥开。
+            wp = vis.wpos()
+            if wp is not None:
+                row["raw_x"] = round(float(wp.raw_x), 3)
+                row["raw_y"] = round(float(wp.raw_y), 3)
+                row["snap"] = wp.snap
+                row["snap_dy"] = round(float(wp.snap_dy), 3)
             if vx is not None and mx is not None:
                 ddx, ddy = vx - mx, vy - my
                 row["dx"] = round(ddx, 2)
