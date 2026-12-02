@@ -89,6 +89,10 @@ class MapResolver:
         # 小地图指纹（第二证据，见 core/mapfinger.py）：OCR 给不出唯一答案时补位
         self.fp_enabled = bool(c.get("fp_enabled", True))
         self.fp_min = float(c.get("fp_min", 0.55))
+        # 第二轨：绝对分偏低但领先度极大时也认（见 _resolve_by_finger 里的实测数据）。
+        # 只放宽「有把握的低分」，真正模糊的（领先 < fp_gap）照样被拒。
+        self.fp_lo = float(c.get("fp_lo", 0.45))
+        self.fp_gap_strong = float(c.get("fp_gap_strong", 0.22))
         self.fp_gap = float(c.get("fp_gap", 0.12))
         self.fp_occl = float(c.get("fp_occl", 0.35))
         self.fp_warn_sec = float(c.get("fp_warn_sec", 10.0))
@@ -390,6 +394,17 @@ class MapResolver:
         self._occl_t = now
         self._log(msg)
 
+    def fp_accept(self, score: float, gap: float) -> bool:
+        """指纹采纳判据（双轨）。抽成方法是为了能单测，也免得判据散落在两处。
+
+        实测 1366×768 射手训练场Ⅰ：分数稳定 0.511~0.517、领先 0.34（第二名只有 0.17），
+        答案其实无比确定，只是绝对分没过 0.55。所以不能只看绝对分：
+        「分够」**或**「分尚可但领先极大」都算过；真正模糊的（领先 < fp_gap）照样拒。
+        """
+        if gap < self.fp_gap:
+            return False
+        return score >= self.fp_min or (score >= self.fp_lo and gap >= self.fp_gap_strong)
+
     def _resolve_by_finger(self, frame, box, hit: Optional[dict]) -> Optional[dict]:
         """OCR 给不出唯一答案时，用小地图形状补位；顺便判断小地图有没有被挡住。
 
@@ -430,7 +445,7 @@ class MapResolver:
             # 画布连形状都读不出来（纯色/全黑/整体被盖住），任何图都对不上
             self._warn("occl", "[图] 小地图读不出形状（可能被 UI 遮住），地图保持不变")
             return hit
-        if r["score"] < self.fp_min or r["gap"] < self.fp_gap:
+        if not self.fp_accept(r["score"], r["gap"]):
             if hit is None:
                 self._warn("weak", "[图] 指纹太弱（最高 %.2f，领先 %.2f），小地图可能被遮挡"
                                    "或这张图不在库内" % (r["score"], r["gap"]))

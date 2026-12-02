@@ -63,15 +63,31 @@ class MotionController:
         self.attack_delay = float(cb.get("attack_delay", 0.35))
 
         self.c_walk = {"tolerance": 18, "timeout": 3.5, "safe_margin": 25,
-                       "duty_scale": 0.4, "period": 0.01}
+                       "duty_scale": 0.4, "period": 0.01,
+                       # 只在最后这么几像素才切点按减速（用户 2026-12-02：
+                       # 走动走走停停）。原来取 tolerance*3=54px，一半路程都在点按。
+                       "fine_px": 15.0,
+                       # 方向滞回：视觉 x 抖动 ±10px，目标附近 dx 正负乱跳会让人
+                       # 左右反复切键，原地抖。|dx| 小于它就保持当前方向。
+                       "dir_hyst": 12.0}
         self.c_walk.update(cb.get("walk") or {})
         self.c_jump = {"run_delay": 0.02, "hold": 0.06, "land_wait": 0.45, "nudge": 0.04}
         self.c_jump.update(cb.get("jump") or {})
         self.c_dj = {"hold_down": 0.06, "hold_alt": 0.08, "gap": 0.08,
                      "drop_min": 40, "timeout": 1.2}
         self.c_dj.update(cb.get("down_jump") or {})
-        self.c_climb = {"align_tol": 8, "align_scale": 0.4, "grab_hold": 0.15,
-                        "check_sec": 0.1, "climb_timeout": 8.0, "top_hop": 0.12}
+        # 梯绳：对齐 → 起跳抓绳 → 每 100ms 看 Y 是否递减 → 顶部翻越
+        # 2026-12-02 用户实机确认：绳/梯下端悬空 34~72px，站着按上够不着，必须起跳。
+        # `confirm_sec` 是「起跳后等落定的时长」，不是原来的 grab_hold（按上 150ms 就看）。
+        self.c_climb = {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.03,
+                        "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
+                        "grab_retry": 1, "check_sec": 0.1, "climb_timeout": 8.0,
+                        "top_hop": 0.12,
+                        # 到顶容差：绳爬到平台底沿就顶住（实测脚底距台面 47~52px），
+                        # 只认 target_y+20 会永远够不着，把到顶当脱绳。
+                        "top_tol": 80.0,
+                        # 翻越跳完等落定的时长（读 y 核对用）
+                        "top_land_sec": 0.45}
         self.c_climb.update(cb.get("climb") or {})
 
         # 当前按着的方向键（只跟踪一维左右，上下由爬绳/下跳自己管）
@@ -82,7 +98,7 @@ class MotionController:
         self.last_walk_priority_interrupted = False
         self.last_takeoff_x: Optional[float] = None
         self.stats = {"walk": 0, "walk_ok": 0, "jump": 0, "down": 0, "climb": 0,
-                      "interrupt": 0, "lost": 0, "rekey": 0}
+                      "climb_retry": 0, "interrupt": 0, "lost": 0, "rekey": 0}
 
     # ---------------------------------------------------------------- 基础
     def _down(self, key: str) -> None:
@@ -297,12 +313,24 @@ class MotionController:
                         self.stats["walk_ok"] += 1
                         return _done(True, "")
 
-                key = "right" if dx > 0 else "left"
+                # 视觉 x 有 ±10px 抖动：目标附近 dx 会在正负之间跳，键跟着来回切，
+                # 人就在原地抖（用户 2026-12-02 反馈「走走停停」的第二处来源）。
+                # 已经朝某方向走、且 |dx| 还没超出滞回带时，保持当前方向不切。
+                # 带子不小于容差：粗走位（tol 18）本来就靠容差吸收抖动，无需滞回；
+                # 精细对齐（align_tol 8）才真正用得上它。
+                hyst = max(float(c.get("dir_hyst", 12.0)), float(tol))
+                want = "right" if dx > 0 else "left"
+                if (self._dir_key in ("left", "right") and self._dir_key != want
+                        and abs(dx) < hyst):
+                    key = self._dir_key
+                else:
+                    key = want
                 intent = 1 if key == "right" else -1
-                # 全速 or 点按：目标远且不要求减速时一直按住。
+                # 全速 or 点按：只有「最后几像素减速」和「对齐/精细走位」才点按。
                 # 提前起跳（05 §4.1 的 Early Takeoff Gate）时必须全速冲过线，
                 # 点按会让人走走停停，到不了起跳速度，所以这里禁用自动占空比。
-                fine = speed_scale < 0.999 or (abs(dx) < tol * 3 and early_takeoff_x is None)
+                fine = speed_scale < 0.999 or (abs(dx) < float(c.get("fine_px", 15.0))
+                                               and early_takeoff_x is None)
                 if fine:
                     # 按下时长恒为 _ON_SEC，周期由 eff 决定 → 占空比 = eff。
                     # 这里**不能**再乘 speed_scale，否则和 cyc 里的 eff 叠成平方。
@@ -441,73 +469,150 @@ class MotionController:
         return False
 
     # ---------------------------------------------------------------- §4.4 爬绳
-    def climb_ladder(self, ladder_x: float, target_y: Optional[float] = None,
-                     get_player_x: Optional[Callable[[], Optional[float]]] = None,
-                     get_player_y: Optional[Callable[[], Optional[float]]] = None,
-                     get_is_climbing: Optional[Callable[[], bool]] = None,
-                     platform_bounds: Optional[tuple] = None,
-                     stop_event=None,
-                     timeout_sec: Optional[float] = None) -> bool:
-        """对齐 → 抓绳 → 往上爬 → 到顶翻越。返回是否爬上去了。"""
+    def _align_ladder(self, ladder_x, get_player_x, platform_bounds, stop_event) -> bool:
+        """水平对齐到绳/梯的 X：远距离全速贴近，最后一段才点按微调。
+
+        文档只给了 tolerance=3，没说绳离得远要不要等更久。原来整段都用
+        align_scale=0.4 点按，2026-12-02 实测点按只有 9.7px/s（全速 68），
+        绳在 531px 外时要 55 秒，而超时按 125px/s 给 6.7 秒 —— 永远到不了，
+        日志表现就是「CLIMB_UP 反复超时、人在半路走来走去」。
+        现在拆两段：先全速走到 ±_COARSE_ALIGN，再用点按修最后几十 px。
+        """
+        if get_player_x is None:
+            return True
         c = self.c_climb
-        timeout = float(c["climb_timeout"] if timeout_sec is None else timeout_sec)
-        self.stats["climb"] += 1
-
-        # 1) 水平对齐：远距离全速贴近，最后一段才点按微调
-        #    文档只给了 tolerance=3，没说绳离得远要不要等更久。原来整段都用
-        #    align_scale=0.4 点按，2026-12-02 实测点按只有 9.7px/s（全速 68），
-        #    绳在 531px 外时要 55 秒，而超时按 125px/s 给 6.7 秒 —— 永远到不了，
-        #    日志表现就是「CLIMB_UP 反复超时、人在半路走来走去」。
-        #    现在拆两段：先全速走到 ±_COARSE_ALIGN，再用点按修最后几十 px。
         _COARSE_ALIGN = 12
-        if get_player_x is not None:
+        _cx = None
+        try:
+            _cx = get_player_x()
+        except Exception:
             _cx = None
-            try:
-                _cx = get_player_x()
-            except Exception:
-                _cx = None
-            _dist = abs(float(ladder_x) - float(_cx)) if _cx is not None else 0.0
-            if _dist > _COARSE_ALIGN:
-                _far_to = max(2.5, (_dist - _COARSE_ALIGN) / max(1.0, self.walk_speed) * 1.6)
-                if not self.walk_to_x(ladder_x, get_player_x,
-                                      tolerance=_COARSE_ALIGN,
-                                      timeout_sec=_far_to, stop_event=stop_event,
-                                      platform_bounds=platform_bounds):
-                    return False
-            # 精确段：距离 ≤12px 才点按。占空比 = duty×align_scale，
-            # 速度也按这个折算（70×0.4×0.4≈11px/s），12px 约 1.7 秒，给 2 秒。
-            # 容差 8：一帧 100ms 就走 7px，容差 3 会一直冲过头
-            # （世界坐标实测精度 2~3px，不是按 canvas 量化 9px）。
-            _fine_speed = max(1.0, self.walk_speed * float(self.c_walk["duty_scale"])
-                              * float(c["align_scale"]))
-            _fine_to = max(2.0, _COARSE_ALIGN / _fine_speed * 1.6)
+        _dist = abs(float(ladder_x) - float(_cx)) if _cx is not None else 0.0
+        if _dist > _COARSE_ALIGN:
+            _far_to = max(2.5, (_dist - _COARSE_ALIGN) / max(1.0, self.walk_speed) * 1.6)
             if not self.walk_to_x(ladder_x, get_player_x,
-                                  tolerance=int(c["align_tol"]),
-                                  timeout_sec=_fine_to, stop_event=stop_event,
-                                  platform_bounds=platform_bounds,
-                                  speed_scale=float(c["align_scale"])):
+                                  tolerance=_COARSE_ALIGN,
+                                  timeout_sec=_far_to, stop_event=stop_event,
+                                  platform_bounds=platform_bounds):
                 return False
+        # 精确段：距离 ≤12px 才点按。占空比 = duty×align_scale，
+        # 速度也按这个折算（70×0.4×0.4≈11px/s），12px 约 1.7 秒，给 2 秒。
+        _fine_speed = max(1.0, self.walk_speed * float(self.c_walk["duty_scale"])
+                          * float(c["align_scale"]))
+        _fine_to = max(2.0, _COARSE_ALIGN / _fine_speed * 1.6)
+        return self.walk_to_x(ladder_x, get_player_x,
+                              tolerance=int(c["align_tol"]),
+                              timeout_sec=_fine_to, stop_event=stop_event,
+                              platform_bounds=platform_bounds,
+                              speed_scale=float(c["align_scale"]))
 
-        # 2) 抓绳：按住 Up 150ms，看 is_climbing 或 Y 是否开始下降
-        y0 = self._safe_y(get_player_y)
+    def _grab_ladder(self, get_y, y0, stop_event) -> bool:
+        """按住上 → 起跳 → 等落定，返回是否抓住绳。
+
+        2026-12-02 用户实机确认（截图 + 实测）：这张图 8 根绳/梯的下端全部
+        悬空 34~72px（顶端都精确接在上方面，差 2px），**站着按上够不着，
+        必须跳起来碰到绳子**。18 次实跑全是「对齐到 ±2px → 按上 → Y 未下降」，
+        一次没成过，换层因此永远卡在第一条边。
+
+        判据只能看「跳完之后 Y 落在哪」：起跳上升阶段 Y 本来就变小，
+        原来「Y 降 4px 就算抓住」在这里必然误判成成功，然后进爬行监控空等 2s。
+        """
+        c = self.c_climb
         try:
             self._down("up")
         except Exception as e:
             self.log("[动作] 按 up 失败: %s" % e)
             return False
-        time.sleep(float(c["grab_hold"]))
-        if not self._confirm_climb(get_player_y, get_is_climbing, y0):
+        time.sleep(float(c.get("grab_lead", 0.03)))
+        self._tap_key(self.jump_key, float(c.get("jump_tap", 0.05)))
+
+        t_end = _now() + float(c.get("confirm_sec", 1.1))
+        y_end = y0
+        y_min = y0
+        while _now() < t_end:
+            if stop_event is not None and stop_event.is_set():
+                break
+            v = self._safe_y(get_y)
+            if v is not None:
+                y_end = v
+                if y_min is None or v < y_min:
+                    y_min = v
+            time.sleep(0.04)
+
+        # 遥测（2026-12-02）：分辨两种长得一模一样的失败——「跳跃压根没生效」
+        # 和「跳了但没咬住绳」。两者终态 y 相同，区别只在起跳中途的最低点：
+        # 正常起跳会抬 40~70px，按键没进游戏则 y 全程不动。
+        rise = None
+        if y0 is not None and y_min is not None:
+            rise = float(y0) - float(y_min)
+        self.log("[动作] 抓绳遥测 起跳y=%s 最低y=%s 落定y=%s 幅度=%s"
+                 % (("--" if y0 is None else "%.0f" % y0),
+                    ("--" if y_min is None else "%.0f" % y_min),
+                    ("--" if y_end is None else "%.0f" % y_end),
+                    ("?" if rise is None else "%.0f" % rise)))
+        if rise is not None and rise < 4.0:
+            self.log("[动作] 跳跃未生效：Y 全程没动（按键没进游戏，或游戏内跳跃键不是当前设定）")
+
+        if y0 is None or y_end is None:
+            self.release_dir()
+            return True          # 读不到 Y：交给爬行监控兜（2s 不动会被判脱绳）
+        ok = float(y_end) < float(y0) - float(c.get("grab_min_drop", 8.0))
+        if ok:
+            # 起跳期残留的左右键会让人爬到一半从绳上掉下来（实测横漂 80~190px）。
+            # 只松左右，**不能 release_all** —— up 是爬绳的持续按键，松了人就滑下去。
+            self.release_dir()
+        return ok
+
+    def climb_ladder(self, ladder_x: float, target_y: Optional[float] = None,
+                     get_player_x: Optional[Callable[[], Optional[float]]] = None,
+                     get_player_y: Optional[Callable[[], Optional[float]]] = None,
+                     platform_bounds: Optional[tuple] = None,
+                     stop_event=None,
+                     timeout_sec: Optional[float] = None) -> bool:
+        """对齐 → 起跳抓绳 → 往上爬 → 到顶翻越。返回是否爬上去了。"""
+        c = self.c_climb
+        timeout = float(c["climb_timeout"] if timeout_sec is None else timeout_sec)
+        self.stats["climb"] += 1
+
+        # 1) 对齐 + 起跳抓绳。抓不住要重试：一次失败就交给 A* 换路代价太大，
+        #    日志里换成 JUMP_UP 绕路后 22 秒走 103px 然后超时。
+        total = 1 + max(0, int(c.get("grab_retry", 1)))
+        tries = 0
+        grabbed = False
+        while tries < total:
+            tries += 1
+            if not self._align_ladder(ladder_x, get_player_x, platform_bounds, stop_event):
+                return False
+            # 起跳前把左右清干净：带着方向键起跳会横向漂 80~190px，抓不住绳
+            self.release_dir()
+            y0 = self._safe_y(get_player_y)
+            if self._grab_ladder(get_player_y, y0, stop_event):
+                grabbed = True
+                break
             self._up("up")
-            self.log("[动作] 抓绳失败（Y 未下降）@x=%.0f" % float(ladder_x))
+            if tries < total:
+                self.stats["climb_retry"] += 1
+            self.log("[动作] 抓绳没抓住（跳完落回）@x=%.0f 第%d/%d次"
+                     % (float(ladder_x), tries, total))
+        if not grabbed:
+            self.log("[动作] 抓绳失败（跳了 %d 次）@x=%.0f" % (tries, float(ladder_x)))
             return False
 
-        # 3) 爬行监控：每 100ms 看 Y 是否还在降；连续 2s 不动判脱绳
+        # 3) 爬行监控：每 100ms 看 Y 是否还在降；连续 2s 不动先判「到顶」
         t0 = _now()
         last_y = self._safe_y(get_player_y)
         last_move = _now()
         reached = False
+        # 到顶容差（2026-12-02 实测）：这张图的绳爬到平台**底沿**就顶住了 ——
+        # 脚底 -36 + 身高 55 → 头顶 -91，已高出台面 -85 六像素，客户端不让继续上。
+        # 所以「距台面 ≤ top_tol」就是到顶；只认 target_y+20 会永远够不着。
+        top_tol = float(c.get("top_tol", 80.0))
+        # 抓绳确认那 1.1s 里人已经在往上爬了，可能早就越过 target_y。
+        # 不先查这一下，循环里「降到目标附近」永远不会再成立，只能等满超时。
+        if last_y is not None and target_y is not None and last_y <= float(target_y) + 20:
+            reached = True
         try:
-            while _now() - t0 < timeout:
+            while not reached and _now() - t0 < timeout:
                 if stop_event is not None and stop_event.is_set():
                     self._up("up")
                     return False
@@ -520,30 +625,34 @@ class MotionController:
                             reached = True
                             break
                     elif _now() - last_move > 2.0:
-                        self.log("[动作] 爬绳停滞 2s，判脱绳 y=%s" % y)
+                        # 停住有两种：到顶（撞进平台底沿，正常）和脱绳（半路掉了）。
+                        # 原来只有「判脱绳」一条，于是到顶也被当成失败 → 松 Up →
+                        # 人滑下去（用户看到的就是「爬到顶被怪撞下来」）。
+                        if (target_y is not None
+                                and float(y) <= float(target_y) + top_tol):
+                            self.log("[动作] 爬绳到顶 y=%.0f，距台面 %.0f（≤%.0f）→ 翻越"
+                                     % (float(y), float(y) - float(target_y), top_tol))
+                            reached = True
+                        else:
+                            self.log("[动作] 爬绳停滞 2s，判脱绳 y=%s" % y)
                         break
                 time.sleep(float(c["check_sec"]))
         finally:
             self._up("up")
 
-        # 4) 到顶翻越：轻点起跳方向键，把人从绳子上挪到平台面
+        # 4) 到顶翻越：松 Up（角色自己会再上浮一截）→ 轻点跳跃挪上台面
         if reached:
             time.sleep(float(c["top_hop"]))
-            self._tap_key(self.jump_key, 0.04)
-            time.sleep(0.05)
+            self._tap_key(self.jump_key, 0.06)
+            time.sleep(float(c.get("top_land_sec", 0.45)))
+            # 翻上去没有：只看得到 y，读不到日志里的「上没上去」最容易谎报成功
+            y_after = self._safe_y(get_player_y)
+            if y_after is not None and target_y is not None:
+                self.log("[动作] 翻越后 y=%s（台面 %.0f，差 %s）"
+                         % ("--" if y_after is None else "%.0f" % y_after,
+                            float(target_y),
+                            "?" if y_after is None else "%.0f" % (float(y_after) - float(target_y))))
         return reached
-
-    def _confirm_climb(self, get_y, get_climbing, y0) -> bool:
-        if get_climbing is not None:
-            try:
-                if get_climbing():
-                    return True
-            except Exception:
-                pass
-        y1 = self._safe_y(get_y)
-        if y0 is not None and y1 is not None:
-            return y1 < y0 - 4.0
-        return True          # 两种证据都没有：先当抓到，靠爬行监控兜
 
     # ---------------------------------------------------------------- 小工具
     def _tap_key(self, key: str, hold: float) -> None:

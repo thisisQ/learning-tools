@@ -133,6 +133,7 @@ class WorldCoord:
         self._verified: Optional[bool] = None
         self._verify_score = 1.0
         self._verify_t = 0.0
+        self.log = None                    # 可选：引擎注入，只在偏移兜底时打一行
 
         # ---- 吸附与偏移 ----
         self.bias_world = float(s.get("dot_offset_world", 109.0))
@@ -294,6 +295,24 @@ class WorldCoord:
                                  y_tol=self.stand_tol,
                                  ladder_tol=self.ladder_tol,
                                  ladder_prefer=self.ladder_prefer)
+            # ---- 偏移失配兜底（文档外补丁，2026-12-02）----
+            # `dot_offset_world` 是按某一张图标出来的常数，换图/换缩放后可能偏到
+            # y_tol 之外（本机实测：三叉路 56、射手训练场 8，差 48 刚好越过 40）。
+            # 一旦偏出去就是死锁：吸附永远失败 → 标定永远收不到样本 → bias 永远
+            # 改不回来。实机表现是日志刷「[定点] 解不出当前平台」，层判定关闭、
+            # 永远不换层、永远不爬绳。
+            # 兜底：按「黄点≈脚底」再试一次，成功就把 bias 归零重新标定。
+            if not sr.snapped and abs(bias) >= 1.0:
+                alt = self.graph.snap(x, raw_y, bias=0.0, climbing=climbing,
+                                      y_tol=self.stand_tol,
+                                      ladder_tol=self.ladder_tol,
+                                      ladder_prefer=self.ladder_prefer)
+                if alt.snapped:
+                    if self.log is not None:
+                        self.log("[吸附] 黄点偏移 %.0f 与当前图不符，本次按 0 起算"
+                                 % bias)
+                    self.bias_world = 0.0
+                    sr = alt
             if sr.snapped:
                 snap_mode, snap_dy, pid, y = sr.mode, sr.dy, sr.platform_id, sr.y
                 if sr.mode == "ladder":

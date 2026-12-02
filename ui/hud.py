@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
-"""00 §1 E2 控制台（启动即战斗，模式在功能面板选）。
+"""00 §1 E2 控制台（两段式：启动只认图，「确定」才战斗）。
 
-点「启动」直接接管战斗：走 `core/engine.CombatEngine`（与
-`tools/probe_combat.py --live` 同一份实现），视觉线程产快照、战斗线程只消费
-（05 §8.1），GUI 只负责显示与起停。**需要 Pico 板子**，拿不到就启动失败并说明原因
-（用户 2026-12-01 定：不降级只读，避免"以为在打其实没打"）。
+点「启动」**只起识别**（用户 2026-12-03）：视觉线程产快照、画面/读数/怪物框照常
+刷新，但不启 FSM、不发一个键。用户选好战斗模式、点好平台/桩位后按「确定」，才
+真正接管键盘开始动作 —— 没认出地图就不开始（没图就没平台可选）。
+战斗侧走 `core/engine.CombatEngine`（与 `tools/probe_combat.py --live` 同一份实现），
+视觉线程产快照、战斗线程只消费（05 §8.1），GUI 只负责显示与起停。**需要 Pico 板子**，
+拿不到就启动失败并说明原因（用户 2026-12-01 定：不降级只读，避免"以为在打其实没打"；
+2026-12-03 复确认：没插板子就别启动脚本）。
 
 战斗模式（用户 2026-12-01 定，功能面板里选）：
     定点    走到地图上标注的桩位守点，被撞开先回位（回位途中不打）
@@ -12,14 +15,14 @@
     全图    把本图所有平台当集合（文档没有这个概念，复用同一条 FSM）
 
 地图页交互（用户 2026-12-02 定）：**左侧缩略图是唯一入口，右侧列表只读**；
-选什么由模式决定（定点=桩位 / 平台=点选 / 全图=全平台），按「确定」热应用。
+选什么由模式决定（定点=桩位 / 平台=点选 / 全图=全平台），按「确定」开始动作 / 热切换。
 
 页签在预览图**上方**横排，只有两页：
     状态    00 §1「调试仪表盘」：识别数值、平台吸附、耗时分解（预览图只在这一页）
     功能面板 三行堆叠：
         地图  04 §5.2：左侧点平台选路 / 标桩位，右侧只读，确定键热应用
         战斗  战斗模式三选一 + 定点系数（文档外补丁）
-        模板  02 §3 / §4.2：上传名字牌与朝向模板，覆盖写盘后热重载
+        模板  02 §3 / §4.2：在游戏画面上框取名字牌与朝向模板，写盘后热重载
 
 00 §3 并发约定：GUI 只读视觉线程产出的快照，**不直接改**视觉/战斗线程的变量。
 
@@ -43,14 +46,14 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QEvent, QObject
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QEvent, QObject, QRect, QPoint
 from PySide6.QtGui import (QImage, QPixmap, QFont, QColor, QPainter, QPen,
-                           QDoubleValidator)
+                           QDoubleValidator, QCursor)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel,
                               QVBoxLayout, QHBoxLayout, QGridLayout, QPlainTextEdit,
                               QPushButton, QCheckBox, QFrame, QSizePolicy,
                               QTabWidget, QListWidget, QListWidgetItem, QComboBox,
-                              QFileDialog, QLineEdit, QRadioButton, QButtonGroup)
+                              QLineEdit, QRadioButton, QButtonGroup)
 
 # 2026-12-02：用户解除 720×750 的钉死限制（「整个UI界面大小可以调整一下了」）。
 # 屏幕 2560×1440 / 125% 缩放 → 逻辑可用 2048×1100，原尺寸只用了三分之一。
@@ -876,6 +879,84 @@ class _KeyGuard(QObject):
         return False
 
 
+# ---------------------------------------------------------------------- 热键
+# 只列功能键：字母数字键游戏里基本都绑了东西，注册上去会把游戏按键吃掉。
+_HOTKEY_VK = {
+    "f6": 0x75, "f7": 0x76, "f8": 0x77, "f9": 0x78,
+    "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+    "pause": 0x13, "scrolllock": 0x91,
+}
+
+
+def _hotkey_vk(name: str) -> int:
+    return _HOTKEY_VK.get(str(name or "").strip().lower(), 0)
+
+
+class _HotkeyThread(QThread):
+    """系统级热键（用户 2026-12-02：启动后别动我键盘，我得测试）。
+
+    必须走 `RegisterHotKey`：游戏窗口在前台时 Qt 收不到键盘事件，任何窗口内的
+    快捷键都按不到。注册在系统层，和前台是谁无关；副作用是这个键被系统吃掉，
+    游戏里也收不到 —— 对 F10 这种本来就没绑功能的键正好。
+
+    注册失败（被别的程序占着）就静默退出，由 `inited` 如实告诉界面，不假装可用。
+    """
+
+    fired = Signal(str)
+    inited = Signal(bool)
+
+    def __init__(self, keys: dict, parent=None):
+        super().__init__(parent)
+        self._keys = dict(keys)
+        self._stop = threading.Event()
+        self._tid = 0
+
+    def run(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int,
+                                     wintypes.UINT, wintypes.UINT]
+        u.RegisterHotKey.restype = wintypes.BOOL
+        u.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                  wintypes.UINT, wintypes.UINT]
+        u.GetMessageW.restype = ctypes.c_int
+        self._tid = int(ctypes.windll.kernel32.GetCurrentThreadId())
+
+        ids = {}
+        for i, (name, vk) in enumerate(self._keys.items(), start=1):
+            if vk and u.RegisterHotKey(None, i, 0, int(vk)):
+                ids[i] = name
+        self.inited.emit(bool(ids))
+        if not ids:
+            return
+        msg = wintypes.MSG()
+        while not self._stop.is_set():
+            r = u.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if r in (0, -1):
+                break
+            if msg.message == 0x0312:          # WM_HOTKEY
+                name = ids.get(int(msg.wParam))
+                if name:
+                    self.fired.emit(name)
+        for i in list(ids):
+            try:
+                u.UnregisterHotKey(None, i)
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._tid:
+            try:
+                import ctypes
+                # GetMessageW 阻塞着，PostThreadMessage(WM_QUIT) 才能把它踢醒
+                ctypes.windll.user32.PostThreadMessageW(self._tid, 0x0012, 0, 0)
+            except Exception:
+                pass
+
+
 # ---------------------------------------------------------------------- 模板页
 _BLUE_BTN = ("QPushButton{background:#3d8ef0;color:#ffffff;border:0;border-radius:4px;"
              "padding:5px 22px;font-size:12px;}"
@@ -883,29 +964,264 @@ _BLUE_BTN = ("QPushButton{background:#3d8ef0;color:#ffffff;border:0;border-radiu
              "QPushButton:disabled{background:#39414e;color:#78818f;}")
 
 
+# 放大镜（用户 2026-12-02：不放大看不清，36×20 的牌子靠肉眼对不准像素）
+# 6 倍是按「放大镜里能装下整块名字牌」定的：200/6 ≈ 33 源像素宽，牌子 36 宽基本装得下。
+_MAG_W, _MAG_H, _MAG_ZOOM = 200, 140, 6.0
+
+
+def _frame_box(sel: QRect, img_rect: QRect,               fw: int, fh: int) -> Optional[Tuple[int, int, int, int]]:
+    """遮罩上的选框（控件逻辑坐标）→ 帧内像素矩形 (x, y, w, h)，越界裁掉。
+
+    帧是按物理像素贴的，换算不能写死「1 逻辑像素 = 1 像素」：屏幕放不下时会等比
+    缩（`img_rect` 比帧小），125% 缩放下 dpr 也不是 1。所以一律用 `img_rect` 与
+    帧宽高的比例算，多小都不出错。
+    """
+    if sel is None or sel.isNull() or sel.width() <= 0 or sel.height() <= 0:
+        return None
+    if img_rect.width() <= 0 or img_rect.height() <= 0:
+        return None
+    sx = fw / float(img_rect.width())
+    sy = fh / float(img_rect.height())
+    x0 = int(round((sel.left() - img_rect.left()) * sx))
+    y0 = int(round((sel.top() - img_rect.top()) * sy))
+    x1 = int(round((sel.right() + 1 - img_rect.left()) * sx))
+    y1 = int(round((sel.bottom() + 1 - img_rect.top()) * sy))
+    x0, x1 = max(0, min(x0, fw)), max(0, min(x1, fw))
+    y0, y1 = max(0, min(y0, fh)), max(0, min(y1, fh))
+    if x1 - x0 < 1 or y1 - y0 < 1:
+        return None
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+class _SnipOverlay(QWidget):
+    """全屏遮罩 + 在真实画面上手动框选（用户 2026-12-02：不要上传，我自己截）。
+
+    为什么不用 HUD 的预览当底图：预览是按 `VIEW_MAX_W` 等比缩过的，在上面框出来
+    的坐标除回缩放比必然带小数误差，而模板判据是**真实像素**，差 1~2px 就掉分
+    （见 02 §3.4 的代价函数）。这里贴的是 `ScreenCapture` 抓的原始帧 —— 与视觉
+    线程同一条抓屏链路，所以框出来的模板天然与运行时同尺。
+    """
+
+    picked = Signal(object)         # QRect；取消时发 None
+
+    def __init__(self, frame: np.ndarray, origin: Tuple[int, int],
+                 hint: str = "", parent=None):
+        super().__init__(parent)
+        self._p0 = self._p1 = None
+        self._hint = hint
+        h, w = frame.shape[:2]
+        src = np.ascontiguousarray(frame)
+        qimg = QImage(src.data, w, h, src.strides[0], QImage.Format_BGR888).copy()
+        self._pix = QPixmap.fromImage(qimg)
+
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setCursor(Qt.CrossCursor)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+        scr = QApplication.primaryScreen()
+        geo = scr.geometry() if scr is not None else QRect(0, 0, 1280, 720)
+        dpr = float(scr.devicePixelRatio()) if scr is not None else 1.0
+        self.setGeometry(geo)
+
+        # 客户区在屏幕上的位置是**物理像素**（client_rect 走 SetProcessDPIAware），
+        # Qt 这里是逻辑坐标：先除 dpr 再减屏幕原点。
+        ox = int(round(origin[0] / dpr)) - geo.x()
+        oy = int(round(origin[1] / dpr)) - geo.y()
+        dw = max(1, int(round(w / dpr)))
+        dh = max(1, int(round(h / dpr)))
+        if dw > geo.width() or dh > geo.height():      # 屏幕放不下才等比缩
+            s = min(geo.width() / float(dw), geo.height() / float(dh))
+            dw, dh = max(1, int(dw * s)), max(1, int(dh * s))
+            ox = max(0, (geo.width() - dw) // 2)
+            oy = max(0, (geo.height() - dh) // 2)
+        self.img_rect = QRect(ox, oy, dw, dh)
+        # 放大镜起点就用真实光标，不然遮罩刚弹出要等动一下才出现
+        self._mouse: Optional[QPoint] = self.mapFromGlobal(QCursor.pos())
+
+    # ---------------------------------------------------------------- 放大镜
+    def _mag_rect(self, pos: Optional[QPoint]) -> Optional[QRect]:
+        """放大镜的屏幕矩形：默认在光标右下，贴边就翻到另一侧。"""
+        if pos is None or not self.img_rect.contains(pos):
+            return None
+        x, y = pos.x() + 22, pos.y() + 22
+        if x + _MAG_W > self.width():
+            x = pos.x() - _MAG_W - 22
+        if y + _MAG_H > self.height():
+            y = pos.y() - _MAG_H - 22
+        return QRect(max(0, min(x, self.width() - _MAG_W)),
+                     max(0, min(y, self.height() - _MAG_H)), _MAG_W, _MAG_H)
+
+    def _mag_src(self, pos: QPoint) -> QRect:
+        """放大镜取的是帧里哪一块（帧像素坐标，居中在光标上）。"""
+        fw, fh = self._pix.width(), self._pix.height()
+        iw, ih = max(1, self.img_rect.width()), max(1, self.img_rect.height())
+        sx, sy = fw / float(iw), fh / float(ih)      # 一个逻辑像素 = 多少帧像素
+        sw = max(1, int(round(_MAG_W / _MAG_ZOOM * sx)))
+        sh = max(1, int(round(_MAG_H / _MAG_ZOOM * sy)))
+        cx = int(round((pos.x() - self.img_rect.left()) * sx))
+        cy = int(round((pos.y() - self.img_rect.top()) * sy))
+        x = max(0, min(cx - sw // 2, fw - sw))
+        y = max(0, min(cy - sh // 2, fh - sh))
+        return QRect(x, y, min(sw, fw), min(sh, fh))
+
+    # ---------------------------------------------------------------- 绘制
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 215))
+        p.drawPixmap(self.img_rect, self._pix)
+        p.fillRect(self.img_rect, QColor(0, 0, 0, 115))     # 整体压暗，选中区再提亮
+        sel = self._sel()
+        if sel is not None and sel.width() > 0 and sel.height() > 0:
+            src = QRect(
+                int(round((sel.left() - self.img_rect.left())
+                          * self._pix.width() / float(self.img_rect.width()))),
+                int(round((sel.top() - self.img_rect.top())
+                          * self._pix.height() / float(self.img_rect.height()))),
+                max(1, int(round(sel.width() * self._pix.width()
+                                 / float(self.img_rect.width())))),
+                max(1, int(round(sel.height() * self._pix.height()
+                                 / float(self.img_rect.height())))))
+            p.drawPixmap(sel, self._pix, src)
+            p.setPen(QPen(QColor(61, 142, 240), 2))
+            p.drawRect(sel.adjusted(0, 0, -1, -1))
+            # 尺寸贴选框上方；贴着屏幕顶就翻到框内，不然字被切掉
+            txt = "%d × %d" % (src.width(), src.height())
+            f = p.font()
+            f.setPointSize(10)
+            f.setBold(True)
+            p.setFont(f)
+            tw = p.fontMetrics().horizontalAdvance(txt) + 10
+            th = p.fontMetrics().height() + 2
+            ty = sel.top() - th - 4 if sel.top() - th - 4 >= 0 else sel.top() + 2
+            tx = min(max(0, sel.left()), max(0, self.width() - tw))
+            p.fillRect(QRect(tx, ty, tw, th), QColor(0, 0, 0, 190))
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(QRect(tx, ty, tw, th), Qt.AlignCenter, txt)
+        else:
+            p.setPen(QColor(230, 230, 230))
+            p.drawText(self.img_rect.adjusted(8, 8, -8, -8),
+                       Qt.AlignLeft | Qt.AlignTop,
+                       "拖框选中要当模板的那一块 · Esc 取消\n" + self._hint)
+
+        # 放大镜画最后：永远压在画面和选框之上
+        mrect = self._mag_rect(self._mouse)
+        if mrect is not None:
+            msrc = self._mag_src(self._mouse)
+            # 最近邻：框模板要看的是像素块边界，插值糊掉反而对不准
+            p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+            p.drawPixmap(mrect, self._pix, msrc)
+            p.setPen(QPen(QColor(61, 142, 240), 1))
+            p.drawRect(mrect.adjusted(0, 0, -1, -1))
+
+            iw = max(1, self.img_rect.width())
+            ih = max(1, self.img_rect.height())
+            sxr = self._pix.width() / float(iw)
+            syr = self._pix.height() / float(ih)
+            fx = (self._mouse.x() - self.img_rect.left()) * sxr
+            fy = (self._mouse.y() - self.img_rect.top()) * syr
+            kx = mrect.width() / float(max(1, msrc.width()))
+            ky = mrect.height() / float(max(1, msrc.height()))
+            cx = int(round(mrect.left() + (fx - msrc.left()) * kx))
+            cy = int(round(mrect.top() + (fy - msrc.top()) * ky))
+            cell = max(2, int(round(kx)))
+            # 准线用高对比白线：暗红叠在草地/天空上根本看不见（实测 2026-12-02）
+            p.setPen(QPen(QColor(255, 255, 255, 200), 1))
+            p.drawLine(mrect.left() + 1, cy, mrect.right() - 1, cy)
+            p.drawLine(cx, mrect.top() + 1, cx, mrect.bottom() - 1)
+            p.setPen(QPen(QColor(255, 40, 40), 2))
+            p.drawRect(cx - cell // 2, cy - cell // 2, cell, cell)
+
+            bar = QRect(mrect.left() + 1, mrect.bottom() - 17, mrect.width() - 2, 16)
+            p.fillRect(bar, QColor(0, 0, 0, 210))
+            f2 = p.font()
+            f2.setPointSize(9)
+            p.setFont(f2)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(bar, Qt.AlignCenter,
+                       "%d,%d  %dx" % (int(round(fx)), int(round(fy)),
+                                       int(_MAG_ZOOM)))
+
+    def _sel(self) -> Optional[QRect]:
+        if self._p0 is None or self._p1 is None:
+            return None
+        return QRect(self._p0, self._p1).normalized()
+
+    # ---------------------------------------------------------------- 鼠标
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.RightButton:
+            self._finish(None)
+            return
+        if ev.button() == Qt.LeftButton:
+            self._mouse = ev.position().toPoint()
+            self._p0 = self._p1 = self._mouse
+            self.update()
+
+    def mouseMoveEvent(self, ev) -> None:
+        old = self._mag_rect(self._mouse)
+        self._mouse = ev.position().toPoint()
+        if self._p0 is not None:
+            self._p1 = self._mouse
+        # 只重绘「旧放大镜 ∪ 新放大镜 ∪ 选框」：全屏 2560×1440 每次整幅重绘
+        # 要十几毫秒，跟着鼠标走会明显发涩。
+        dirty = QRect(self._mag_rect(self._mouse) or QRect())
+        if old is not None:
+            dirty = dirty.united(old)
+        if self._p0 is not None:
+            dirty = dirty.united(QRect(self._p0, self._p1).normalized()
+                                 .adjusted(-3, -3, 3, 3))
+        self.update(dirty if not dirty.isNull() else self.rect())
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if ev.button() != Qt.LeftButton or self._p0 is None:
+            return
+        self._mouse = ev.position().toPoint()
+        self._p1 = self._mouse
+        self._finish(self._sel())
+
+    def keyPressEvent(self, ev) -> None:
+        if ev.key() == Qt.Key_Escape:
+            self._finish(None)
+            return
+        super().keyPressEvent(ev)
+
+    def leaveEvent(self, _ev) -> None:
+        old = self._mag_rect(self._mouse)
+        self._mouse = None
+        if old is not None:
+            self.update(old)
+
+    def _finish(self, rect: Optional[QRect]) -> None:
+        self.picked.emit(rect)
+        self.hide()
+        self.close()
+
+
 class TemplatePanel(QWidget):
     """02 §3.1 名字牌 / §4.2 朝向模板：一个槽位一行，看得到现有模板，只能换不能删。
 
-    文档只要求「用户在配置目录提供一张模板切片」，没有自动采集，所以这里是最小界面：
-    上传一张已经裁好的小图 → 删同族旧文件 → 写盘 → 通知视觉线程下一帧重载。
-    没有独立的「清空」入口 —— 换模板就是「上传覆盖」，旧的自然不留。
+    用户 2026-12-02：模板不再靠「上传裁好的图」，改成点一下直接在游戏画面上框 ——
+    抓一帧原始画面 → 全屏遮罩 1:1 贴出来 → 拖框 → 裁那一块。校验与写盘规则
+    （尺寸闸门 / 纯色挡 / 同族删旧 / 通知热重载）跟原来一个字没动。
     """
 
     saved = Signal(str)             # 写盘之后的路径，主窗口据此请求热重载
 
     SLOTS = (
         ("nametag", "名字牌", "assets/templates/player_nametag.png",
-         "只框名字横条（宽高比 ≥1.8）。上传即覆盖旧的。", (400, 120)),
+         "只框名字横条（宽高比 ≥1.8）。截取即覆盖旧的。", (400, 120)),
         ("left", "朝向左", "assets/templates/facing/facing_left_100.png",
          "只框脸/帽子（宽 30~50、高 18~35），不要整身、不要整屏。", (240, 240)),
         ("right", "朝向右", "assets/templates/facing/facing_right_100.png",
          "只框脸/帽子（宽 30~50、高 18~35），不要整身、不要整屏。", (240, 240)),
     )
 
-    def __init__(self, cfg: dict, log=None, parent=None):
+    def __init__(self, cfg: dict, log=None, parent=None, hw_getter=None):
         super().__init__(parent)
         self.cfg = cfg
         self.log = log or (lambda s: None)
+        # 游戏窗口句柄可能比面板晚确定（允许先开控制台、后开游戏），所以传 getter
+        self._hw_getter = hw_getter or (lambda: 0)
         self._thumb = {}
         self._size = {}
 
@@ -936,10 +1252,11 @@ class TemplatePanel(QWidget):
             row.addWidget(sz)
             row.addStretch(1)
 
-            up = QPushButton("上传")
+            up = QPushButton("截取")
             up.setStyleSheet(_BLUE_BTN)
-            up.setToolTip("选一张已经裁好的小图，覆盖当前模板（旧的自动删除）")
-            up.clicked.connect(lambda _=False, k=kind: self._upload(k))
+            up.setToolTip("抓一帧游戏画面，在全屏遮罩上拖框选中要当模板的那一块"
+                          "（与运行分辨率同尺，旧的自动删除）")
+            up.clicked.connect(lambda _=False, k=kind: self._snip(k))
             row.addWidget(up)
 
             self._thumb[kind] = th
@@ -947,8 +1264,8 @@ class TemplatePanel(QWidget):
             lay.addLayout(row)
 
         self.note = QLabel(
-            "02 §3.1 / §4.2：模板必须与游戏运行分辨率对应（125% 缩放下截的图只在 125% 下准），"
-            "也不要拿整屏截图当模板。上传后下一帧自动生效。")
+            "02 §3.1 / §4.2：点「截取」→ 屏幕变暗 → 在游戏画面上拖框，框到的就是模板。"
+            "抓的是原始画面，与运行分辨率同尺；截完下一帧自动生效，旧模板自动删除。")
         self.note.setWordWrap(True)
         self.note.setStyleSheet("color:#7a7a7a;font-size:11px;")
         lay.addWidget(self.note)
@@ -992,17 +1309,65 @@ class TemplatePanel(QWidget):
             th.setPixmap(QPixmap.fromImage(qimg))
             self._size[kind].setText("%d×%d" % (w, h))
 
-    # ---------------------------------------------------------------- 上传
-    def _upload(self, kind: str) -> None:
-        fp, _ = QFileDialog.getOpenFileName(
-            self, "选择模板图片", "", "图片 (*.png *.jpg *.jpeg *.bmp)")
-        if not fp:
+    # ---------------------------------------------------------------- 截取
+    def _snip(self, kind: str) -> None:
+        """抓一帧游戏画面 → 全屏遮罩拖框 → 裁下来交给 `_accept`。
+
+        抓的是 `ScreenCapture` 的原始帧（视觉线程同一条链路），所以框出来的模板
+        与运行时抓屏同尺 —— 这是模板能不能对上的前提（02 §3.1）。
+        走 BitBlt 直读窗口 DC，HUD 挡在游戏前面也照样抓得到，不用先切前台。
+        """
+        from core import window as win
+        hw = int(self._hw_getter() or 0)
+        if not hw or not win.is_alive(hw):
+            # 允许「先开控制台、后开游戏」：主窗口那会儿还没找到窗口，现场补一次
+            kw = (self.cfg.get("window") or {}).get("title_keyword", "北斗")
+            hw = int(win.find_by_keyword(kw) or 0)
+            if hw:
+                r = win.client_rect(hw)
+                # 「北斗服务管理器」标题也含关键字，客户区只有 704×471，别抓错窗口
+                if not r or r[2] < 800 or r[3] < 600:
+                    self.log("[模] 找到的窗口 %r 太小（%s），不是游戏画面"
+                             % (win.title_of(hw), r))
+                    hw = 0
+        if not hw:
+            self.log("[模] 找不到游戏窗口：先把游戏开起来，再点「截取」")
             return
-        from core.mobs import imread_any, imwrite_any
-        img = imread_any(fp)
-        if img is None:
-            self.log("[模] 读不到图片：%s" % fp)
+        from core.capture import ScreenCapture
+        cap = ScreenCapture(hw)
+        try:
+            frame = cap.grab()
+        finally:
+            cap.close()
+        if frame is None or getattr(frame, "size", 0) == 0:
+            self.log("[模] 抓屏失败（游戏最小化 / 被独占），截取取消")
             return
+        origin = win.client_rect(hw) or (0, 0, 0, 0)
+        name = next(x[1] for x in self.SLOTS if x[0] == kind)
+        tip = next(x[3] for x in self.SLOTS if x[0] == kind)
+        ov = _SnipOverlay(frame, origin, hint="%s：%s" % (name, tip))
+
+        def done(rect):
+            if rect is None:
+                self.log("[模] 截取已取消")
+                return
+            box = _frame_box(rect, ov.img_rect, frame.shape[1], frame.shape[0])
+            if box is None:
+                self.log("[模] 选框落在游戏画面外（或太小），没动模板，重来一次")
+                return
+            x, y, w, h = box
+            self._accept(kind, frame[y:y + h, x:x + w].copy(),
+                         how="截取自 %d,%d" % (x, y))
+
+        ov.picked.connect(done)
+        ov.show()
+        ov.raise_()
+        ov.activateWindow()
+
+    # ---------------------------------------------------------------- 校验与写盘
+    def _accept(self, kind: str, img: np.ndarray, how: str = "") -> None:
+        """校验 + 写盘。规则来自 02 §3.1 / §4.2，与来源无关（截取 / 以后别的入口共用）。"""
+        from core.mobs import imwrite_any
         if img.ndim == 3 and img.shape[2] == 4:
             img = img[:, :, :3]
         if img.ndim == 2:
@@ -1012,7 +1377,7 @@ class TemplatePanel(QWidget):
         name = next(x[1] for x in self.SLOTS if x[0] == kind)
         # 尺寸闸门：整屏截图当模板会一路错到底（文档 §3.1 要求模板与分辨率对应）
         if w > lim[0] or h > lim[1]:
-            self.log("[模] %d×%d 太大（%s 上限 %d×%d）：只上传裁好的那一小块，别传整屏截图"
+            self.log("[模] %d×%d 太大（%s 上限 %d×%d）：框小一点，只框要当模板的那一块"
                      % (w, h, name, lim[0], lim[1]))
             return
         if w < 8 or h < 8:
@@ -1032,7 +1397,8 @@ class TemplatePanel(QWidget):
         if not imwrite_any(p, img):
             self.log("[模] 写盘失败：%s" % p)
             return
-        self.log("[模] 已覆盖 %s（%d×%d）" % (os.path.basename(p), w, h))
+        self.log("[模] 已覆盖 %s（%d×%d%s）"
+                 % (os.path.basename(p), w, h, ("，" + how) if how else ""))
         self._refresh(kind)
         self.saved.emit(p)
 
@@ -1460,7 +1826,8 @@ class VisionWorker(QThread):
                     self._log("[视] 世界坐标异常: %s" % e)
 
             # 怪物：只扫本图会刷的怪种。地图没认出来（刚登录/刚切图）就不扫，
-            # 等 OCR 认定后下一帧自动开始——比先扫全库再切换干净。
+            # 等 OCR 认定后下一帧自动开始。这段空窗现在只有 ~1s（指纹判据修好后），
+            # 不值得用全库去兜 —— 全库 120 只 587ms/次会把视觉线程拖死。
             try:
                 if cur_map is None:
                     pass
@@ -1543,6 +1910,7 @@ class HudWindow(QMainWindow):
         self._eng_thread: Optional[threading.Thread] = None
         self._eng_stop = threading.Event()
         self._poll: Optional[QTimer] = None
+        self._hk: Optional[_HotkeyThread] = None
         self._labels: Dict[str, QLabel] = {}
         self._view_img = None                # 最近一帧（原始像素），贴图时按控件尺寸缩放
         self._cur_map: Optional[int] = None
@@ -1661,7 +2029,8 @@ class HudWindow(QMainWindow):
 
         self.platform = PlatformPanel(cfg, log=self.sig_log.emit)
         self.combat_mode = CombatModePanel(cfg)
-        self.template = TemplatePanel(cfg, log=self.sig_log.emit)
+        self.template = TemplatePanel(cfg, log=self.sig_log.emit,
+                                      hw_getter=lambda: self.hw)
 
         self.lbl_plat_cnt = QLabel("未载入地图")
         rows = (
@@ -1748,6 +2117,48 @@ class HudWindow(QMainWindow):
             self.on_log("[启] 地图字库 %d 张，OCR %s"
                         % (self.resolver.known_maps(),
                            "就绪" if self.resolver._engine is not None else "不可用"))
+
+        self._install_hotkeys()
+
+    # ------------------------------------------------------------------ 热键
+    def _install_hotkeys(self) -> None:
+        """注册暂停热键（默认 F10，配置项 `hotkey.pause`）。
+
+        窗口开着就注册，不等「启动」—— 但没在跑时按下只提示，不假装暂停成功。
+        """
+        name = str((self.cfg.get("hotkey") or {}).get("pause", "f10")).lower()
+        vk = _hotkey_vk(name)
+        if not vk:
+            self.on_log("[热键] 配置里的键 %r 不在支持列表（F6~F12/Pause/ScrollLock），未注册"
+                        % name)
+            return
+        t = _HotkeyThread({"pause": vk}, self)
+        t.fired.connect(self.on_hotkey)
+        t.inited.connect(lambda ok: self.on_log(
+            "[热键] %s = 暂停/恢复（系统级，游戏窗口在前台也有效）" % name.upper()
+            if ok else "[热键] %s 注册失败：被别的程序占用了" % name.upper()))
+        t.start()
+        self._hk = t
+
+    def on_hotkey(self, act: str) -> None:
+        if act == "pause":
+            self.toggle_pause()
+
+    def toggle_pause(self) -> None:
+        """暂停 / 恢复所有按键输出。状态机冻结，视觉线程照跑（画面和坐标继续更新）。"""
+        running = (self.eng is not None and self._eng_thread is not None
+                   and self._eng_thread.is_alive())
+        if not running:
+            self.on_log("[热键] 没在跑，暂停键无效")
+            return
+        paused = self.eng.set_paused(not getattr(self.eng, "paused", False))
+        if paused:
+            self.on_log("[热键] 已暂停：所有按键停发，已按住的键已松开")
+            self.title.setText("已暂停 · 再按 %s 恢复"
+                               % str((self.cfg.get("hotkey") or {}).get("pause", "f10")).upper())
+        else:
+            self.on_log("[热键] 已恢复")
+            self.title.setText("战斗中（恢复中…）")   # 下一拍 _poll_combat 覆盖成地图信息
 
     # ------------------------------------------------------------------ 页签联动
     def _on_tab(self, idx: int) -> None:
@@ -1851,22 +2262,34 @@ class HudWindow(QMainWindow):
         return (st, None)
 
     def _on_apply(self) -> None:
-        """「确定」：按当前模式写盘 + 运行中热切换（用户 2026-12-02，免重启）。"""
+        """「确定」：写盘 + **开始动作** / 运行中热切换（用户 2026-12-03）。
+
+        两段式流程的第二段：点「启动」只认图，这里才是「开始操作角色」的那一下。
+        地图没认出来就不开始 —— 没图就没平台可选，用户也点不出桩位。
+        """
         mode = self.combat_mode.mode()
         self.platform.save_current()
-        stops, anchor = self._combat_plan(mode, None, tag="应用")
-        running = (self.eng is not None and self._eng_thread is not None
-                   and self._eng_thread.is_alive())
-        if not running:
-            self.on_log("[应用] 未启动：已保存，启动时生效")
+        running = (self._eng_thread is not None and self._eng_thread.is_alive())
+        if running:
+            stops, anchor = self._combat_plan(mode, getattr(self.eng, "vision", None),
+                                             tag="应用")
+            if self.eng.replan(stops=stops, mode=mode, anchor=anchor):
+                self.on_log("[应用] %s · 热切换已投递（下一拍生效）"
+                            % dict(CombatModePanel.MODES).get(mode, mode))
+                # 点「确定」同样会把焦点留在本界面 —— 不交还的话热切换等于空转
+                self._focus_game("热切换")
+            else:
+                self.on_log("[应用] 引擎状态异常：已保存，但没热切换")
             return
-        if self.eng.replan(stops=stops, mode=mode, anchor=anchor):
-            self.on_log("[应用] %s · 热切换已投递（下一拍生效）"
-                        % dict(CombatModePanel.MODES).get(mode, mode))
-            # 点「确定」同样会把焦点留在本界面 —— 不交还的话热切换等于空转
-            self._focus_game("热切换")
-        else:
-            self.on_log("[应用] 引擎状态异常：已保存，但没热切换")
+        if self.eng is None:
+            self.on_log("[应用] 还没点「启动」：已保存。先启动认图，再点这里开始动作")
+            return
+        v = getattr(self.eng, "vision", None)
+        if v is None or v.mapid is None:
+            self.on_log("[应用] 地图还没认出来：不开始。"
+                        "等左侧出现平台可点（认图约 1 秒）再点「确定」")
+            return
+        self._start_combat()
 
     def _refresh_count(self) -> None:
         """标题右侧读数：按模式显示不同的量。"""
@@ -1967,25 +2390,28 @@ class HudWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 控制
     def start_vision(self) -> None:
-        """点「启动」直接接管战斗。
+        """点「启动」先只识别地图，**不操作角色**（用户 2026-12-03）。
 
-        用户 2026-12-01：不再要「只读 / 接管」二选一，选好模式就开打；
-        Pico 不可用时也**不降级只读**，直接报错停下（避免"以为在打其实没打"）。
+        两段式：这里只把视觉线程拉起来认图（画面/读数/怪物框照常刷新），
+        用户选好战斗模式、点好平台/桩位后按「确定」才真正接管键盘。
+
+        Pico 不可用时**不降级只读**，直接报错停下（用户 2026-12-03 复确认：
+        「没插板子那就不要启动脚本」，避免"以为在打其实没打"）。
 
         启动后才动作（不自动跑）：先确认窗口还在，找不到就当场说清楚 ——
         允许"先开控制台、后开游戏"的顺序。
         """
         if not self.hw:
             from core.window import find_by_keyword
-            hw = find_by_keyword((self.cfg.get("window") or {}).get("title_keyword", "冒险岛"))
+            hw = find_by_keyword((self.cfg.get("window") or {}).get("title_keyword", "北斗"))
             if not hw:
-                self.on_log("[启] 找不到游戏窗口（标题含「冒险岛」），"
+                self.on_log("[启] 找不到游戏窗口（标题含「北斗」），"
                             "先把游戏开起来再点「启动」")
                 return
             self.hw = hw
             self.on_log("[启] 找到游戏窗口 %d" % hw)
         self._alive = True
-        self._start_combat()
+        self._start_identify()
 
     def _focus_game(self, why: str = "") -> None:
         """把前台还给游戏窗口。
@@ -2027,20 +2453,19 @@ class HudWindow(QMainWindow):
         self.btn_stop.setEnabled(True)
         self.title.setText("运行中（只读）")
 
-    def _start_combat(self) -> None:
-        """05 §8.1 的双线程由 core/engine 提供，这里只负责起停与显示。
+    def _start_identify(self) -> None:
+        """建引擎 + 起视觉线程：只认图，不按键（用户 2026-12-03）。
 
-        战斗计划（平台序列 / 桩位）依赖地图，而地图要等视觉线程认出来，
-        所以真正生成放到 `plan_fn` 里、视觉 ready 之后执行。
+        Pico 不就绪时 `build()` 直接失败 → 不启动（用户明确要求：没板子就别启动）。
         """
-        if self._eng_thread is not None and self._eng_thread.is_alive():
+        if self.eng is not None:
             return
         from core.engine import CombatEngine
 
         if not self.hw:
-            self.on_log("[启] 没有游戏窗口，无法接管战斗")
+            self.on_log("[启] 没有游戏窗口，无法识别地图")
+            self._alive = False
             return
-        mode = self.combat_mode.mode()
         try:                                 # 攻击盒按所选技能算，启动时打一条让用户核对
             from core import skills as _sk
             self.on_log("[技] " + _sk.describe(self.cfg))
@@ -2050,28 +2475,54 @@ class HudWindow(QMainWindow):
         self.eng = CombatEngine(self.cfg, self.hw, mapid=self.mapid or 0,
                                 send=True, log=self.sig_log.emit,
                                 resolver=self.resolver)
-        # 抢在 eng.start() 之前：start() 要等视觉 ready + 认图（几秒），
-        # 期间战斗线程可能已经迈出第一步 —— 那一步必须是打进游戏的。
-        self._focus_game("启动")
-        if not self.eng.start(mode=mode, plan_fn=lambda v: self._combat_plan(mode, v)):
-            self.on_log("[启] 战斗引擎启动失败（Pico 不可用 / 视觉无结果 / 计划为空）")
+        if not self.eng.start_identify():
+            self.on_log("[启] 识别启动失败：Pico 未就绪 / 抓屏不可用（没板子不启动）")
+            try:
+                self.eng.stop()
+            except Exception:
+                pass
             self.eng = None
+            self._alive = False
+            self.btn_start.setEnabled(True)
+            self.btn_stop.setEnabled(False)
             return
         self._combat_map = None
         self._eng_stop.clear()
-        self._eng_thread = threading.Thread(target=self._combat_loop,
-                                            daemon=True, name="combat")
-        self._eng_thread.start()
-        # GUI 只读轮询：25ms 一次 tick 已经在战斗线程里，这里按 15fps 取画面
+        # GUI 只读轮询：直接读 vision.cache，识别阶段没有战斗线程也照样出画面
         if self._poll is None:
             self._poll = QTimer(self)
             self._poll.timeout.connect(self._poll_combat)
         self._poll.start(int(1000 / EMIT_FPS))
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
+        self.title.setText("识别中 · 未接管")
+        self.on_log("[启] 只识别，不操作角色：选好模式/点位后点「确定」才开始动作")
+        self._focus_game("启动")
+
+    def _start_combat(self) -> None:
+        """点「确定」后真正接管：启 FSM + 战斗线程（识别阶段已经在跑）。
+
+        两段式（用户 2026-12-03）：地图在识别阶段就认出来了，认不出压根不开始，
+        所以计划在这里直接生成，不再等视觉 ready。
+        """
+        if self.eng is None:
+            return
+        if self._eng_thread is not None and self._eng_thread.is_alive():
+            return
+        mode = self.combat_mode.mode()
+        stops, anchor = self._combat_plan(mode, getattr(self.eng, "vision", None), tag="开始")
+        if not self.eng.begin(stops=stops, mode=mode, anchor=anchor):
+            self.on_log("[启] 地图还没认出来，先不开始：等画面出现地图后再点「确定」")
+            return
+        self._eng_stop.clear()
+        self._eng_thread = threading.Thread(target=self._combat_loop,
+                                            daemon=True, name="combat")
+        self._eng_thread.start()
         self.title.setText("战斗中（%s）" % dict(
             (k, v) for k, v in CombatModePanel.MODES).get(mode, mode))
-        self._focus_game("启动")
+        if getattr(self.eng, "paused", False):
+            self.on_log("[启] 注意：当前是暂停状态（F10），按键不会下发")
+        self._focus_game("开始")
 
     def _combat_loop(self) -> None:
         """战斗线程：40Hz 驱动状态机。绝不同时驱动 motion。"""
@@ -2092,6 +2543,23 @@ class HudWindow(QMainWindow):
         """主线程：取最新一帧 + 快照，标注并刷新界面。不碰引擎内部状态。"""
         if not self._alive:
             return
+        # 前台闸门（用户 2026-12-02）：Pico 是真实 HID 键盘，按键只送前台窗口。
+        # 切到本界面 / 微信后按键全丢，状态机却照常推进 —— 实测「爬绳到顶翻越后
+        # y 一步没动」就是这么来的。不在前台就**停止脚本**（用户要求：不自动切回，
+        # 只留日志），由用户自己点回游戏再重新开始。
+        if (self._eng_thread is not None and self._eng_thread.is_alive()
+                and self.hw):
+            try:
+                from core.window import foreground_hwnd, title_of
+                fg = int(foreground_hwnd())
+                if fg != int(self.hw):
+                    self.on_log("[停] 游戏不在前台（当前「%s」）：Pico 按键进不了游戏，"
+                                "已停止脚本" % (title_of(fg) or "?"))
+                    self.stop_vision()
+                    self.title.setText("已停止 · 游戏不在前台")
+                    return
+            except Exception:
+                pass
         v = getattr(self.eng, "vision", None) if self.eng is not None else None
         if v is None:
             return
@@ -2155,6 +2623,13 @@ class HudWindow(QMainWindow):
 
     def closeEvent(self, ev) -> None:
         self.stop_vision()
+        if self._hk is not None:
+            try:
+                self._hk.stop()
+                self._hk.wait(500)
+            except Exception:
+                pass
+            self._hk = None
         super().closeEvent(ev)
 
     def _on_template_saved(self, path: str) -> None:
@@ -2255,12 +2730,22 @@ class HudWindow(QMainWindow):
             (str(vv) if vv is not None else "-"),
             float(st.get("color") or 0.0)))
         if mid and name:
-            mode = "战斗接管" if self.eng is not None else "运行中"
+            if getattr(self.eng, "paused", False):
+                mode = "已暂停"              # 热键状态必须一眼看见
+            elif self.eng is None:
+                mode = "运行中"
+            elif self._eng_thread is not None and self._eng_thread.is_alive():
+                mode = "战斗接管"
+            else:
+                # 两段式（用户 2026-12-03）：认出图了但还没点「确定」，此刻不按键
+                mode = "已识别 · 待「确定」"
             self.title.setText("%s · %s %s" % (mode, mid, name))
-        # 战斗模式下显示状态机在干什么，只读模式显示「没接管」
+        # 战斗模式下显示状态机在干什么；识别阶段明确写「没接管」
         fsm_txt = st.get("state")
         if fsm_txt:
             self._labels["state"].setText(fsm_txt)
+        elif self.eng is not None:
+            self._labels["state"].setText("已识别（未接管，不按键）")
         else:
             self._labels["state"].setText("只读（不接管，不按键）")
         # 缩略图只在可见时才喂（15fps 画 800 条线没必要）。

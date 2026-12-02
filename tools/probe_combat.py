@@ -57,6 +57,8 @@ class Check:
 class FakeDriver:
     """记录每次按键的假驱动。`held` 与 FakePlayer 联动，所以走位是闭环的。"""
 
+    paused = False          # 与 InputDriver 同名的暂停闸门，FSM 的中断通道会读它
+
     def __init__(self) -> None:
         self.events: List[tuple] = []
         self.held: set = set()
@@ -290,6 +292,26 @@ def _test_walk(ck: Check) -> None:
     ck(ok and m6.stats["rekey"] == 0,
        "正常走动不触发心跳（重发计数必须为 0）", (ok, m6.stats["rekey"]))
 
+    # 13) 用户 2026-12-02「在平台上走动走走停停」：点按减速的门槛从
+    #     tolerance*3（54px）收到 fine_px（15px）。距目标 40px 必须全程按住。
+    d.clear()
+    p7 = FakePlayer(d, x=0.0, speed=1500.0)
+    m7 = MotionController(d, cfg)
+    p7.frozen = True                        # 停在原地，只看按键状态
+    m7.walk_to_x(40, p7.x_now, timeout_sec=0.5)
+    ups = [e for e in d.events if e[1] == "up" and e[2] == "right"]
+    ck(len(ups) <= 1, "距目标 40px 不再点按（只剩收尾那一次松键）", ups)
+
+    # 14) 最后 15px 仍然点按减速（普通走位 tol=18 时根本走不到这段，
+    #     所以用精细对齐的 tol=8 验证：dx=10 落在 (8, 15) 区间）
+    d.clear()
+    p8 = FakePlayer(d, x=0.0, speed=1500.0)
+    m8 = MotionController(d, cfg)
+    p8.frozen = True
+    m8.walk_to_x(10, p8.x_now, tolerance=8, timeout_sec=0.5)
+    ups = [e for e in d.events if e[1] == "up" and e[2] == "right"]
+    ck(len(ups) >= 3, "最后 15px 仍点按减速（%d 次松键）" % len(ups), len(ups))
+
 
 def _test_jump(ck: Check) -> None:
     print("\n§4.2 跑跳接力 / 原地跳")
@@ -344,7 +366,8 @@ def _test_down_jump(ck: Check) -> None:
 
 def _test_climb(ck: Check) -> None:
     print("\n§4.4 梯绳对齐与攀爬 climb_ladder")
-    cfg = make_cfg(climb={"align_tol": 3, "align_scale": 0.4, "grab_hold": 0.08,
+    cfg = make_cfg(climb={"align_tol": 3, "align_scale": 0.4, "grab_lead": 0.01,
+                          "jump_tap": 0.01, "confirm_sec": 0.06, "grab_retry": 0,
                           "check_sec": 0.02, "climb_timeout": 3.0, "top_hop": 0.02},
                    walk={"tolerance": 18, "timeout": 3.0, "safe_margin": 25,
                          "duty_scale": 0.4, "period": 0.005})
@@ -358,15 +381,40 @@ def _test_climb(ck: Check) -> None:
     ck("up" not in d.held, "爬完 Up 已松开")
     ck(("tap", "alt") in d.seq(), "到顶做了翻越动作")
 
+    # 绳尾悬空 34~72px（本图 8 根实测），站着按上够不着 → 抓绳前必须先起跳
+    i_down = d.first_index("down", "up")
+    i_jump = d.first_index("tap", "alt")
+    ck(i_down >= 0 and i_jump > i_down,
+       "先按住 Up 再起跳（跳起来碰绳子，不是站着按）", (i_down, i_jump))
+
     # 抓不住绳：Y 不下降 → 必须失败退出，不能一直按着 Up
     d.clear()
     p.y = 500.0
     p.climb_enabled = False
     ok2 = MotionController(d, cfg).climb_ladder(0.0, target_y=200.0, get_player_x=p.x_now,
                                                 get_player_y=p.y_now, timeout_sec=2.0)
-    ck(not ok2, "Y 不下降时判抓绳失败")
+    ck(not ok2, "跳完落回原地时判抓绳失败（Y 没变高）")
     ck("up" not in d.held, "抓绳失败后 Up 已松开", d.held)
     p.climb_enabled = True
+
+    # 一次没抓住要重试，不能立刻交给 A* 换 JUMP_UP 绕路
+    # （日志里换成绕路后 22 秒走 103px 然后超时）
+    cfg2 = make_cfg(climb={"align_tol": 3, "align_scale": 0.4, "grab_lead": 0.01,
+                           "jump_tap": 0.01, "confirm_sec": 0.05, "grab_retry": 1,
+                           "check_sec": 0.02, "climb_timeout": 2.0, "top_hop": 0.02},
+                    walk={"tolerance": 18, "timeout": 3.0, "safe_margin": 25,
+                          "duty_scale": 0.4, "period": 0.005})
+    d3 = FakeDriver()
+    p3 = FakePlayer(d3, x=0.0, y=500.0)
+    p3.climb_enabled = False
+    m3 = MotionController(d3, cfg2)
+    ok3 = m3.climb_ladder(0.0, target_y=200.0, get_player_x=p3.x_now,
+                          get_player_y=p3.y_now, timeout_sec=2.0)
+    ck(not ok3, "两次都没抓住 → 判失败（不许谎报成功）")
+    ck(m3.stats["climb_retry"] == 1, "抓绳失败重试了 1 次",
+       m3.stats["climb_retry"])
+    ck("up" not in d3.held, "重试也失败后 Up 已松开", d3.held)
+    p3.climb_enabled = True
 
 
 # --------------------------------------------------------------------------- 自测：状态机
@@ -676,6 +724,7 @@ def _test_topo_backfill(ck: Check) -> None:
     from core.engine import CombatEngine
     eng = CombatEngine.__new__(CombatEngine)
     eng.log = lambda m: None
+    eng.paused = False          # tick 的暂停闸门；__new__ 绕过了 __init__，得自己补
     eng.vision = SimpleNamespace(topo=tg)
     eng.fsm = fsm2
     fsm2.topo, fsm2.patrol.topo = None, None
@@ -683,6 +732,44 @@ def _test_topo_backfill(ck: Check) -> None:
     ck(fsm2.topo is tg and fsm2.patrol.topo is tg,
        "engine.tick 自动回填拓扑（换图也会跟着换，不用重启）",
        (fsm2.topo, fsm2.patrol.topo))
+
+    # 6b) F10 暂停闸门：paused 时 tick 第一句就返回，一个动作都不发
+    fsm2.topo, fsm2.patrol.topo = None, None
+    eng.paused = True
+    eng.tick()
+    ck(fsm2.topo is None, "paused 时 tick 不推进（F10 暂停/恢复）", fsm2.topo)
+    eng.paused = False
+
+    # 6c) 两段式（用户 2026-12-03）：启动只认图，认出来才允许 begin() 开始动作。
+    #     认不出就不开打 —— 没图没平台可选，用户也点不出桩位。
+    eng2 = CombatEngine.__new__(CombatEngine)
+    eng2.log = lambda m: None
+    eng2._started = False
+    eng2.stops = None
+    started = []
+
+    class _F:
+        topo = None
+
+        def set_topo(self, t):
+            self.topo = t
+            return True
+
+        def start(self, stops=None, mode=None, anchor=None):
+            started.append((stops, mode, anchor))
+
+    eng2.fsm = _F()
+    eng2.vision = SimpleNamespace(mapid=None, topo=None)
+    ck(eng2.begin(mode="hold") is False and not started,
+       "认不出地图 → begin() 拒绝开始（一个动作都不发）", started)
+
+    eng2.vision = SimpleNamespace(mapid=104040000, topo=tg)
+    ok = eng2.begin(stops=[1, 2], mode="platform")
+    ck(ok and started and started[-1][0] == [1, 2],
+       "认出地图 → begin() 才启动作", started)
+    ck(eng2.fsm.topo is tg,
+       "begin 先回填拓扑再启动（否则平台/全图退成原地站桩）", eng2.fsm.topo)
+    ck(eng2._started is True, "begin 之后 _started 置位（replan 才认）", eng2._started)
 
     # 7) 这条是用户实测现象的直接复现：x 与桩位**完全重合**，但人在下层。
     #    拓扑在位时必须走「换层」，拓扑缺席时才会退化站桩 —— 两者都钉住。
@@ -793,6 +880,8 @@ def _test_walk_speed(ck: Check) -> None:
     recs = []
     m2.walk_to_x = lambda tx, gx=None, **kw: (
         recs.append((tx, kw.get("tolerance"), kw.get("speed_scale"))), True)[1]
+    m2.c_climb["confirm_sec"] = 0.0     # 这一条只验对齐记录，不验抓绳
+    m2.c_climb["grab_retry"] = 0
     m2.climb_ladder(1000.0, 0.0, get_player_x=lambda: 700.0,
                     get_player_y=lambda: 400.0)
     ck(len(recs) >= 1 and recs[0][2] in (None, 1.0),
@@ -1032,6 +1121,52 @@ def _test_sweep_dwell(ck: Check) -> None:
 
 
 # --------------------------------------------------------------------------- 入口
+def _test_pause_gate(ck) -> None:
+    """F10 暂停闸门的下半截：按键出口那一层（用户 2026-12-02 要热键）。
+
+    engine.tick 的早退只挡"状态机推进"，挡不住 tick 之外的按键路径，所以
+    InputDriver 还有一道闸。这两层任意一层被改坏，都会出现"说暂停了还在动"。
+    """
+    from core.input_driver import InputDriver
+    d = InputDriver.__new__(InputDriver)
+    sent = []
+    d.verified = True
+    d.paused = False
+    d._held = set()
+    d.random_delay_ms = 0
+    d._ser = SimpleNamespace(write=lambda b: sent.append(b), flush=lambda: None)
+    d.log = lambda m: None
+
+    d._send("KD 4")
+    ck(sent == [b"KD 4\n"], "未暂停时按键正常发出", sent)
+    sent.clear()
+    d.paused = True
+    d._send("KD 4")
+    d._send("PRESS 4 50")
+    ck(sent == [], "暂停时 KD/PRESS 全部丢掉（一个字节都不发）", sent)
+    d._send("RELEASE")
+    ck(sent == [b"RELEASE\n"], "RELEASE 穿过闸门（否则按住的键卡死）", sent)
+
+    sent.clear()
+    d.paused = False
+    d._held = {4}
+    d.set_paused(True)
+    ck(d._held == set() and any(b"RELEASE" in x for x in sent),
+       "进入暂停先松键，不留按下状态", (d._held, sent))
+
+    # 走位是阻塞的：光靠 tick 早退，按了暂停它还会等一个永远到不了的坐标，
+    # 最长空转到 walk timeout 才松手（用户看到「说暂停了还在走」）。所以暂停
+    # 必须并进 FSM 已有的 interrupt 通道。
+    fsm, _box, fd, _pp = _mk_fsm()
+    fd.paused = True
+    t0 = time.perf_counter()
+    ok = fsm.motion.walk_to_x(800.0, get_player_x=lambda: 100.0,
+                              interrupt=fsm.interrupt_check, timeout_sec=5.0)
+    el = time.perf_counter() - t0
+    ck(not ok and el < 0.5 and not fd.held,
+       "暂停时走位立刻中断并松键，不等超时", (ok, round(el, 3), fd.held))
+
+
 def selftest() -> int:
     ck = Check()
     print("=" * 62)
@@ -1044,6 +1179,7 @@ def selftest() -> int:
     _test_states(ck)
     _test_hold(ck)
     _test_topo_backfill(ck)
+    _test_pause_gate(ck)
     _test_walk_speed(ck)
     _test_replan(ck)
     _test_stuck(ck)

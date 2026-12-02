@@ -393,13 +393,16 @@ def selftest() -> int:
     det.cost_max = saved
     ck(ok_reject, "§3.4 代价超门限必须判否（门限收到 0 时真牌子也拒）", r6.describe())
 
-    # 3.8) 真机帧回归：live 抓拍里牌子底色占比只有 0.02，必须仍能找到
+    # 3.8) 真机帧回归：整块精检必须认出（**颜色占比不作门限**）。
+    #      旧模板是半透明牌子、底色随身后来，实测 0.00~0.02，当年按 <0.10 写。
+    #      100% 下重截的 41×17 模板底色固定，实测升到 0.79 —— 但 02 §3.4 的颜色项
+    #      权重已经是 0.0（用户 2026-11-30 确认），比值高低不影响判定，所以只记录不卡。
     live = os.path.join(LOGS, "live_now.png")
     if os.path.isfile(live):
         rf = det.detect(load_frame(live))
-        ck(rf.player_found and rf.color_ratio < 0.10,
-           "§3.4 真机帧：底色占比 <0.10 仍认得出人（半透明牌子）",
-           rf.describe())
+        ck(rf.player_found,
+           "§3.4 真机帧：整块精检认出人（底色占比 %.2f，颜色项权重已归零）"
+           % rf.color_ratio, rf.describe())
 
     # 4) §7.3 找不到人时朝向保持（用当前帧重跑，别拿前面缓存的 r2 —— 中间几次检测会翻朝向）
     keep = det.facing.current_facing

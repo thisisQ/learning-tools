@@ -1,6 +1,12 @@
 {
   "window": {
-    "title_keyword": "冒险岛"
+    "title_keyword": "北斗"
+  },
+  "hotkey": {
+    "pause": "f10"
+  },
+  "motion_model": {
+    "v_max": 125
   },
   "capture": {
     "crop": [

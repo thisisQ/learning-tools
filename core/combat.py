@@ -522,7 +522,13 @@ class CombatFSM:
         self.topo = topo
         self.log = log or (lambda m: None)
         self.snapshot = snapshot
-        self.interrupt_check = interrupt_check
+        # 暂停也走这条中断通道（2026-12-02 F10 热键）：`walk_to_x` 是阻塞的，
+        # 不给它一个中断理由，按了暂停它还会等一个永远到不了的坐标，最长要空转到
+        # walk timeout 才松手 —— 用户看到的就是"暂停了但还在走"。
+        _raw_interrupt = interrupt_check
+        self.interrupt_check = (lambda d=driver: (
+            bool(getattr(d, "paused", False))
+            or (_raw_interrupt() if _raw_interrupt else False)))
         self.lock_facing = lock_facing
         # 游戏窗口句柄：只用于「前台自检」，不碰抓屏（抓屏在 core/capture）。
         self.hwnd = int(hwnd or 0)
@@ -803,16 +809,16 @@ class CombatFSM:
             self.enter(BotState.ATTACKING)
 
     def _check_focus(self, key: str = "focus", every: float = 5.0) -> bool:
-        """走位前确认前台是不是游戏窗口（**只报不停**）。
+        """走位前确认前台是不是游戏窗口（返回 False 时本拍动作跳过）。
 
         2026-12-02 实跑根因：点完 HUD 的「启动 / 确定」，前台留在 HUD 上，
         Pico 发出的 HID 按键全被 HUD 吃掉。抓屏走 `BitBlt(hwnd)` 直读窗口 DC，
         不受前台影响 —— 于是坐标照读、日志照打，看起来像在走，实际角色
         一步没动（日志特征：「走位 2.5s 实到 = 起点」）。
 
-        这里刻意**不暂停**：用户明确否决过「没焦点就停」（会误暂停）。
-        真正的修复在 `ui/hud.py::_focus_game`（点完按钮把前台交还游戏）；
-        这条日志只负责在现场留下证据，免得下次又只能靠猜。
+        用户 2026-12-02 改口径：**不在前台就停脚本，不自动切前台**。
+        `ui/hud.py::_poll_combat` 每 60ms 查一次、真停（停视觉 + 停状态机）；
+        这里只负责让本拍动作先跳过并留下现场证据。
         """
         if not self.hwnd:
             return True

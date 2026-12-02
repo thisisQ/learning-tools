@@ -18,7 +18,7 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import Qt, QRect, QPoint  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QListWidgetItem  # noqa: E402
 
@@ -111,7 +111,7 @@ def main():
     w.platform._toggle(1)
     w.platform.btn_apply.click()
     txt = w.log.toPlainText()
-    ck("未启动：已保存" in txt, "未启动点确定 → 说清楚「启动时生效」", txt[-160:])
+    ck("还没点「启动」：已保存" in txt, "未启动点确定 → 提示先启动认图", txt[-160:])
     ck(cfg["patrol"].get("platforms") == [1], "确定会写盘平台集合",
        cfg["patrol"].get("platforms"))
     ck(w.combat_mode.btn_clear is None if hasattr(w.combat_mode, "btn_clear") else True,
@@ -126,6 +126,7 @@ def main():
     class _Eng:
         def __init__(self):
             self.calls = []
+            self.vision = None          # 两段式后 _on_apply 会取 vision 的 mapid
 
         def replan(self, **kw):
             self.calls.append(kw)
@@ -219,6 +220,70 @@ def main():
     n = len(eng2.calls)
     w.on_map_ready(info)
     ck(len(eng2.calls) == n, "同一张图再次回调不重复补计划", len(eng2.calls) - n)
+
+    print("\n模板截取（02 §3.1：不再上传，直接在游戏画面上框）")
+    import numpy as _np
+    from ui.hud import _frame_box, _SnipOverlay
+
+    img = QRect(100, 50, 400, 200)          # 画面在遮罩里的位置
+    b = _frame_box(QRect(120, 70, 36, 20), img, 400, 200)
+    ck(b == (20, 20, 36, 20), "选框 1:1 落到帧内同尺寸（模板与运行分辨率同尺）", b)
+    b = _frame_box(QRect(120, 70, 18, 10), img, 800, 400)
+    ck(b == (40, 40, 36, 20), "画面被缩过时按比例还原成帧像素，不是拿逻辑像素当像素", b)
+    b = _frame_box(QRect(90, 40, 30, 30), img, 400, 200)
+    ck(b == (0, 0, 20, 20), "框出画面只留画面内的部分", b)
+    ck(_frame_box(QRect(0, 0, 50, 40), img, 400, 200) is None,
+       "整框落在画面外 → 返回 None（不动模板）")
+    ck(_frame_box(QRect(120, 70, 0, 0), img, 400, 200) is None, "没拖动（0×0）视为取消")
+    ck(_frame_box(None, img, 400, 200) is None, "取消信号 → None")
+
+    fr = _np.zeros((200, 400, 3), dtype=_np.uint8)
+    ov = _SnipOverlay(fr, (0, 0), hint="t")
+    _scr = QApplication.primaryScreen()
+    _dpr = float(_scr.devicePixelRatio()) if _scr is not None else 1.0
+    ck(ov.img_rect.width() == int(round(400 / _dpr)),
+       "遮罩按 dpr 把物理帧换成逻辑尺寸（dpr=%.2f）" % _dpr, ov.img_rect.width())
+    ov.close()
+
+    ck(not hasattr(w.template, "_upload"), "上传入口已删，只剩截取")
+    ck(callable(getattr(w.template, "_accept", None)), "校验+写盘抽成 _accept（来源无关）")
+
+    # 放大镜（用户 2026-12-02：不放大看不清，36×20 的牌子靠肉眼对不准像素）
+    ov2 = _SnipOverlay(_np.zeros((768, 1366, 3), dtype=_np.uint8), (0, 0), hint="t")
+    ir = ov2.img_rect
+    c = QPoint(ir.center().x(), ir.center().y())
+    _m = ov2._mag_rect(c)
+    ck(_m is not None and _m.width() == 200 and _m.height() == 140,
+       "放大镜 200×140 跟随光标", _m)
+    c2 = QPoint(ir.right() - 2, ir.bottom() - 2)
+    _m2 = ov2._mag_rect(c2)
+    ck(_m2 is not None and _m2.right() < ov2.width() and _m2.bottom() < ov2.height()
+       and _m2.right() < c2.x(),
+       "贴近右下角时放大镜自动避让（横向翻到光标左侧），不出屏", (c2, _m2))
+    ck(ov2._mag_rect(QPoint(ir.left() - 10, ir.top() - 10)) is None,
+       "光标不在画面上 → 不显示放大镜")
+    _ok_src = True
+    for pt in (QPoint(ir.left(), ir.top()), QPoint(ir.right(), ir.bottom()), c):
+        s = ov2._mag_src(pt)
+        if not (s.left() >= 0 and s.top() >= 0 and s.width() > 0 and s.height() > 0
+                and s.right() < ov2._pix.width() and s.bottom() < ov2._pix.height()):
+            _ok_src = False
+    ck(_ok_src, "放大镜取图恒在帧内（画面四角都不越界）")
+    ck(20 <= ov2._mag_src(c).width() <= 80,
+       "6 倍时取 20~80 源像素宽（刚好装下一块名字牌）", ov2._mag_src(c).width())
+    ov2.close()
+
+    # 校验规则一个字没改：纯色 / 超尺寸都必须在写盘前拦下
+    _p = w.template._path("nametag")
+    _before = os.path.getmtime(_p) if os.path.exists(_p) else 0
+    _n0 = len(w.log.toPlainText())
+    w.template._accept("nametag", _np.full((20, 20, 3), 128, _np.uint8))
+    ck("纯色" in w.log.toPlainText()[_n0:], "纯色块被挡（std<8）")
+    _n1 = len(w.log.toPlainText())
+    w.template._accept("nametag", _np.zeros((200, 500, 3), _np.uint8))
+    ck("太大" in w.log.toPlainText()[_n1:], "超尺寸被挡（别拿整屏当模板）")
+    _after = os.path.getmtime(_p) if os.path.exists(_p) else 0
+    ck(_before == _after, "被拦下的两次都没碰盘上模板", (_before, _after))
 
     print("\n窗口尺寸 / 首页地图实况")
     from ui.hud import WIN_W, WIN_H, WIN_MIN_W, WIN_MIN_H, MAP_H

@@ -131,6 +131,7 @@ class VisionEngine:
                     return False
                 pg = PlatformGraph(m, self.cfg)
                 wc = WorldCoord(m, self.cfg)
+                wc.log = self.log          # 偏移失配兜底要留一行现场
                 topo = TopologyGraph(pg, self.cfg) if self.need_topo else None
                 self.md, self.wc, self.pg, self.topo = m, wc, pg, topo
                 self.mapid = int(mid)
@@ -313,8 +314,9 @@ class VisionEngine:
                                 else None)
 
             # ---- 03 怪物：只扫本图会刷的怪种
-            # 地图没认出来（刚登录/刚切图）就没有名单可用，这一小段不扫怪，
-            # 等 OCR 认定后下一帧自动开始——比先扫全库再切换干净。
+            # 地图没认出来（刚登录/刚切图）就不扫，等 OCR 认定后下一帧自动开始。
+            # 这段空窗现在只有 ~1s（指纹判据修好后），不值得用全库去兜 ——
+            # 全库 120 只实测 587ms/次，每帧扫会把视觉线程拖死（用户 2026-12-02 定）。
             try:
                 if self.mapid is None:
                     pass
@@ -391,6 +393,8 @@ class CombatEngine:
         self._built = False
         self._started = False
         self.stops = None
+        # 暂停：tick() 直接不推进，状态机时间冻结，视觉线程照跑（还能看画面/对坐标）
+        self.paused = False
 
     # ------------------------------------------------------------------ 构建
     def _make_driver(self):
@@ -421,6 +425,8 @@ class CombatEngine:
         self.driver = self._make_driver()
         if self.driver is None:
             return False
+        if self.paused:                   # 先暂停后启动：闸门要跟着新 driver 一起落
+            self.driver.set_paused(True)
         v = VisionEngine(self.cfg, self.hw, self.mapid, driver=self.driver,
                          log=self.log, resolver=self.resolver)
         v.need_topo = True
@@ -460,6 +466,45 @@ class CombatEngine:
         return True
 
     # ------------------------------------------------------------------ 生命周期
+    def start_identify(self) -> bool:
+        """只起识别：建组件 + 起视觉线程，**不启 FSM、不按键**。
+
+        用户 2026-12-03：点「启动」先只把地图认出来，等他选好模式、点好平台/桩位
+        按「确定」才开始操作角色。识别阶段画面、读数、怪物框照常刷新 ——
+        GUI 的 `_poll_combat` 直接读 `vision.cache`，不依赖战斗线程。
+        """
+        if not self.build():
+            return False
+        return self.vision.start()
+
+    def begin(self, stops: Optional[list] = None, mode: Optional[str] = None,
+              anchor: Optional[dict] = None) -> bool:
+        """识别完成后真正开始动作：只启 FSM，不重启视觉、不重新认图。
+
+        地图没认出来（`vision.mapid is None`）直接返回 False —— 没图就没平台
+        可选，用户也点不出桩位，宁可不开始。**这里不等待**：GUI 点「确定」是在
+        主线程，阻塞等图会把界面冻住。
+        """
+        v = self.vision
+        if self.fsm is None or v is None:
+            return False
+        if self._started:
+            return self.replan(stops=stops, mode=mode, anchor=anchor)
+        if v.mapid is None:
+            self.log("[启] 地图还没认出来：先不开始动作")
+            return False
+        # build 那一拍还没认图，FSM 拿到的 topo 是 None；不补的话平台/全图模式
+        # 会退进 ATTACK_ONLY_WAIT，巡逻永远不启动（与 tick 里的回填同一件事，
+        # 但那次回填发生在第一拍，赶不上 `start` 里的状态选择）。
+        if v.topo is not None and self.fsm.topo is not v.topo:
+            self.fsm.set_topo(v.topo)
+        self.stops = list(stops) if stops else None
+        self.fsm.start(self.stops, mode=mode, anchor=anchor)
+        self._started = True
+        self.log("[启] 已接管动作：模式 %s%s" % (mode or self.fsm.mode,
+                                               " · 有桩位" if anchor else ""))
+        return True
+
     def start(self, stops: Optional[list] = None, wait: bool = True,
               mode: Optional[str] = None, anchor: Optional[dict] = None,
               plan_fn=None) -> bool:
@@ -499,6 +544,11 @@ class CombatEngine:
     def tick(self) -> None:
         if self.fsm is None:
             return
+        # 暂停就直接不推进：状态机内部全是 perf_counter() 算的截止时间，冻结期间
+        # 不 tick 等于时间没走。恢复后若这一步已超时，走已有的 RECOVER 重规划，
+        # 不再为此新增一套计时顺延逻辑。
+        if self.paused:
+            return
         # 拓扑是「认图之后」才建出来的，而 FSM 在 build() 那一拍拿到的是 None
         # （启动瞬间还没认图）。不回填的后果：platform_of / goto_platform /
         # 平台巡逻 / 脱困二级全部永久失效 —— 实测 2026-12-02 定点走不到桩位。
@@ -509,6 +559,18 @@ class CombatEngine:
                      % (len(v.topo.pg.platforms), len(v.topo.edges),
                         len(v.topo.pg.ladders)))
         self.fsm.tick()
+
+    def set_paused(self, paused: bool) -> bool:
+        """暂停 / 恢复动作输出。返回生效后的状态。
+
+        两层一起切：`self.paused` 冻结状态机，driver 的闸门兜住所有按键出口
+        （含 tick 之外的路径，例如以后加的测试按钮）。
+        """
+        self.paused = bool(paused)
+        d = self.driver
+        if d is not None and hasattr(d, "set_paused"):
+            d.set_paused(self.paused)
+        return self.paused
 
     def replan(self, stops: Optional[list] = None, mode: Optional[str] = None,
                anchor: Optional[dict] = None) -> bool:

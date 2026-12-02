@@ -37,11 +37,18 @@ from core.minimap import TrackerResult  # noqa: E402
 MAPID = 104040000
 FIX = os.path.join(ROOT, "data", "fixtures")
 
-# (文件名, 黄点归一化 x, 黄点归一化 y) —— 取自原截图跑 MinimapTracker 的输出
+# (文件名, 黄点归一化 x, 黄点归一化 y) —— 取自原截图跑 MinimapTracker 的输出。
+#
+# ny 已按 **118→114** 换算过一遍（2026-12-02）：这三张图录的时候小地图内框是
+# 144x118，现在抓屏 100% 缩放下 `find_box` 稳定给 144x114（画面亮度扫描实测
+# 内容区 y=72..184）。norm 的分母就是内框高，分母一变同一个人算出来的 y 就差
+# 40~50 世界px —— 差值全被 `dot_offset_world` 吃掉了，于是出现「三叉路要 56、
+# 这张图要 8」的假矛盾。换算方式：保持「黄点距内框顶部的像素行数」不变，
+# ny' = ny × 118/114。换算后三个点分别落在 P3(95) / P1(215) / P4(39) 上。
 CASES = [
-    ("mm_104040000_a.png", 0.7814, 0.6994),
-    ("mm_104040000_b.png", 0.6007, 0.7669),
-    ("mm_104040000_c.png", 0.7328, 0.6741),
+    ("mm_104040000_a.png", 0.7814, 0.72395),
+    ("mm_104040000_b.png", 0.6007, 0.79382),
+    ("mm_104040000_c.png", 0.7328, 0.69776),
 ]
 
 
@@ -114,6 +121,31 @@ def main() -> int:
            "%s 吸附残差在 stand_tol 内（%.0f）" % (name, stand_tol), wp.snap_dy)
         ck(x_min - 100 <= wp.x <= x_max + 100 and y_min - 100 <= wp.y <= y_max + 100,
            "%s 坐标落在本图 foothold 范围" % name, (wp.x, wp.y))
+
+    print("\n--- 2b. 黄点偏移失配时不许死锁（2026-12-02）---")
+    # 实机现场：dot_offset_world=56 是按 125% 缩放的旧图标出来的，换到 100% 后
+    # 真实偏移只有 8。56 让 y 超出 stand_tol(40) → 吸附永远失败 → 标定永远收不到
+    # 样本 → 偏移永远改不回来（死锁）。表现是日志刷「解不出当前平台」，从此不换层、
+    # 不爬绳。兜底：偏了就按「黄点≈脚底」再试，成功即把偏移归零重新标定。
+    img_b = read_bgr(os.path.join(FIX, CASES[1][0]))
+    if img_b is not None:
+        cfg_bad = dict(cfg)
+        cfg_bad["snap"] = dict(cfg.get("snap") or {})
+        cfg_bad["snap"]["dot_offset_world"] = 200.0     # 离谱到必然吸不上
+        wc_b = worldcoord.WorldCoord(md, cfg_bad)
+        logs = []
+        wc_b.log = logs.append
+        res_b = TrackerResult(is_detected=True,
+                              norm_pos=(CASES[1][1], CASES[1][2]),
+                              inner_box=(0, 0, 144, 114), timestamp=1.0)
+        wp_b = wc_b.solve(res_b, frame=img_b, now=1.0)
+        print("  偏移 200 时 snap=%s pid=%s bias→%.0f 日志=%s"
+              % (getattr(wp_b, "snap", None), getattr(wp_b, "platform_id", None),
+                 wc_b.bias_world, logs[:1]))
+        ck(wp_b is not None and wp_b.snap == "platform" and wp_b.platform_id is not None,
+           "偏移失配仍能吸附（不再死锁）", getattr(wp_b, "snap", None))
+        ck(abs(wc_b.bias_world) < 1.0, "偏移失配后归零、重新开始标定", wc_b.bias_world)
+        ck(bool(logs), "偏移失配时留一行日志（不许静默）", logs[:1])
 
     print("\n--- 3. 旧口径会偏出多少（说明它为什么必须删）---")
     img = read_bgr(os.path.join(FIX, CASES[0][0]))

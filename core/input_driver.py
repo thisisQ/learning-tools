@@ -104,6 +104,9 @@ class InputDriver:
         self.verified = False
         self._ser = None
         self._held: set = set()
+        # 暂停闸门（用户 2026-12-02：测试时别动我键盘）。置位后所有按键静默丢弃，
+        # 只有 RELEASE 放行 —— 否则暂停那一刻按住的键会一直卡在按下状态。
+        self.paused = False
         if self.port:
             self._open()
 
@@ -168,6 +171,8 @@ class InputDriver:
     def _send(self, line: str) -> bool:
         if not self._ser or not self.verified:
             return False
+        if self.paused and not line.startswith("RELEASE"):
+            return False
         try:
             self._ser.write((line + "\n").encode("utf-8"))
             self._ser.flush()
@@ -219,6 +224,19 @@ class InputDriver:
         except Exception:
             pass
         self._held.clear()
+
+    def set_paused(self, paused: bool) -> None:
+        """暂停 / 恢复按键输出（F10 热键）。
+
+        进入暂停先 `release_all()`：那一刻可能正按着方向键，光拦后续 `_send`
+        会让那个键永远停在按下状态，角色会一直往一个方向走。
+        """
+        paused = bool(paused)
+        if paused == self.paused:
+            return
+        self.paused = paused
+        if paused:
+            self.release_all()
 
     def stop_all(self) -> None:
         """急停：等价于 release_all，语义上给状态机用。"""
