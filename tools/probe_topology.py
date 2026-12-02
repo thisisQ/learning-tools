@@ -219,11 +219,14 @@ def selftest() -> int:
 
     # ---------------- 场景 G：JUMP_UP（04 §4.2 之外的补充边）
     print("\n[G] JUMP_UP 原地跳上头顶平台")
+    # 落差 70px：实测最大跳高 76~78（内存真值 9 次），原用例写 100px ——
+    # 那是按文档的 rise_max=115 假设出来的，真机跳不上去，config.json 已把
+    # rise_max 覆盖成 76，100px 的用例必须跟着改，否则测的是不存在的边。
     md7 = make_map([fh(1, -500, 400, 500, 400),
-                    fh(2, -300, 300, 100, 300)], [])
+                    fh(2, -300, 330, 100, 330)], [])
     pg7, tg7 = build(md7, cfg)
     g_bot = plat_by_y(pg7, 400)
-    g_top = plat_by_y(pg7, 300)
+    g_top = plat_by_y(pg7, 330)
     ju = has_action(tg7, g_bot.id, g_top.id, "JUMP_UP")
     ck(ju is not None, "头顶完全重叠的平台生成 JUMP_UP", ju)
     if ju:

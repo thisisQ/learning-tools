@@ -90,7 +90,7 @@ class TopologyGraph:
         self.c_down = {"overlap_trim": 15, "overlap_min": 20, "dy": [50, 600],
                        "cost_base": 1.0, "cost_dy": 400.0}
         self.c_down.update(ae.get("down") or {})
-        self.c_jump = {"flat_max": 180, "run_max": 280, "rise_max": 115, "fall_max": 400,
+        self.c_jump = {"run_max": 280, "rise_max": 115, "fall_max": 400,
                        "takeoff_right": [35, 10], "takeoff_left": [10, 35],
                        "land_inset": 20, "overlap_tol": 80,
                        "cost_base": 1.2, "cost_dist": 0.8, "cost_rise": 0.3}

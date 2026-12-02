@@ -366,7 +366,10 @@ DEFAULTS: dict = {
     },
     "action_edges": {
         "down": {"overlap_trim": 15, "overlap_min": 20, "dy": [50, 600], "cost_base": 1.0, "cost_dy": 400.0},
-        "jump": {"flat_max": 180, "run_max": 280, "rise_max": 115,
+        # rise_max 文档（04 §4.2）给 115，2026-12-02 用内存真值实测只有 76~78（9 次真跳）。
+        # 代码里留文档值当参照，config.json 覆盖成 76 —— 115 会连出「看着能跳其实上不去」的边。
+        # 注意别压到 62：P1(215)→P2(150) 落差 65px 实测能跳，压到 62 这条边会消失。
+        "jump": {"run_max": 280, "rise_max": 115,
                  "takeoff_right": [35, 10], "takeoff_left": [10, 35]},
         # bottom_tol 文档写 35，实测绳底端离地 42~95px（游戏里绳下端本来就悬空一段），
         # 35 只连上 6/44 把绳。放到 80 后 38/44 可用，剩下 6 把是真的悬空绳（顶或底没平台）。
