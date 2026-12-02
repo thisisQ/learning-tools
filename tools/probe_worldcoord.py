@@ -202,7 +202,19 @@ def main() -> int:
     print("  序列前 14：" + " ".join("%.0f" % v for v in xs[:14]))
     print("  回退 %d 次 / 单帧最大跳 %.1f / 一格 %.1f" % (len(backs), jumps, q_expect))
     ck(not backs, "匀速移动 40 帧零回退（不再「走一格退半格」）", backs)
-    ck(jumps <= q_expect, "单帧位移不超过一格（没有硬跳）", (jumps, q_expect))
+    # 容差 1e-6：correct() 删掉 EMA 后 x 直接等于量化观测，单帧位移恰好等于一格，
+    # 浮点乘除会给出 16.090277777778056 vs 16.09027777777778 这种 2.7e-13 的差。
+    ck(jumps <= q_expect + 1e-6, "单帧位移不超过一格（没有硬跳）", (jumps, q_expect))
+
+    # 删 EMA 的直接判据：小于跳变门限的观测也必须全额采纳（旧 0.3 权重只走 30%）
+    mm = worldcoord.HorizontalMotionModel(cfg)
+    mm.correct(1000.0, 0.0)
+    got = mm.correct(1011.0, 0.1)
+    ck(abs(got - 1011.0) < 1e-9,
+       "观测即坐标：correct 不再软拉齐（旧 EMA 会停在 1003.3）", got)
+    mm.vx = 120.0
+    mm.correct(1071.0, 0.2)      # 偏 60px > JUMP_RESET_PX(48)
+    ck(abs(mm.vx) < 1e-9, "跨多格跳变（>48px）清速度", mm.vx)
 
     # 真跳变（击退/坠落/传送）仍要重置，别把安全分支关掉
     if wc1.motion is not None:

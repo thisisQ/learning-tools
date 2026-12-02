@@ -168,8 +168,10 @@ DEFAULTS: dict = {
         "drag_accel": 900.0,
         # quantum 不在这里写死：运行时按**视口宽**覆盖（world_w / 视口像素），
         # 这张图 16.1、三叉路 9~11。见 worldcoord.solve()。
+        # 2026-12-02 起 quantum 只剩「量化步长」这一个含义：它不再当 correct() 的
+        # 软拉齐门限（那个 EMA 已删，实测 60s 里 0 次走进重置分支，只制造滞后）。
+        # 跳变清速度改用 motionmodel.JUMP_RESET_PX=48 的绝对门限。
         "quantum": 40.0,
-        "soft_weight": 0.30,         # 量化误差内观测占比（文档 0.3×raw + 0.7×pred）
         # 开：模型的价值在于「按键推力积分」填补两次观测之间的空档（01 §7.1）。
         # 推力由 MotionController.dir_hook 每帧喂 set_direction()，probe_combat 里
         # 已接到 wc.motion。关掉的话 solve 里只剩 raw 量化台阶（1 格 16px），

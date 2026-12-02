@@ -11,13 +11,14 @@
 
 为什么必须分「静止帧 / 运动帧」两段统计
 ----------------------------------------
-视觉的世界坐标天生滞后：它算的是**抓到的那一帧**的位置，内存读的是**此刻**。
-走动时两者差几十毫秒的位移。若把运动帧混进误差统计，测出来的"误差"主要是滞后，
-据此调参数会一路朝错误方向调（比如把 quantum 越调越小去"追"滞后）。
+静止帧测的是**精度**：视觉准不准、与真值差几个像素。
+运动帧只有误差均值和极差，**不算滞后** —— 滞后交给 tools/probe_lag.py。
 
-所以：
-    静止帧 → 精度（视觉准不准，与真值差几个像素）
-    运动帧 → 滞后（视觉落后多少毫秒）
+2026-12-02 的教训：这个工具原来按「拿视觉值在内存历史里反向找时刻」估滞后，
+报出 86ms/116ms/P95 283ms，全是假的。因为 `视觉−真值` 里含一个随位置变化的
+量化残差（19 个静止点内部 sd=0.000，点间从 -14.61 摆到 +1.16，跨度一整格），
+最小二乘会把它整块折算成时延。去掉 offset 后实测真滞后 ≤3ms，可视为零。
+所以这里**不再报滞后**，要走时延请用 probe_lag.py 的去偏移模式。
 
 静止的判定不看视觉、只看内存：内存坐标在 STILL_WIN 内一个数都没变才算站定。
 0.3s 是按走速 60~92px/s 倒推的 —— 站着不动绝不可能产生 18px 以上的位移却读成同一个值。
@@ -40,8 +41,6 @@ LOGS = os.path.join(ROOT, "logs")
 
 # 静止判定时间窗（秒）。见文件头说明。
 STILL_WIN = 0.30
-# 内存历史保留时长（秒），只给滞后估算用
-HIST_SEC = 2.0
 # 一格世界坐标 = 16px（mapfinger/motion 的 quantum 量级），误差判据用它
 TILE = 16.0
 
@@ -86,11 +85,13 @@ def summarize(rows):
         # 直接看 dx_bias 与 mean|dx| 相等就能判（零方差时两者数值相同）。
         # d_max 留着 —— 走动/被撞时它是唯一能看出离群点的量。
 
-    lags = [r["lag_ms"] for r in move if r.get("lag_ms") is not None]
-    if lags:
-        out["move"] = len(move)
-        out["lag_med"] = _pct(lags, 0.50)
-        out["lag_p95"] = _pct(lags, 0.95)
+    # 运动段不给「滞后」—— 理由见文件头。只报误差水平，且明说是「含量化残差的
+    # 混合量」，不能反推时延（曾经反推过，报出 86ms，真值 3ms）。
+    if move:
+        md = [r["dx"] for r in move]
+        out["move_dx_bias"] = sum(md) / len(md)
+        out["move_dx_abs"] = sum(abs(v) for v in md) / len(md)
+        out["move_d_max"] = max(r["d"] for r in move)
 
     maps = [r.get("vmap") for r in rows if r.get("vmap")]
     if maps:
@@ -128,21 +129,25 @@ def fmt_report(st, secs):
                    if st["d_p95"] <= TILE else
                    "超标：P95 %.1f > 一格（%.0fpx），换算链路要查" % (st["d_p95"], TILE))
         L.append("   => " + verdict)
-        # 常数偏移是最值钱的发现：说明换算里有个固定 offset，一次就能修掉
-        if abs(st["dx_bias"]) > 8 or abs(st["dy_bias"]) > 8:
-            L.append("   !! 存在系统性偏移 dx=%+.1f dy=%+.1f —— 这不是抖动，"
-                     "是世界坐标换算漏了个常量" % (st["dx_bias"], st["dy_bias"]))
+        L.append("   口径：dy 是「黄点」口径（WorldPos 定义），脚底 = 视觉 y + bias_world；")
+        L.append("         dx 是量化残差，同一站位是定值、换站位就变，不可补偿")
+        # 旧代码在这里报「存在系统性偏移，换算漏了个常量」—— 那条是错的。
+        # 2026-12-02 实测 19 个静止点：每点内部 sd=0.000，点间从 -14.61 摆到 +1.16
+        # （跨度一整格）。dx 不能补，能补的只有 dy 的黄点 bias。
+        if abs(st["dy_bias"]) > TILE:
+            L.append("   !! dy=%+.1f 超过一格，先确认 bias_world 是否取错"
+                     % st["dy_bias"])
 
     L.append("")
-    if not st.get("lag_med"):
-        L.append("-- 运动滞后：没有样本 --")
+    if "move_dx_bias" not in st:
+        L.append("-- 运动段：没有样本 --")
         L.append("   走动时视觉坐标会短暂不可用，或全程没动过。")
     else:
-        L.append("-- 运动滞后（%d 帧）--" % st["move"])
-        L.append("   中位 %.0fms   P95 %.0fms" % (st["lag_med"], st["lag_p95"]))
-        L.append("   => 视觉大约落后 %.0f 个 30fps 帧"
-                 % (st["lag_med"] / 33.3))
-        L.append("   注：粗估（拿视觉值在内存历史里反向找时刻），只用来判断量级。")
+        L.append("-- 运动段（%d 帧，含撞开/爬绳）--" % st["move"])
+        L.append("   dx 均值 %+.2f   离散 %.2f   距离最大 %.2f"
+                 % (st["move_dx_bias"], st["move_dx_abs"], st["move_d_max"]))
+        L.append("   注：这里不报滞后。走动时 dx 混了量化残差，反推时延会虚高")
+        L.append("       （曾报 86ms，真值 ≤3ms）。要时延用 tools/probe_lag.py。")
     L.append("")
     return "\n".join(L)
 
@@ -164,10 +169,10 @@ def selftest():
     rows = []
     for i in range(100):
         rows.append({"t": i * 0.03, "vx": 100.0, "vy": 50.0, "mx": 100.0, "my": 50.0,
-                     "dx": 0.0, "dy": 0.0, "d": 0.0, "still": True, "lag_ms": None})
+                     "dx": 0.0, "dy": 0.0, "d": 0.0, "still": True})
     for i in range(50):
         rows.append({"t": 3 + i * 0.03, "vx": 120.0, "vy": 50.0, "mx": 126.0, "my": 50.0,
-                     "dx": -6.0, "dy": 0.0, "d": 6.0, "still": False, "lag_ms": 45.0})
+                     "dx": -6.0, "dy": 0.0, "d": 6.0, "still": False})
     st = summarize(rows)
     ck(st["frames"] == 150, "帧数", st["frames"])
     ck(st["still"] == 100, "静止帧数", st["still"])
@@ -175,7 +180,8 @@ def selftest():
     ck(abs(st["d_mean"]) < 1e-6, "零误差帧均值 0", st["d_mean"])
     ck(abs(st["dx_bias"]) < 1e-6, "零误差帧偏移 0", st["dx_bias"])
     ck(st["d_max"] == 0.0, "零误差帧最大值 0", st["d_max"])
-    ck(st["lag_med"] == 45.0, "滞后中位数", st["lag_med"])
+    ck(abs(st["move_dx_bias"] + 6.0) < 1e-6, "运动段 dx 均值", st["move_dx_bias"])
+    ck("lag_med" not in st, "不再产出 lag_med（滞后交给 probe_lag）", st.get("lag_med"))
     ck(abs(st["hit_rate"] - 1.0) < 1e-9, "命中率 100%", st["hit_rate"])
 
     # 系统性偏移：全部 +10
@@ -190,7 +196,7 @@ def selftest():
 
     # 缺坐标
     rows2 = [{"t": 0.0, "vx": None, "vy": None, "mx": 1, "my": 2,
-              "dx": None, "dy": None, "d": None, "still": True, "lag_ms": None}
+              "dx": None, "dy": None, "d": None, "still": True}
              for _ in range(10)]
     st = summarize(rows2)
     ck(st["miss"] == 10 and st["with_pos"] == 0, "全缺坐标", (st["miss"], st["with_pos"]))
@@ -205,7 +211,11 @@ def selftest():
     # 报告不能崩
     txt = fmt_report(summarize(rows), 9.0)
     ck("对账结果" in txt, "报告能生成")
-    ck("系统性偏移" in txt, "常数偏移会报警")
+    ck("量化残差" in txt, "dx 口径说明在报告里")
+    ck("不报滞后" in txt, "运动段不再报滞后")
+    # dy 超过一格才报警（黄点口径的 8px bias 属正常，不该刷警告）
+    rows3 = [dict(r, dy=-20.0, d=22.0) for r in rows]
+    ck("dy=" in fmt_report(summarize(rows3), 9.0), "dy 超一格会报警")
 
     print("\n 自测 %d/%d 通过" % (n - bad, n))
     return 0 if bad == 0 else 1
@@ -305,22 +315,10 @@ def run(a):
             still = False
             if mx is not None:
                 hist.append((t, mx, my))
-                while hist and t - hist[0][0] > HIST_SEC:
+                while hist and t - hist[0][0] > STILL_WIN:
                     hist.popleft()
-                win = [h for h in hist if t - h[0] <= STILL_WIN]
-                still = (len(win) >= 4
-                         and all(h[1] == mx and h[2] == my for h in win))
-
-            # 滞后粗估：向右走时视觉值应落在内存历史的较早时刻
-            lag = None
-            if (not still) and vx is not None and len(hist) >= 4:
-                found = None
-                for (tm, hx, hy) in hist:
-                    if abs(hx - vx) <= 2.0:
-                        found = tm
-                        break
-                if found is not None and (t - found) * 1000.0 <= 500.0:
-                    lag = (t - found) * 1000.0
+                still = (len(hist) >= 4
+                         and all(h[1] == mx and h[2] == my for h in hist))
 
             row = {"t": round(t, 3), "vx": vx, "vy": vy, "mx": mx, "my": my,
                    "still": bool(still), "vmap": vis.mapid}
@@ -341,7 +339,6 @@ def run(a):
                 row["d"] = round((ddx * ddx + ddy * ddy) ** 0.5, 2)
             else:
                 row["dx"] = row["dy"] = row["d"] = None
-            row["lag_ms"] = None if lag is None else round(lag, 1)
             rows.append(row)
 
             if vis.mapid != last_map:
