@@ -64,12 +64,22 @@ def list_ports() -> List[Tuple[str, str]]:
 
 
 def probe(port: str, timeout: float = 2.0) -> bool:
+    """端口上是不是我们的 Pico（握手 ID:SingleAutoPico）。
+
+    2026-12-02 实测：同一块 RP2040 会枚举出**两个** COM（MI_00 / MI_02），
+    固件只在 MI_02 上应答。对 MI_00 写 ID 后原来的 `s.flush()` 会**永久阻塞**
+    —— flush 等的是「数据发完」，那是 C 层行为，pyserial 的 timeout 只
+    管 read，管不了它。表现就是 auto_detect() 遍历到那个死接口后整个进程
+    卡死（实测 >15s 不返回，HUD 建按键驱动也走这条路）。
+    所以：**不 flush**（3 个字节紧跟着就是 readline），并给 write 加
+    write_timeout —— 写不进去直接抛 SerialTimeoutException，走 except。
+    """
     try:
         import serial
-        with serial.Serial(port, baudrate=115200, timeout=timeout) as s:
+        with serial.Serial(port, baudrate=115200, timeout=timeout,
+                           write_timeout=timeout) as s:
             s.reset_input_buffer()
             s.write(b"ID\n")
-            s.flush()
             end = time.time() + timeout
             while time.time() < end:
                 line = s.readline().decode("utf-8", "ignore").strip()
