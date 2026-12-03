@@ -234,6 +234,24 @@ def selftest() -> int:
          "驱动默认值与配置生效值一致",
          "driver=%s / cfg=%s" % (ID.InputDriver.__init__.__defaults__[3], eff))
 
+    # ---- 7. 指针加速开关（只读，不动系统）----
+    print("\n[7] 指针加速开关")
+    cur = ID.get_mouse_accel()
+    _chk(isinstance(cur, tuple) and len(cur) == 3,
+         "读到当前指针加速设置", "speed/th1/th2 = %s" % (cur,))
+    _chk(callable(ID.disable_mouse_accel) and callable(ID.restore_mouse_accel),
+         "disable / restore 两个入口存在", "")
+    bak = os.path.exists(ID._ACCEL_BAK)
+    _chk(not bak or cur == (0, 0, 0),
+         "有备份文件时当前必须是已关状态（否则说明状态错位）",
+         "备份=%s 当前=%s" % (bak, cur))
+    print("   当前: %s"
+          % ("已关（线性，MM 2px 也能响应）" if cur == (0, 0, 0) else "开着（连上 Pico 时自动关）"))
+    print("   备份文件 %s %s"
+          % (ID._ACCEL_BAK.replace(os.path.dirname(os.path.dirname(
+              os.path.abspath(__file__))), "<root>"),
+             "存在（上次未还原，下次连上会按它还原）" if bak else "不存在，状态干净"))
+
     print("\n" + "-" * 72)
     print("离线自检 %d 通过 / %d 失败" % (_n_pass, _n_fail))
     print("-" * 72)
@@ -297,7 +315,8 @@ def raw(go: bool) -> int:
         dx = p1[0] - p0[0]
         _chk(dx > 0, "发 MM 40 0 后光标右移", "%s -> %s (Δx=%d)" % (p0, p1, dx))
         return_ratio = dx / 40.0
-        print("   实际/指令 = %.2f  (>1.2 或 <0.8 说明指针加速生效)" % return_ratio)
+        print("   实际/指令 = %.2f  (加速已由 InputDriver 关闭，应≈1.00；"
+              "偏离说明关闭失败或报文被合并)" % return_ratio)
 
         # ---- 2 丢步 ----
         print("\n[2] 丢步：背靠背 MM 127 0 ×10")
@@ -330,12 +349,13 @@ def raw(go: bool) -> int:
             time.sleep(0.05)            # 慢组：50ms 间隔
         time.sleep(0.10)
         slow = ID.cursor_pos()[0] - p0[0]
-        diff = abs(fast - slow) / max(1, max(fast, slow))
+        diff = abs(fast - slow) / max(1, max(abs(fast), abs(slow)))
         if diff < 0.06:
-            verdict = "系统光标位移与发送速度无关 → 指针加速**不作用于**这条通道"
+            verdict = ("快慢一致 → 位移与发送速度无关。**InputDriver 连上时已经把"
+                       "「提高指针精确度」关掉了**，这就是预期结果")
         else:
-            verdict = ("系统光标位移随速度变化（快 %d / 慢 %d）→ 指针加速生效，"
-                       "LUT 会漂" % (fast, slow))
+            verdict = ("快慢不一致（快 %d / 慢 %d）→ 指针加速没关掉，"
+                       "检查 disable_mouse_accel()" % (fast, slow))
         print("   快组 %d px / 慢组 %d px，差 %.1f%%" % (fast, slow, diff * 100))
         print("   结论: %s" % verdict)
         print("   注意: 这只说明**系统光标**。游戏读 Raw Input 时准星不受加速影响，")
