@@ -1,0 +1,28 @@
+{
+ "source": "tools/lie_ref/滑鼠001.html",
+ "source_sha1": "c6a7971355e649bd6975b5e11b9f5f916edf7e37",
+ "source_bytes": 4909586,
+ "canvas": [
+  750,
+  500
+ ],
+ "stone_tile": [
+  90,
+  60
+ ],
+ "frag_chars": 662481,
+ "vert_chars": 340,
+ "cb_slots": {
+  "15": "时间: (t/20, t, 2t, 3t) —— 背景是四个时间尺度的叠加，所以没有整周期",
+  "130": "目标中心: ((x-375)/500, (y-250)/500, 5, 5)  ← 真值就在这",
+  "131": "白光: (1, 1, 1, opacity)，opacity = 1-(counter-150)/20",
+  "132": "部件启用位: [3,0,2,1].slice(0, flags) 置 1",
+  "133": "(2, field1c, rand(-.675,.675), rand(-.45,.45))",
+  "134": "(rand(-.675,.675), rand(-.45,.45), rand(0,2pi), rand(0,2pi))",
+  "135": "(shapeId, noise, scale, 0)",
+  "136": "(counter-150, 0, 0, parts[0])",
+  "137": "(parts[1], parts[2], parts[3], scales[0])",
+  "138": "(scales[1], scales[2], scales[3], 0)",
+  "141": "(750, 500, 0, 0) —— 画布尺寸"
+ }
+}
