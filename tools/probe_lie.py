@@ -4,13 +4,15 @@
 
     --selftest          纯离线自检（模板、常量、录屏一帧定位、折射定位纯函数）
     --video <mp4>       拿录屏跑阶段时间线，验收 S1 的判据
-    --grab <秒>         实时抓屏存无损 PNG（S2 取样用，不控鼠不按键）
+    --grab <秒>         等弹窗出现后实时抓屏 <秒> 秒存无损帧（不控鼠不按键）
     --loopdiff [DIR]    对已存的抓屏目录跑"过零帧对 -> 残差块"，找隐身段的目标
     --live              实时跑阶段机，只打日志
 
 `--grab` 存在的理由：录屏是 H.264，`refract_scale=2.0` 的水波折射 + 压缩噪声让
 相邻帧结构相关性只有 0.75（+5 帧掉到 0.16），任何形状类判据都被淹没。BitBlt
 实时抓屏是无损的，是唯一能验证“真图形在自转”的数据源。
+
+`--grab` 现在是**先等弹窗再计时**（早期版本启动即倒计时，跟起局时机错开就白跑）。
 
 `--loopdiff` 存在的理由：追踪段的真身是**纯折射体**（只扭曲底图、不改亮度），
 所有基于绝对像素的判据都失效。但背景是正弦摆动（周期 103 帧），总有"净位移≈0"
@@ -21,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import sys
 import time
@@ -56,6 +59,16 @@ def _summary(title):
     print("%s  %d 通过 / %d 失败" % (title, _n_pass, _n_fail))
     print("-" * 72)
     return 0 if _n_fail == 0 else 1
+
+
+def _window_class(hwnd: int) -> str:
+    """窗口类名。游戏主窗口是 MapleStoryClass，标题含关键字的资源管理器是 CabinetWClass。"""
+    try:
+        buf = ctypes.create_unicode_buffer(128)
+        ctypes.windll.user32.GetClassNameW(int(hwnd), buf, 128)
+        return buf.value
+    except Exception:
+        return ""
 
 
 # ---------------------------------------------------------------- 自检
@@ -256,13 +269,22 @@ def video(path: str, step: float = 0.25) -> int:
 
 
 # ---------------------------------------------------------------- 实时取样
-def grab(seconds: float, fps: float = 20.0) -> int:
-    """实时抓屏存无损 PNG。给 S2 做判据用，不控鼠、不发按键。
+def grab(seconds: float, fps: float = 20.0, wait: float = 180.0, fmt: str = "auto") -> int:
+    """实时抓屏存无损帧。给 S2 做判据用，不控鼠、不发按键。
 
-    存成 PNG 而不是 mp4 是刻意的：mp4 的压缩噪声会把 1~2° 的自旋抹平，
-    而“真图形自旋、干扰图形不转”正是唯一可靠的判真判据。
+    **先等弹窗出现再生效**：轮询按 20Hz 走，`chrome` 一命中就立刻把**那第一帧**
+    存成 `g0000.png`，然后才开始计 `seconds` 秒。这样起局时机随便，
+    30 秒足够把倒计时 3s + 追踪 18s + 结果 1s 完整收进来，不用再对口号。
+
+    格式按帧率选：**≥40fps 用 BMP**（1.9ms/帧），否则 PNG。
+    PNG 编码器太慢（750x500 实测 level1 23ms、level3 40ms），60fps 的预算是 16.7ms，
+    同步写 PNG 一定拖垮帧率；BMP 不压缩，1.1MB/帧、1.9ms。
+
+    注意抓屏本身的地板：全屏 2560x1440 要 33.6ms，裁到窗口后 **16.5ms**
+    （750x500 / 768x600 / 1372x797 三档完全一样 —— 那是桌面合成的 vsync 地板，
+    不是像素数），所以 60fps 是理论上限，实际吞吐 = 16.5ms + 定位 + 写盘。
     """
-    from core.window import find_by_keyword
+    from core.window import find_by_keyword, window_rect
     from core.capture import ScreenCapture
 
     kw = (lie.config.get().get("window") or {}).get("title_keyword") or "北斗"
@@ -270,58 +292,115 @@ def grab(seconds: float, fps: float = 20.0) -> int:
     if not hwnd:
         print("%s 找不到窗口「%s」。先开游戏再跑这条。" % (_FAIL, kw))
         return 1
-    print("窗口「%s」 hwnd=%d" % (kw, hwnd))
+    wr = window_rect(hwnd)
+    cls = _window_class(hwnd)
+    print("窗口「%s」 hwnd=%d class=%s%s"
+          % (kw, hwnd, cls, ("  %dx%d @(%d,%d)" % (wr[2], wr[3], wr[0], wr[1])) if wr else ""))
+    if cls and cls != "MapleStoryClass":
+        # 标题含「冒险岛」的资源管理器窗口会顶掉游戏窗口（CabinetWClass），
+        # 这时候裁剪区就是第二块屏上的一个文件夹，永远等不到弹窗。
+        print("%s 窗口类不是 MapleStoryClass —— 可能找错了（资源管理器标题也含关键字）。"
+              % _WARN)
 
-    cap = ScreenCapture(fullscreen=True)
+    # 裁到游戏窗口：全屏是 33.6ms，裁完 16.5ms，白赚一倍
+    cap = ScreenCapture(fullscreen=True, crop=wr) if wr else ScreenCapture(fullscreen=True)
     loc = lie.ArenaLocator(log=lambda m: print("   " + m))
     if not loc.usable:
         print("%s 模板不可用，无法定位石盘" % _FAIL)
         cap.close()
         return 1
 
+    ext = "bmp" if (fmt == "bmp" or (fmt == "auto" and fps >= 40)) else "png"
+    params = [] if ext == "bmp" else [cv2.IMWRITE_PNG_COMPRESSION, 1]
+    est_mb = (1.10 if ext == "bmp" else 0.55) * seconds * fps / 1024.0
+
     out = os.path.join(ROOT, "logs", "lie_grab")
     os.makedirs(out, exist_ok=True)
     for old in os.listdir(out):
-        if old.endswith(".png"):
+        if old.endswith((".png", ".bmp")):
             os.remove(os.path.join(out, old))
 
-    print("抓 %0.1fs @ %.0ffps，存到 logs/lie_grab/  ……长时间不动鼠标键盘" % (seconds, fps))
-    interval = 1.0 / max(1.0, fps)
-    n = 0
-    saved = 0
-    last_hit = None
-    t0 = time.perf_counter()
+    print("等待弹窗出现（最多 %.0fs，20Hz 轮询）……现在可以起局" % wait)
+    tw = time.perf_counter()
+    polls = 0
+    hit = None
+    first = None
     while True:
-        el = time.perf_counter() - t0
-        if el > seconds:
-            break
+        if time.perf_counter() - tw > wait:
+            print("\n%s 等满 %.0fs 没等到弹窗，退出。" % (_FAIL, wait))
+            cap.close()
+            return 1
         f = cap.grab()
         if f is None:
             time.sleep(0.02)
             continue
-        n += 1
+        polls += 1
         hit = loc.locate(f)
         if hit is not None and hit.score >= lie.CHROME_HIT:
-            last_hit = hit
-            x, y, w, h = hit.arena()
-            sub = f[y:y + h, x:x + w]
-            cv2.imwrite(os.path.join(out, "g%04d.png" % saved), sub)
-            saved += 1
-        if n % 20 == 0:
-            print("   %.1f/%0.1fs  抓到 %d 帧  弹窗%s"
-                  % (el, seconds, saved, ("score=%.2f" % last_hit.score) if last_hit else "未出现"))
-        time.sleep(max(0.0, interval - (time.perf_counter() - t0 - el)))
+            # 弹窗淡入那几帧 chrome 分只有 0.6x，位置会偏 2~11px。
+            # 丢掉这次粗锁定强制全屏重搜一次，保证 g0000 与后续帧同一几何
+            # （否则 --ref 0 时几何对不上，残差里会多出一道边框伪影）。
+            loc._last = None
+            hit = loc.locate(f)
+            if hit is None or hit.score < lie.CHROME_HIT:
+                continue
+            first = f
+            break
+        if polls % 40 == 0:
+            print("   等待中 %4.1fs   chrome=%s"
+                  % (time.perf_counter() - tw,
+                     ("%.2f" % hit.score) if hit else "未命中"))
+        time.sleep(0.05)
+
+    # **命中第一帧立刻落盘**，别等进循环（否则开局第 1 帧白光就漏了）
+    saved = 0
+    x, y, w, h = hit.arena()
+    cv2.imwrite(os.path.join(out, "g%04d.%s" % (saved, ext)), first[y:y + h, x:x + w], params)
+    saved += 1
+    print("弹窗出现（chrome=%.2f @%d,%d），开始计 %.0fs，%s/帧 -> logs/lie_grab/"
+          % (hit.score, hit.chrome_x, hit.chrome_y, seconds, ext.upper()))
+
+    t0 = time.perf_counter()
+    interval = 1.0 / max(1.0, fps)
+    next_t = time.perf_counter()
+    n = 0
+    t_report = t0
+    while True:
+        el = time.perf_counter() - t0
+        if el >= seconds:
+            break
+        f = cap.grab()
+        if f is not None:
+            n += 1
+            hh = loc.locate(f)
+            if hh is not None and hh.score >= lie.CHROME_HIT:
+                ax, ay, aw, ah = hh.arena()
+                cv2.imwrite(os.path.join(out, "g%04d.%s" % (saved, ext)),
+                            f[ay:ay + ah, ax:ax + aw], params)
+                saved += 1
+        now = time.perf_counter()
+        if now - t_report >= 1.0:
+            print("   %4.1f/%.0fs  存 %d 张  实得 %.0f fps"
+                  % (now - t0, seconds, saved, n / max(0.01, now - t0)))
+            t_report = now
+        next_t += interval
+        d = next_t - time.perf_counter()
+        if d > 0:
+            time.sleep(d)
+        else:
+            next_t = time.perf_counter()     # 落后了就别追，直接从当下重新排
 
     cap.close()
-    print("\n共 %.1fs，抓 %d 帧，存 %d 张 750x500 无损 PNG"
-          % (time.perf_counter() - t0, n, saved))
+    el = time.perf_counter() - t0
+    print("\n共 %.1fs，抓 %d 帧，存 %d 张 750x500 无损 %s（实得 %.1f fps，约 %.2f GB）"
+          % (el, n, saved, ext.upper(), saved / max(0.01, el),
+             saved * (1.10 if ext == "bmp" else 0.55) / 1024.0))
     if saved == 0:
-        print("%s 一张都没存到 —— 弹窗没出现过，或者窗口不是当前前台/被遮挡。" % _FAIL)
-        print("   核查：游戏是否在前台、分辨率是否与模板同尺（768x600 chrome）。")
+        print("%s 一张都没存到 —— 弹窗开了但马上关了，或者模板与画面不同尺。" % _FAIL)
         return 1
 
-    _chk(saved >= 20, "有效帧 ≥20 张", "%d 张" % saved)
-    print("\n下一步：把 logs/lie_grab/ 交回来，我算时域统计判“真图形是否在自转”。")
+    _chk(saved >= max(20, fps * 5), "有效帧 ≥5 秒的量", "%d 张" % saved)
+    print("\n下一步：python tools/probe_lie.py --loopdiff --span 0 --top 5")
     return _summary("实时取样")
 
 
@@ -336,7 +415,7 @@ def loopdiff(directory: str, ref: int = 0, span: int = 120,
     if not os.path.isdir(directory):
         print("%s 目录不存在: %s" % (_FAIL, directory))
         return 1
-    files = sorted(f for f in os.listdir(directory) if f.lower().endswith(".png"))
+    files = sorted(f for f in os.listdir(directory) if f.lower().endswith((".png", ".bmp")))
     if len(files) < 2:
         print("%s 目录里 PNG 不足: %d 张" % (_FAIL, len(files)))
         return 1
@@ -462,8 +541,11 @@ def main() -> int:
     ap.add_argument("--selftest", action="store_true", help="纯离线自检（默认）")
     ap.add_argument("--video", metavar="MP4", help="跑录屏的阶段时间线")
     ap.add_argument("--step", type=float, default=0.25, help="录屏采样步长（秒）")
-    ap.add_argument("--grab", type=float, metavar="SEC", help="实时抓屏 SEC 秒存无损 PNG")
+    ap.add_argument("--grab", type=float, metavar="SEC", help="实时抓屏 SEC 秒存无损帧（先等弹窗）")
     ap.add_argument("--fps", type=float, default=20.0, help="抓屏频率")
+    ap.add_argument("--wait", type=float, default=180.0, help="--grab 等弹窗的最长秒数")
+    ap.add_argument("--fmt", choices=("auto", "png", "bmp"), default="auto",
+                    help="--grab 存盘格式，auto = fps≥40 用 bmp（png 编码太慢，拖垮帧率）")
     ap.add_argument("--loopdiff", nargs="?", const="", metavar="DIR",
                     help="对已存抓屏目录找过零帧对（默认 logs/lie_grab）")
     ap.add_argument("--ref", type=int, default=0, help="--loopdiff 参考帧序号")
@@ -478,10 +560,14 @@ def main() -> int:
     ap.add_argument("--live", nargs="?", const=0.0, type=float, metavar="SEC",
                     help="实时阶段机（SEC 秒后自动停，不给则一直跑）")
     a = ap.parse_args()
+    # `config.get()` 不会自己读盘（只有 `load()` 之后才是 config.json 的值），
+    # 探针以前没调，拿到的一直是 DEFAULTS —— title_keyword 是写死的「冒险岛」，
+    # 于是 find_by_keyword 命中了「冒险岛资源」那个资源管理器窗口。
+    lie.config.load()
     if a.video:
         return video(a.video, a.step)
     if a.grab:
-        return grab(a.grab, a.fps)
+        return grab(a.grab, a.fps, a.wait, a.fmt)
     if a.loopdiff is not None:
         d = a.loopdiff or os.path.join(ROOT, "logs", "lie_grab")
         return loopdiff(d, a.ref, a.span, a.resp, a.shift, a.top, not a.no_save)
