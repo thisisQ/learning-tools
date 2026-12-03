@@ -276,14 +276,23 @@ class PlatformPatrolFSM:
         return self.phase
 
     def _verify(self, ws: WorldState) -> PatrolPhase:
-        """等 0.2~0.4s 重读平台，确认落点对不对。"""
+        """确认落点平台对不对。
+
+        **先立刻判一次**（2026-12-03）：爬绳/跳跃动作自己已经等过落定并验收过，
+        原来这里还无条件 `sleep(0.2~0.4s)` 才读平台，白等一段。现在拿当前这拍快照
+        直接判，落点已经对就直接过；只有判不出来（平台没识别 / 还不是目标台）才
+        给 0.2~0.4s 让落地落稳，再重读一次。
+        """
         e = self._last_edge
         if e is None:
             self.phase = PatrolPhase.OBSERVE
             return self.phase
-        time.sleep(random.uniform(*self.verify_sec))
-        ws2 = self.owner.snapshot() if self.owner.snapshot else None
-        pid = self.owner.platform_of(ws2) if ws2 is not None else None
+        pid = self.owner.platform_of(ws) if ws is not None else None
+        if pid != e.to_id:
+            # 落点还没确认：给落地 0.2~0.4s 再重读一次
+            time.sleep(random.uniform(*self.verify_sec))
+            ws2 = self.owner.snapshot() if self.owner.snapshot else None
+            pid = self.owner.platform_of(ws2) if ws2 is not None else None
         if pid is not None:
             if pid == e.to_id:
                 self.cur = pid

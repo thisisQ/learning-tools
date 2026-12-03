@@ -390,11 +390,17 @@ class VisionEngine:
                     if _st and (t - getattr(self, "_pool_log_at", 0.0)) >= 0.5:
                         self._pool_log_at = t
                         self.log("[锁] 池%d 盒%d 转身%d 同层框外%d 切%d 陈旧%d "
-                                 "dy最小%s → 选%d%s" % (
+                                 "dy最小%s → 选%d%s%s" % (
                                      _st["pool"], _st["box"], _st["turn"],
                                      _st["far_same"], _st["far_cut"], _st["stale"],
                                      "-" if _st["dy_min"] is None
                                      else "%.0f" % _st["dy_min"], _st["got"],
+                                     # 选中那只的距离 + 在左/右侧：核对「够不够近、
+                                     # 有没有明明更近却先去追面朝方向那只」（2026-12-03）
+                                     "" if _st.get("pick_d") is None else
+                                     "(近%.0f 在%s)" % (
+                                         _st["pick_d"],
+                                         "右" if _st.get("pick_side") == "right" else "左"),
                                      " 持锁" if _st.get("hold")
                                      else (" 解锁" if _st.get("drop") else "")))
             except Exception as e:

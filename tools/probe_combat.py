@@ -411,6 +411,21 @@ def _test_climb(ck: Check) -> None:
     ck("up" not in d.held, "抓绳失败后 Up 已松开", d.held)
     p.climb_enabled = True
 
+    # 单边判据（2026-12-03）：高层平台视觉 Y 有**负向死区**（实测 P12 差 -22、
+    # P18 差 -31）。原来写 abs(y-target)<=tol，abs 恒 > 12 → 提前退出条件永远为假，
+    # 「保持 up 0.45s」+「松手落定 0.45s」两段各死等满，爬一次绳白站 0.9s。
+    # 现在只防「人挂在台面下面」（y 比台面大），y 比台面小多少都算站上去了。
+    m3 = MotionController(FakeDriver(), make_cfg())
+    _t0 = time.perf_counter()
+    m3._wait_on_floor(lambda: 178.0, 200.0, 0.45, 12.0)   # 台面 200，视觉高 22
+    _dt = time.perf_counter() - _t0
+    ck(_dt < 0.25, "y 比台面高 22px（负向死区）→ 站稳就提前退出，不死等 0.45s",
+       round(_dt, 3))
+    _t0 = time.perf_counter()
+    m3._wait_on_floor(lambda: 240.0, 200.0, 0.20, 12.0)   # 挂在台面下 40px
+    _dt2 = time.perf_counter() - _t0
+    ck(_dt2 >= 0.18, "y 比台面低 40px（真挂在台面下）→ 照样等满，不误判站上去",
+       round(_dt2, 3))
     # 重试机制本身还在（默认 grab_retry=0 已关，因为原地重试位置/时机全一样、
     # 实测等于同一个坑跳两遍）。这里显式开 1，只为验证机制没坏 ——
     # 将来要做「偏移重试 / 小步盲扫」时就是改这一处。
@@ -1158,7 +1173,19 @@ def _test_patrol(ck: Check) -> None:
     ck(ph is PatrolPhase.PLAN and fsm.patrol.fails.get((bottom.id, top.id, "CLIMB_UP")) == 1,
        "恢复后回 PLAN 且失败计数 +1", (ph, fsm.patrol.fails))
 
-    # 落地正确 → 边计数 +1，末尾到 ARRIVED
+    # 落地正确 → 边计数 +1，末尾到 ARRIVED。
+    # 2026-12-03：落点这拍已经认出来了就直接过，不再无条件 sleep(0.2~0.4s)
+    # （爬绳一次白等 0.2~0.4s 的那一段）。
+    fsm.patrol.verify_sec = (0.20, 0.30)
+    fsm.patrol.phase = PatrolPhase.VERIFY
+    fsm.patrol.ei = 0
+    fsm.patrol.edges = [fsm.patrol._last_edge]
+    _t0 = time.perf_counter()
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=top.id))
+    _dt = time.perf_counter() - _t0
+    ck(ph is PatrolPhase.ARRIVED and _dt < 0.15,
+       "落点已经认出来 → VERIFY 不再白睡 0.2~0.4s", (ph, round(_dt, 3)))
+
     fsm.patrol.phase = PatrolPhase.VERIFY
     fsm.patrol.ei = 0
     fsm.patrol.edges = [fsm.patrol._last_edge]

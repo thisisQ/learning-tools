@@ -464,6 +464,13 @@ class MobTracker:
         st["got"] = len(cands)
         st["hold"] = 0     # 本次是否吃了保持锁（1=沿用上一拍的目标）
         st["drop"] = 0     # 锁未过期但目标已打不到 → 提前释放换人
+        st["pick_d"] = None    # 选中那只的距离 / 在左还是右（实跑核对排序用）
+        st["pick_side"] = ""
+
+        def mark(c: MonsterTarget) -> None:
+            st["pick_d"] = float(c.distance)
+            st["pick_side"] = c.relative_direction
+
         self.last_pick_stats = st
         if not cands:
             self._locked_id = None
@@ -482,6 +489,7 @@ class MobTracker:
                     continue
                 if c.is_in_attack_range or c.needs_turn:
                     st["hold"] = 1
+                    mark(c)
                     return c
                 st["drop"] = 1
                 break
@@ -499,6 +507,7 @@ class MobTracker:
                     c.distance)
 
         best = min(cands, key=key)
+        mark(best)
         if best.track_id != self._locked_id:
             self._locked_id = best.track_id
             self._locked_until = cur + self.hold_sec

@@ -666,11 +666,17 @@ class MotionController:
 
     def _wait_on_floor(self, get_y, target_y, seconds: float,
                        tol: float) -> Optional[float]:
-        """每 30ms 看一眼 y，已经站稳在台面（|y-target| <= tol 且不动）就提前退出。
+        """每 30ms 看一眼 y，已经站稳在台面（y 不低于台面 - tol 且不动）就提前退出。
 
         2026-12-03 实测：到顶后「保持 up 0.45s」+「松手落定 0.45s」两段固定
         死等，实际站上台面往往只要 0.1~0.2s，白等 0.6~0.8s。有 stop 条件
         就轮询；`target_y` 为 None 时退化成纯等待（保持原行为）。
+
+        **判据是单边的**（2026-12-03 修，与下面翻越验收同口径）：
+        只防「人挂在台面**下面**」（y 比台面大 = 屏幕更靠下）；y 比台面小多少都
+        放行。原来写的是 `abs(y - target_y) <= tol`，而高层平台视觉 Y 有负向死区
+        （实测 P12 差 -22、P18 差 -31），`abs` 恒 > 12 → 提前退出条件**永远为假**，
+        两段各死等满 0.45s，爬一次绳白站 0.9s。
         """
         t_end = _now() + float(seconds)
         last = None
@@ -679,7 +685,7 @@ class MotionController:
             y = self._safe_y(get_y)
             if y is not None:
                 if (target_y is not None
-                        and abs(float(y) - float(target_y)) <= float(tol)):
+                        and (float(y) - float(target_y)) <= float(tol)):
                     if last is not None and abs(float(y) - float(last)) <= 1.0:
                         stable += 1
                         if stable >= 2:
@@ -749,6 +755,8 @@ class MotionController:
         # 这个预算里，所以从进函数前就开始计时。
         refresh_t = _now()
         reached = False
+        hold_used = 0.0      # 到顶保持 up 实际用了多久（0.45s 上限，够就早退）
+        land_used = 0.0      # 松手后等落定实际用了多久
         # 到顶容差（2026-12-02 实测）：这张图的绳爬到平台**底沿**就顶住了 ——
         # 脚底 -36 + 身高 55 → 头顶 -91，已高出台面 -85 六像素，客户端不让继续上。
         # 所以「距台面 ≤ top_tol」就是到顶；只认 target_y+20 会永远够不着。
@@ -797,25 +805,34 @@ class MotionController:
             # 自己站到 -85；原来是「先松 up 再 tap 跳」，松得太早，跳起来一下
             # 就落回绳上（-58），截图里人挂在台面下沿。所以到顶后先保持住。
             if reached:
-                # 原来死等 0.45s，改成每 30ms 看 y：站上台面就立刻松手
+                # 原来死等 0.45s，改成每 30ms 看 y：站上台面就立刻松手。
+                # **单边判据修好之后这里会真的提前退出**（原来 abs() 被负向死区
+                # 卡成恒假），所以把实际保持了多久记下来：万一「保持 up」的时间
+                # 短到客户端来不及把人抬上台面，日志里的「翻越失败」会立刻暴露。
+                _th = _now()
                 self._wait_on_floor(get_player_y, target_y,
                                     float(c.get("top_hold_sec", 0.45)),
                                     float(c.get("top_land_tol", 12.0)))
+                hold_used = _now() - _th
             self._up("up")
 
         # 4) 到顶验收：松 Up 后等落定，读 y 确认真的站在台面上，而不是挂在绳上。
         #    原来这里只打日志、不判断，翻越失败也 return True（谎报成功）。
         if reached:
             # 松手后等落定：同样轮询，y 一贴住台面就走，不再固定死等 0.45s
+            _tl = _now()
             self._wait_on_floor(get_player_y, target_y,
                                 float(c.get("top_land_sec", 0.45)),
                                 float(c.get("top_land_tol", 12.0)))
+            land_used = _now() - _tl
             y_after = self._safe_y(get_player_y)
             if y_after is not None and target_y is not None:
                 diff = float(y_after) - float(target_y)
                 tol = float(c.get("top_land_tol", 12.0))
                 self.log("[动作] 翻越后 y=%.0f（台面 %.0f，差 %+.0f）"
-                         % (float(y_after), float(target_y), diff))
+                         " 保持%.2fs 落定%.2fs"
+                         % (float(y_after), float(target_y), diff,
+                            hold_used, land_used))
                 if diff > tol:
                     self.log("[动作] 没站上台面（差 %.0f > %.0f），判翻越失败"
                              % (diff, tol))
