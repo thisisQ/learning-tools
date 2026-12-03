@@ -3,7 +3,9 @@ logs/
 *.log
 
 # 游戏素材（解包数据，版权归 Nexon）
-assets/
+# 但 assets/skills.json 是代码依赖的**数据**（8KB，不含素材），要进仓库
+assets/*
+!assets/skills.json
 
 # Python
 __pycache__/
@@ -16,7 +18,7 @@ venv/
 .gh_token
 
 # 上传/网络诊断用的临时脚本，不属于项目本体
-tools/_gh_*.py
+tools/_*.py
 
 # 编辑器 / 系统
 .vscode/

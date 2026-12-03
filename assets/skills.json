@@ -1,0 +1,431 @@
+{
+  "_meta": {
+    "src": "技能",
+    "built": "2026-12-03 08:31:29",
+    "count": 19,
+    "unit": "画面px（100% 缩放，1:1）；运行时不再乘系数",
+    "coord": "原点=脚底，x 负=面朝方向，y 负=向上",
+    "note": "front 的 reach_y_up 压到 ≤60 卡同层；around 为周身对称可跨层"
+  },
+  "skills": {
+    "melee": {
+      "name": "近战",
+      "job": "通用",
+      "kind": "通用",
+      "mode": "front",
+      "reach_x": 95,
+      "reach_y_up": 60,
+      "reach_y_down": 20,
+      "behind_x": 0,
+      "mp": null,
+      "levels": null,
+      "raw": "刀光实测 92~98px",
+      "src": "用户截图实测",
+      "lt": null,
+      "rb": null
+    },
+    "ranged": {
+      "name": "远程",
+      "job": "通用",
+      "kind": "通用",
+      "mode": "front",
+      "reach_x": 260,
+      "reach_y_up": 60,
+      "reach_y_down": 40,
+      "behind_x": 0,
+      "mp": null,
+      "levels": null,
+      "raw": "弹道实测 269/280px，取 260",
+      "src": "游戏内实测",
+      "lt": null,
+      "rb": null
+    },
+    "1311001": {
+      "name": "枪连击",
+      "job": "龙骑士",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 150,
+      "reach_y_up": 60,
+      "reach_y_down": 0,
+      "behind_x": 0,
+      "mp": 24,
+      "levels": 30,
+      "raw": "lt(-150,-70) rb(-16,0)",
+      "src": "龙骑士_131_json.json",
+      "lt": [
+        -150,
+        -70
+      ],
+      "rb": [
+        -16,
+        0
+      ]
+    },
+    "2301002": {
+      "name": "群体治愈",
+      "job": "牧师",
+      "kind": "周身",
+      "mode": "around",
+      "reach_x": 300,
+      "reach_y_up": 200,
+      "reach_y_down": 200,
+      "behind_x": 300,
+      "mp": 24,
+      "levels": 30,
+      "raw": "lt(-300,-200) rb(300,200)",
+      "src": "牧师_230_json.json",
+      "lt": [
+        -300,
+        -200
+      ],
+      "rb": [
+        300,
+        200
+      ]
+    },
+    "2111002": {
+      "name": "末日烈焰",
+      "job": "火毒巫师",
+      "kind": "周身",
+      "mode": "around",
+      "reach_x": 200,
+      "reach_y_up": 150,
+      "reach_y_down": 150,
+      "behind_x": 200,
+      "mp": 50,
+      "levels": 30,
+      "raw": "lt(-200,-150) rb(200,150)",
+      "src": "火毒巫师_211_json.json",
+      "lt": [
+        -200,
+        -150
+      ],
+      "rb": [
+        200,
+        150
+      ]
+    },
+    "2211002": {
+      "name": "冰咆哮",
+      "job": "冰雷巫师",
+      "kind": "周身",
+      "mode": "around",
+      "reach_x": 200,
+      "reach_y_up": 150,
+      "reach_y_down": 150,
+      "behind_x": 200,
+      "mp": 50,
+      "levels": 30,
+      "raw": "lt(-200,-150) rb(200,150)",
+      "src": "冰雷巫师_221_json.json",
+      "lt": [
+        -200,
+        -150
+      ],
+      "rb": [
+        200,
+        150
+      ]
+    },
+    "2311004": {
+      "name": "圣光",
+      "job": "祭司",
+      "kind": "周身",
+      "mode": "around",
+      "reach_x": 170,
+      "reach_y_up": 50,
+      "reach_y_down": 50,
+      "behind_x": 170,
+      "mp": 50,
+      "levels": 30,
+      "raw": "lt(-170,-50) rb(170,50)",
+      "src": "祭司_231_json.json",
+      "lt": [
+        -170,
+        -50
+      ],
+      "rb": [
+        170,
+        50
+      ]
+    },
+    "3111003": {
+      "name": "烈火箭",
+      "job": "射手",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 150,
+      "reach_y_up": 60,
+      "reach_y_down": 100,
+      "behind_x": 0,
+      "mp": 30,
+      "levels": 30,
+      "raw": "lt(-150,-100) rb(150,100)",
+      "src": "射手_311_json.json",
+      "lt": [
+        -150,
+        -100
+      ],
+      "rb": [
+        150,
+        100
+      ]
+    },
+    "3111004": {
+      "name": "箭雨",
+      "job": "射手",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 210,
+      "reach_y_up": 60,
+      "reach_y_down": 100,
+      "behind_x": 0,
+      "mp": 28,
+      "levels": 30,
+      "raw": "lt(-210,-100) rb(210,100)",
+      "src": "射手_311_json.json",
+      "lt": [
+        -210,
+        -100
+      ],
+      "rb": [
+        210,
+        100
+      ]
+    },
+    "3211003": {
+      "name": "寒冰箭",
+      "job": "游侠",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 150,
+      "reach_y_up": 60,
+      "reach_y_down": 100,
+      "behind_x": 0,
+      "mp": 30,
+      "levels": 30,
+      "raw": "lt(-150,-100) rb(150,100)",
+      "src": "游侠_321_json.json",
+      "lt": [
+        -150,
+        -100
+      ],
+      "rb": [
+        150,
+        100
+      ]
+    },
+    "3211004": {
+      "name": "升龙弩",
+      "job": "游侠",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 210,
+      "reach_y_up": 60,
+      "reach_y_down": 100,
+      "behind_x": 0,
+      "mp": 28,
+      "levels": 30,
+      "raw": "lt(-210,-100) rb(210,100)",
+      "src": "游侠_321_json.json",
+      "lt": [
+        -210,
+        -100
+      ],
+      "rb": [
+        210,
+        100
+      ]
+    },
+    "4211002": {
+      "name": "落叶斩",
+      "job": "独行客",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 250,
+      "reach_y_up": 60,
+      "reach_y_down": 0,
+      "behind_x": 0,
+      "mp": 26,
+      "levels": 30,
+      "raw": "lt(-250,-120) rb(0,0)",
+      "src": "独行客_421_json.json",
+      "lt": [
+        -250,
+        -120
+      ],
+      "rb": [
+        0,
+        0
+      ]
+    },
+    "4211004": {
+      "name": "分身术",
+      "job": "独行客",
+      "kind": "周身",
+      "mode": "around",
+      "reach_x": 150,
+      "reach_y_up": 50,
+      "reach_y_down": 50,
+      "behind_x": 150,
+      "mp": 25,
+      "levels": 30,
+      "raw": "lt(-150,-50) rb(150,50)",
+      "src": "独行客_421_json.json",
+      "lt": [
+        -150,
+        -50
+      ],
+      "rb": [
+        150,
+        50
+      ]
+    },
+    "5001002": {
+      "name": "半月踢",
+      "job": "海盗",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 81,
+      "reach_y_up": 60,
+      "reach_y_down": 0,
+      "behind_x": 0,
+      "mp": 16,
+      "levels": 20,
+      "raw": "lt(-81,-71) rb(-5,0)",
+      "src": "海盗_500_json.json",
+      "lt": [
+        -81,
+        -71
+      ],
+      "rb": [
+        -5,
+        0
+      ]
+    },
+    "5001001": {
+      "name": "百裂拳",
+      "job": "海盗",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 74,
+      "reach_y_up": 30,
+      "reach_y_down": 10,
+      "behind_x": 0,
+      "mp": 14,
+      "levels": 20,
+      "raw": "lt(-74,-30) rb(-20,10)",
+      "src": "海盗_500_json.json",
+      "lt": [
+        -74,
+        -30
+      ],
+      "rb": [
+        -20,
+        10
+      ]
+    },
+    "5201001": {
+      "name": "快枪手",
+      "job": "火枪手",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 250,
+      "reach_y_up": 60,
+      "reach_y_down": 40,
+      "behind_x": 0,
+      "mp": 25,
+      "levels": 20,
+      "raw": "lt(-250,-80) rb(-10,40)",
+      "src": "火枪手_520_json.json",
+      "lt": [
+        -250,
+        -80
+      ],
+      "rb": [
+        -10,
+        40
+      ]
+    },
+    "5111006": {
+      "name": "碎石乱击",
+      "job": "斗士",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 330,
+      "reach_y_up": 60,
+      "reach_y_down": 20,
+      "behind_x": 0,
+      "mp": 38,
+      "levels": 30,
+      "raw": "lt(-330,-140) rb(0,20)",
+      "src": "斗士_511_json.json",
+      "lt": [
+        -330,
+        -140
+      ],
+      "rb": [
+        0,
+        20
+      ]
+    },
+    "5211004": {
+      "name": "烈焰喷射",
+      "job": "大副",
+      "kind": "前向",
+      "mode": "front",
+      "reach_x": 380,
+      "reach_y_up": 60,
+      "reach_y_down": 0,
+      "behind_x": 0,
+      "mp": 35,
+      "levels": 30,
+      "raw": "lt(-380,-100) rb(0,0)",
+      "src": "大副_521_json.json",
+      "lt": [
+        -380,
+        -100
+      ],
+      "rb": [
+        0,
+        0
+      ]
+    },
+    "1311006": {
+      "name": "龙咆哮",
+      "job": "龙骑士",
+      "kind": "周身",
+      "mode": "around",
+      "reach_x": 400,
+      "reach_y_up": 350,
+      "reach_y_down": 250,
+      "behind_x": 400,
+      "mp": 30,
+      "levels": 30,
+      "raw": "lt(-400,-350) rb(400,250)",
+      "src": "龙骑士_131_json.json",
+      "lt": [
+        -400,
+        -350
+      ],
+      "rb": [
+        400,
+        250
+      ]
+    }
+  },
+  "_missing": [],
+  "_notes": {
+    "1311001": "lt.y=70 压到 60（卡同层）",
+    "3111003": "lt.y=100 压到 60（卡同层）",
+    "3111004": "lt.y=100 压到 60（卡同层）",
+    "3211003": "lt.y=100 压到 60（卡同层）",
+    "3211004": "lt.y=100 压到 60（卡同层）",
+    "4211002": "lt.y=120 压到 60（卡同层）",
+    "5001002": "lt.y=71 压到 60（卡同层）",
+    "5201001": "lt.y=80 压到 60（卡同层）",
+    "5111006": "lt.y=140 压到 60（卡同层）",
+    "5211004": "lt.y=100 压到 60（卡同层）"
+  }
+}

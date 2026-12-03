@@ -1,0 +1,34 @@
+[图] OCR 引擎就绪 0.61s
+[启] 地图字库 332 张，OCR 就绪（1.18s）
+[图] 识别 104040000 射手训练场Ⅰ (finger+族 0.57)
+[图] 未命中 原文='金银岛 | 射手训练场I' (140ms)
+[图] 未命中 原文='金银岛 | 射手训练场I' (147ms)
+[图] OCR 引擎就绪 0.47s
+[启] 地图字库 332 张，OCR 就绪（0.88s）
+[图] OCR 引擎就绪 0.12s
+[启] 地图字库 332 张，OCR 就绪（0.23s）
+[图] 识别 104040000 射手训练场Ⅰ (finger+族 0.46)
+[图] OCR 引擎就绪 0.14s
+[启] 地图字库 332 张，OCR 就绪（0.23s）
+[图] OCR 引擎就绪 0.12s
+[启] 地图字库 332 张，OCR 就绪（0.21s）
+Traceback (most recent call last):
+  File "E:\wbspace\newtools\ui\hud.py", line 2701, in _on_skill_changed
+    self.on_log("[技] " + _sk.describe(self.cfg))
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "E:\wbspace\newtools\ui\hud.py", line 2680, in on_log
+    self.log.appendPlainText(s)
+    ^^^^^^^^
+AttributeError: 'HudWindow' object has no attribute 'log'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "E:\wbspace\newtools\ui\hud.py", line 2703, in _on_skill_changed
+    self.on_log("[技] 技能表读取失败: %s" % e)
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "E:\wbspace\newtools\ui\hud.py", line 2680, in on_log
+    self.log.appendPlainText(s)
+    ^^^^^^^^
+AttributeError: 'HudWindow' object has no attribute 'log'
+[图] 识别 104040000 射手训练场Ⅰ (finger+族 0.60)

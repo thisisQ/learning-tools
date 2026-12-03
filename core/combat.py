@@ -589,7 +589,7 @@ class CombatFSM:
         self.approach_tol = int(cb.get("approach_tolerance", 12))
         # 逼近时停在怪前方多少 px（2026-12-03）。真正的停止条件仍是 interrupt
         # （怪进攻击盒就打断），这个数只负责「interrupt 晚一拍时别撞到怪身上」。
-        # 60 ≈ 半格多一点，远小于 reach_x=130，不影响正常打断距离。
+        # 60 ≈ 半格多一点，远小于近战 reach_x=95，不影响正常打断距离。
         self.approach_stop = float(cb.get("approach_stop", 60.0))
         self.loot_enabled = bool(cb.get("loot_enabled", False))
 

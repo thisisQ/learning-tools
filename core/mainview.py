@@ -685,9 +685,10 @@ class MainViewDetector:
         try:
             scfg = dict(self.full_cfg.get("skills") or {})
             char_h = float(getattr(self.nametag, "char_h", 55) or 55)
-            key = (scfg.get("active"), scfg.get("game_scale"),
-                   scfg.get("ry_factor"), scfg.get("behind_x"),
-                   scfg.get("default_rx"), int(char_h))
+            # 表被重建（mtime 变）也要重算，否则改了 skills.json 得重启进程
+            key = (scfg.get("active"), skills.stamp(),
+                   scfg.get("default_rx"), scfg.get("default_up"),
+                   scfg.get("default_down"), int(char_h))
             if refresh or key != self._geo_key or not self.skill_geo:
                 g = skills.geometry(self.full_cfg, char_h)
                 # 同步回属性，probe_self / 老画图代码还在读它们

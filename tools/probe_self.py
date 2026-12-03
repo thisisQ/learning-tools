@@ -484,6 +484,38 @@ def selftest() -> int:
     ck(feet - 65 < ay0,
        "§6 相邻层（落差 65）的怪落在攻击盒外，不会被判「能打」", (feet - 65, ay0))
 
+    # 6d) 技能库（19 条 = 17 个解包技能 + 近战/远程两个通用项）
+    #     数值口径见 core/skills.py 抬头：画面 px、原点脚底、前向身后 0。
+    from core import skills as SK
+    tb = SK.table(cfg2)
+    ck(len(tb) == 19, "技能库 19 条（17 技能 + 近战/远程）", len(tb))
+    m = tb.get("melee") or {}
+    ck([m.get("reach_x"), m.get("reach_y_up"), m.get("reach_y_down"),
+        m.get("behind_x")] == [95, 60, 20, 0],
+       "近战通用 95/60/20/后0（刀光实测 92~98）", m)
+    r = tb.get("ranged") or {}
+    ck([r.get("reach_x"), r.get("reach_y_up"), r.get("reach_y_down"),
+        r.get("behind_x")] == [260, 60, 40, 0],
+       "远程通用 260/60/40/后0（弹道实测 269/280，用户取 260）", r)
+    _bf = [(k, v.get("name")) for k, v in tb.items()
+           if v.get("mode") == "front" and (v.get("behind_x") or 0) != 0]
+    ck(not _bf, "前向类身后一律 0（回身交给 rear_attack_box）", _bf)
+    _tall = [(k, v.get("name"), v.get("reach_y_up")) for k, v in tb.items()
+             if v.get("mode") == "front" and (v.get("reach_y_up") or 0) > 60]
+    ck(not _tall, "前向类纵向上 ≤60（不追 65px 落差的相邻平台）", _tall)
+    _asym = [(k, v.get("name")) for k, v in tb.items()
+             if v.get("mode") == "around" and v.get("behind_x") != v.get("reach_x")]
+    ck(not _asym, "周身类前后对称（身后＝前方，可跨层）", _asym)
+    ck(tb["4211002"]["reach_x"] == 250 and tb["4211002"]["reach_y_down"] == 0,
+       "落叶斩 前250 / 下0（rb(0,0) 贴脚底）", tb.get("4211002"))
+    ck(tb["5201001"]["reach_y_down"] == 40,
+       "快枪手 下沿 40（rb.y=40，唯一向下延伸的前向技能）", tb.get("5201001"))
+    ck(tb["1311006"]["reach_x"] == 400 and tb["1311006"]["reach_y_up"] == 350,
+       "龙咆哮 400/350 周身跨层", tb.get("1311006"))
+    g0 = SK.geometry(cfg2)
+    ck(g0.get("sid") == "melee" and not g0.get("fallback"),
+       "未指定技能时默认走近战（不再回落旧 130）", g0)
+
     # 7) 真实截图（有就跑，不判失败）
     shot = os.path.join(LOGS, "mobtest.png")
     if os.path.isfile(shot):

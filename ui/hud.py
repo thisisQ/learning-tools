@@ -1503,9 +1503,11 @@ def make_key_combo(default: str = "") -> QComboBox:
 def make_skill_combo(cfg: Optional[dict] = None) -> QComboBox:
     """技能框：输入匹配 + 下拉，itemData 存技能ID，列表里只显示技能名。
 
+    列表来自 assets/skills.json（tools/build_skills.py 落库）：
+    置顶两条通用项「近战 / 远程」，其余 17 个是解包 `lt/rb` 判定框换算的画面 px。
     选中**只决定攻击盒尺寸**（02 §6.1 的 reach_x / reach_y 真实来源），
     不改变任何按键 —— 按键仍是「攻击」那一栏，你在游戏里把那个键绑成这个技能。
-    留空 = 按默认射程 130。
+    留空 = 用近战（95/60/20）。
     """
     from core import skills as _sk
     cb = QComboBox()
@@ -1528,9 +1530,9 @@ def make_skill_combo(cfg: Optional[dict] = None) -> QComboBox:
     if comp is not None:                        # 打「冰」或拼音都能过滤
         comp.setCaseSensitivity(Qt.CaseInsensitive)
         comp.setFilterMode(Qt.MatchContains)
-    cb.setToolTip("选中技能只用来算攻击盒大小（前方 / 上下），不改变按键；\n"
-                  "按键仍是左边「攻击」那一栏。留空 = 默认射程 130。\n"
-                  "数据来自技能表，tools/build_skills.py 生成 assets/skills.json")
+    cb.setToolTip("选中技能只用来算攻击盒大小（前 / 上 / 下 / 后，画面 px），不改变按键；\n"
+                  "按键仍是左边「攻击」那一栏。留空 = 近战 95px。\n"
+                  "数值来自解包判定框 lt/rb，tools/build_skills.py 生成 assets/skills.json")
     return cb
 
 
@@ -2012,12 +2014,14 @@ class HudWindow(QMainWindow):
 
         # 右：自动动作（回血 / 回蓝 / 4 个连发）—— 目前只有界面，不接逻辑
         self.auto = AutoActionPanel()
-        self.auto.skill_changed.connect(self._on_skill_changed)
+        # 先摆好选中项**再**连信号：构造期 self.log 还没建出来，
+        # 先连会在 setCurrentIndex 时回调 _on_skill_changed → AttributeError。
         _sid = str((self.cfg.get("skills") or {}).get("active") or "")
         if _sid:
             _i = self.auto.skill.findData(_sid)
             if _i >= 0:
                 self.auto.skill.setCurrentIndex(_i)
+        self.auto.skill_changed.connect(self._on_skill_changed)
         hstate.addWidget(self.auto, 0)
         self.tabs.addTab(page_state, "状态")
 
@@ -2470,7 +2474,7 @@ class HudWindow(QMainWindow):
             from core import skills as _sk
             self.on_log("[技] " + _sk.describe(self.cfg))
         except Exception as e:
-            self.on_log("[技] 技能表读取失败（按默认射程）: %s" % e)
+            self.on_log("[技] 技能表读取失败（按兜底 95/60/20）: %s" % e)
 
         self.eng = CombatEngine(self.cfg, self.hw, mapid=self.mapid or 0,
                                 send=True, log=self.sig_log.emit,
@@ -2675,7 +2679,9 @@ class HudWindow(QMainWindow):
         self._paint_view()
 
     def on_log(self, s: str) -> None:
-        self.log.appendPlainText(s)
+        lg = getattr(self, "log", None)     # 构造期（还没建完控件）也要能打日志
+        if lg is not None:
+            lg.appendPlainText(s)
         # 同时写 logs/run.log：只写控件等于现场不存证（2026-12-02 定）
         try:
             with open(self._run_log, "a", encoding="utf-8") as f:
@@ -2687,7 +2693,11 @@ class HudWindow(QMainWindow):
         """技能只影响攻击盒几何：写进 cfg，视觉层下一帧按 key 变化自动重算
         （mainview.attack_geometry 的 _geo_key），不用重启。"""
         try:
-            self.cfg.setdefault("skills", {})["active"] = str(sid or "")
+            sk = self.cfg.get("skills")
+            if not isinstance(sk, dict):        # config.json 里是 null/缺失时也能写
+                sk = {}
+                self.cfg["skills"] = sk
+            sk["active"] = str(sid or "")
         except Exception:
             return
         try:
