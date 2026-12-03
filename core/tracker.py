@@ -417,11 +417,18 @@ class MobTracker:
             except (TypeError, IndexError, ValueError):
                 player_feet = None
         cands: List[MonsterTarget] = []
+        # 诊断计数（engine 每 0.5s 打一行）。定位「一只都选不到 → 人站着不动」用：
+        # pool=视野里全部轨迹数，box/turn=盒内/只需转身，far_same=框外同层，
+        # far_cut=被层过滤或默认口径切掉，stale=不新鲜。
+        st = {"pool": 0, "box": 0, "turn": 0, "far_same": 0, "far_cut": 0,
+              "stale": 0, "dy_min": None}
         for t in pool:
+            st["pool"] += 1
             snap = self.snapshot(t, player_pos, attack_rect, facing, cur, rear_rect)
             hittable = snap.is_in_attack_range or snap.needs_turn
             if attack_rect is not None and not hittable:
                 if not include_out_of_range:
+                    st["far_cut"] += 1
                     continue
                 # 框外候补只捞**同层**的（04 §8 跨层怪不追）。
                 # 2026-12-03 实测：上层平台的怪被当成次优候补抢走 target，
@@ -431,11 +438,24 @@ class MobTracker:
                 # 免得将来换纵向判定大的技能（around 类 up 可到 350）被误杀。
                 if player_feet is not None:
                     feet = mob_feet(t, player_feet)
-                    if feet is None or abs(feet - player_feet) > OUT_OF_RANGE_MAX_DY:
-                        continue
+                    if feet is not None:
+                        dy = abs(feet - player_feet)
+                        st["dy_min"] = dy if st["dy_min"] is None else min(st["dy_min"], dy)
+                        if dy > OUT_OF_RANGE_MAX_DY:
+                            st["far_cut"] += 1
+                            continue
+                st["far_same"] += 1
+            elif hittable:
+                if snap.is_in_attack_range:
+                    st["box"] += 1
+                else:
+                    st["turn"] += 1
             if require_fresh and not snap.is_fresh_for_attack:
+                st["stale"] += 1
                 continue
             cands.append(snap)
+        st["got"] = len(cands)
+        self.last_pick_stats = st
         if not cands:
             self._locked_id = None
             return None
