@@ -46,6 +46,13 @@ _PLAYER_HALF_H = 27.5
 # 余量 60 ≈ 4 格：怪站在平台边缘时检测框中心会略偏出边界，卡死会漏打。
 APPROACH_PLATFORM_MARGIN = 60.0
 
+# 扫屏走位的中断闸门里，「同层有没有可追目标」这一问隔多久重算一次。
+#
+# `walk_to_x` 每 10ms 轮询一次 interrupt，而 `_should_approach` 要过 fresh_target
+# + platform_of + platform_bounds 三道（platform_of 不是纯读字段）。视觉本身只有
+# 12fps（80ms 一帧），按这一帧率问已经不落后；40Hz 去问纯属浪费。
+_APPROACH_POLL_SEC = 0.08
+
 
 class _StopAny:
     """把多个停止源合成一个 `is_set()` 对象。
@@ -191,6 +198,9 @@ class PlatformPatrolFSM:
         # 单站端到端扫屏的方向（+1 往右端 / -1 往左端）。多站模式不用它。
         # 只在「还没定方向」时算一次，否则人一过中线就翻向，中间来回横跳。
         self._sweep_dir: Optional[int] = None
+        # 扫屏走位中断闸门的两个时间戳：下一次允许重算「同层可追」的时刻 / 上次打日志
+        self._appr_next = 0.0
+        self._appr_log = 0.0
         self._last_edge: Optional[PlatformEdge] = None
         self._last_ok = False
         self.legs_done = 0
@@ -355,6 +365,52 @@ class PlatformPatrolFSM:
             r = 0.0
         return r if r > 0.0 else float(self.sweep_edge)
 
+    def _walk_interrupt(self) -> bool:
+        """扫屏走位的统一中断闸门：盒内让行 **+ 同层有可追目标也提前回头**。
+
+        用户 2026-12-03 实测「身边有怪不打、反而越走越远」：
+        `09:35:20` 那一拍同层刚好没怪 → 状态机进巡逻往 +980 扫屏，`walk_to_x`
+        **阻塞走完这 150px（1.52s）**；而它挂的 `owner.interrupt_check`（= `can_hit`）
+        只认「已经在攻击盒 / 转身盒」的怪，框外同层怪根本拦不住它。于是
+        `09:35:21 [锁] → 选1(近435 在左)` 选中的那只，人物照旧往右闷头走，
+        一直拖到 561px 才回头。
+
+        现在闸门有两级：
+          1. `owner.interrupt_check()` —— 盒内/转身盒，10ms 一问（纯读 cache，便宜）；
+          2. `owner._should_approach()` —— 同层、在平台范围内、但还够不着的怪，
+             也就是 `_t_patrol` 下一拍会转 `APPROACHING` 去追的那只。按
+             `_APPROACH_POLL_SEC`（80ms ≈ 视觉一帧）重算，不跟着 10ms 轮询空转。
+
+        为什么不会来回抖：闸门返回 True 只让 `walk_to_x` 提前松手，下一拍 `_t_patrol`
+        会先判 `can_reach` / `_should_approach` 再决定，判据与这里完全同源；
+        目标真消失了就继续扫屏，最多损失一拍（80ms）。
+        """
+        try:
+            if self.owner.interrupt_check():
+                return True
+        except Exception:
+            pass
+        now = time.perf_counter()
+        if now < self._appr_next:
+            return False
+        self._appr_next = now + _APPROACH_POLL_SEC
+        snap = getattr(self.owner, "snapshot", None)
+        ws = snap() if callable(snap) else None
+        if ws is None:
+            return False
+        try:
+            hit = bool(self.owner._should_approach(ws))
+        except Exception:
+            return False
+        if hit and (now - self._appr_log) >= 1.5:
+            self._appr_log = now
+            t = getattr(ws, "fresh_target", None)
+            t = t() if callable(t) else None
+            self.owner.log("[扫] 打断扫屏：同层有可追目标%s → 回头去追"
+                           % ("" if t is None else "（近%dpx）"
+                              % int(getattr(t, "distance", 0.0) or 0.0)))
+        return hit
+
     def _positioning(self, ws: WorldState) -> PatrolPhase:
         """宽台先扫远端，再回中心驻留。
 
@@ -419,7 +475,8 @@ class PlatformPatrolFSM:
             x + step, self.owner.get_player_x, tolerance=int(self.sweep_tol),
             platform_bounds=(node.x_min, node.x_max),
             timeout_sec=self._walk_timeout(x + step),
-            stop_event=self.owner.stop_event)
+            stop_event=self.owner.stop_event,
+            interrupt=self._walk_interrupt)
         self.phase = PatrolPhase.POSITIONING
         return self.phase
 
@@ -435,8 +492,8 @@ class PlatformPatrolFSM:
             的那半边看掉），到端点才掉头，绝不按实时 x 判左右（会中间来回横跳）；
           · 每 tick 只走 sweep_step（150px，约 2s）就交还状态机 —— `_t_patrol`
             每拍先判「能打 / 该追」，所以扫屏只在同层真没得打时推进，不会抢怪；
-          · 扫屏的 walk_to_x 挂了 `interrupt_check`（有怪进攻击盒就松手），
-            视觉 12fps 也不会「怪就在旁边还闷头走」；
+          · 扫屏的 walk_to_x 挂了 `_walk_interrupt`（盒内让行 **+ 同层有可追目标也
+            提前回头**，2026-12-03），视觉 12fps 也不会「怪就在旁边还闷头走」；
           · 平台比 sweep_min_w 还窄就直接驻留：两端都在一屏内，扫了也是原地踏步。
         """
         if (node.x_max - node.x_min) < self.sweep_min_w:
@@ -459,7 +516,7 @@ class PlatformPatrolFSM:
             platform_bounds=(node.x_min, node.x_max),
             timeout_sec=self._walk_timeout(x + step),
             stop_event=self.owner.stop_event,
-            interrupt=self.owner.interrupt_check)
+            interrupt=self._walk_interrupt)
         self.phase = PatrolPhase.POSITIONING
         return self.phase
 

@@ -1399,6 +1399,78 @@ def _test_sweep_dwell(ck: Check) -> None:
        "多站 + 同一个短台：远端直接指中心（hi-lo<=tol 的保护没丢）",
        fsm3.patrol._sweep_x)
 
+    # ---- 8. 扫屏走位的中断闸门（2026-12-03 用户：「身边有怪不打、反而越走越远」）
+    #     09:35:20 同层刚好没怪 → 进巡逻往 +980 扫屏，walk_to_x **阻塞走完 150px
+    #     （1.52s）**；挂的 can_hit 只认盒内/转身盒，框外同层怪拦不住它 →
+    #     `09:35:21 选1(近435 在左)` 那只，人一路往右拖到 561px 才回头。
+    fsm, box, _d, p = new_fsm(platforms=[pid])
+    fsm._cfg.setdefault("skills", {})["active"] = "melee"
+    fsm.pos_getter = lambda pp=p: (pp.x_now(), pp.y_now())
+    fsm.platform_of = lambda _ws: pid
+    fsm.platform_bounds = lambda _p: (-500.0, 500.0)
+    pit = fsm.patrol
+    fsm.interrupt_check = lambda: False          # 盒内闸门不参与，只看新增那条
+    ck(pit._walk_interrupt() is False,
+       "扫屏中断：没有快照 → 不打断（照常扫屏，不会原地抖）")
+
+    def _mk_ws(tgt, px: float = 700.0, wx: float = 0.0):
+        return WorldState(now=time.perf_counter(), player_xy=(px, 400.0),
+                          world_pos=(wx, 400.0), platform_id=pid, facing=1,
+                          target=tgt, player_found=True)
+
+    # 同层、框外：人物世界 x=0 / 画面 x=700，怪画面 center=400 → 世界 x=-300（身后）
+    # 脚底 428 ≈ 人物脚底 427.5 → 同层
+    box["ws"] = _mk_ws(_tgt(is_in_attack_range=False, needs_turn=False,
+                            distance=300, center=(400, 400),
+                            bbox=(380, 388, 40, 40),
+                            relative_direction="left"))
+    pit._appr_next = 0.0
+    ck(pit._walk_interrupt() is True,
+       "扫屏中断：同层框外的怪 → 立刻松手回头（旧行为要走完 150px）")
+    pit._appr_next = 0.0
+    box["ws"] = _mk_ws(_tgt(is_in_attack_range=False, needs_turn=False,
+                            distance=300, center=(400, 335),
+                            bbox=(380, 323, 40, 40),      # 脚底 363，比人物高 64.5
+                            relative_direction="left"))
+    ck(pit._walk_interrupt() is False,
+       "扫屏中断：上层平台的怪不打断（04 §8 跨层不追，别为它停下扫屏）")
+
+    # 两条扫屏路径都得挂上这个闸门（多站 _positioning 原来一个 interrupt 都没传）
+    seen: Dict[str, object] = {}
+
+    def _rec(tx, getter=None, **kw):
+        seen["interrupt"] = kw.get("interrupt")
+        return False
+
+    fsm.motion.walk_to_x = _rec
+    p.x = -400.0
+    pit.cur = pid
+    pit.phase = PatrolPhase.ARRIVED
+    pit._sweep_dir = None
+    box["ws"] = _mk_ws(None)                      # 同层没怪，纯扫屏
+    pit.tick(box["ws"])
+    pit.tick(box["ws"])
+    ck(callable(seen.get("interrupt")),
+       "单站往返扫的 walk_to_x 挂了中断闸门", seen)
+
+    fsmM, boxM, _dM, pM = new_fsm()               # 两站 → 走 _positioning 那条
+    fsmM._cfg.setdefault("skills", {})["active"] = "melee"
+    fsmM.pos_getter = lambda pp=pM: (pp.x_now(), pp.y_now())
+    seen.clear()
+    fsmM.motion.walk_to_x = _rec
+    pM.x = -400.0
+    fsmM.patrol.cur = pid
+    fsmM.patrol.phase = PatrolPhase.ARRIVED
+    fsmM.patrol._sweep_leg = 0
+    fsmM.patrol._sweep_x = None
+    boxM["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 400.0),
+                            world_pos=(0.0, 400.0), platform_id=pid,
+                            target=None, player_found=True)
+    fsmM.patrol.tick(boxM["ws"])
+    fsmM.patrol.tick(boxM["ws"])
+    ck(callable(seen.get("interrupt")),
+       "多站远端扫的 walk_to_x 也挂了闸门（旧代码一个 interrupt 都没传）", seen)
+
 
 # --------------------------------------------------------------------------- 入口
 def _test_pause_gate(ck) -> None:

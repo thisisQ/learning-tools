@@ -54,3 +54,6 @@ AttributeError: 'HudWindow' object has no attribute 'log'
 [图] OCR 引擎就绪 0.12s
 [启] 地图字库 332 张，OCR 就绪（0.21s）
 [图] 识别 104040000 射手训练场Ⅰ (finger+族 0.56)
+[图] OCR 引擎就绪 0.12s
+[启] 地图字库 332 张，OCR 就绪（0.21s）
+[图] 识别 104040000 射手训练场Ⅰ (finger+族 0.60)
