@@ -182,7 +182,67 @@ def selftest() -> int:
          "残差块检测（30x30 方块）",
          ("area=%d @(%d,%d)" % (bl[0].area, bl[0].cx, bl[0].cy)) if bl else "无")
 
-    print("\n[5] 真抓屏复核（2026-12-03 第二局，有则跑）")
+    print("\n[5] 白光锁种（合成数据 + 真抓屏）")
+    # 合成一帧：灰底 + 顶部倒计时带 + 底部 UI 白线 + 白形 + 压在正中的绿准星。
+    # 三个"脏东西"全放进来，是要证明它们都不影响质心。
+    SH, SW = 500, 750
+    syn = np.full((SH, SW, 3), 90, np.uint8)
+    cv2.rectangle(syn, (0, 0), (SW, lie.TOP_EXCLUDE - 1), (200, 200, 200), -1)
+    cv2.line(syn, (0, SH - 2), (SW, SH - 2), (255, 255, 255), 3)
+    cv2.circle(syn, (375, 248), 55, (250, 250, 250), -1)
+    cv2.circle(syn, (375, 248), 17, (40, 230, 60), -1)
+    hb = lie.ArenaHit(0, 0, 1.0, 0, 0, SW, SH)
+    bl = loc.bright_blob(syn, hb)
+    _chk(bool(bl) and abs(bl.center[0] - 375) <= 2.0 and abs(bl.center[1] - 248) <= 2.0,
+         "白形质心落回 (375,248)（顶部带/底部白线/绿准星都不干扰）",
+         ("(%.1f,%.1f) count=%d size=%s" % (bl.center[0], bl.center[1], bl.count, bl.size))
+         if bl else "无")
+    syn_noline = syn.copy()
+    syn_noline[SH - lie.BOTTOM_EXCLUDE:, :] = 90
+    b_nl = loc.bright_blob(syn_noline, hb)
+    _chk(bool(b_nl) and bool(bl) and abs(b_nl.count - bl.count) <= 2
+         and (bl.count_raw - b_nl.count_raw) >= 700,
+         "底部 UI 白线只影响 count_raw，不影响 count",
+         "count 有/无 = %d/%d，raw 差 %d"
+         % (bl.count if bl else -1, b_nl.count if b_nl else -1,
+            (bl.count_raw - b_nl.count_raw) if (bl and b_nl) else -1))
+
+    blank = np.full((SH, SW, 3), 90, np.uint8)
+    _chk(not lie.ArenaLocator.bright_blob(blank, hb), "无白形时 center=None", "ok")
+
+    class _Loc:
+        dir = "."
+        locate = staticmethod(lambda frame: hb)
+        bright_blob = staticmethod(lie.ArenaLocator.bright_blob)
+        bright_count = staticmethod(lie.ArenaLocator.bright_count)
+
+    ss = lie.LieSession(locator=_Loc())
+    ss._set(lie.COUNT)
+    ss.update(syn)
+    seeded = ss.seed
+    for _ in range(3):
+        ss.update(blank)
+        time.sleep(0.06)
+    early = ss.white_finished
+    for _ in range(7):
+        ss.update(blank)
+        time.sleep(0.06)
+    _chk(seeded is not None and abs(seeded[0] - 375) <= 2.0
+         and (not early) and ss.white_finished,
+         "white_finished 按秒置位（0.18s 不触发 / 0.6s 触发）",
+         "seed=%s 0.18s=%s 0.6s=%s"
+         % ("(%.1f,%.1f)" % seeded if seeded else None, early, ss.white_finished))
+
+    gs = os.path.join(ROOT, "logs", "lie_grab_r2", "g0025.png")
+    if os.path.exists(gs):
+        b3 = lie.ArenaLocator.bright_blob(cv2.imread(gs), lie.ArenaHit(0, 0, 1.0, 0, 0, 750, 500))
+        _chk(bool(b3) and abs(b3.center[0] - 375.6) <= 1.5 and abs(b3.center[1] - 248.1) <= 1.5,
+             "真抓屏 g0025 质心 = (375.6,248.1)（F20~F41 实测均值）",
+             ("(%.1f,%.1f)" % b3.center) if b3 else "无")
+    else:
+        print("  %s g0025 不在，跳过真抓屏复核" % _WARN)
+
+    print("\n[6] 真抓屏复核（2026-12-03 第二局，有则跑）")
     gd = os.path.join(ROOT, "logs", "lie_grab_r2")
     p0, p1 = os.path.join(gd, "g0120.png"), os.path.join(gd, "g0223.png")
     if not (os.path.exists(p0) and os.path.exists(p1)):
