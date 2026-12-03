@@ -29,7 +29,10 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
+import json
+import os
 import random
 import threading
 import time
@@ -96,6 +99,81 @@ def cursor_pos() -> Tuple[int, int]:
     p = _POINT()
     _user32.GetCursorPos(ctypes.byref(p))
     return int(p.x), int(p.y)
+
+
+# ---------------------------------------------------------------- 指针加速
+# 实测（2026-12-03，2560x1440，MouseSpeed=1/th1=6/th2=10）：
+#     指令  2    4    6    8   10   12   16   20   30   60  100  127
+#     实际  0    0    5    8   11   13   20   33   60  140  247  320
+#     倍率 0.00 0.00 0.83 1.00 1.10 1.08 1.25 1.65 2.00 2.33 2.47 2.52
+# 两个致命点：**≤4px 被系统吞成 0 位移**（伺服最后几像素永远收不拢），
+# **≥16px 放大到 2.5 倍**（大步长必然过冲）。只有 6~12 这条窄带近似 1:1。
+# 所以跑脚本前关掉，退出还原。
+SPI_GETMOUSE = 0x0003
+SPI_SETMOUSE = 0x0004
+SPIF_UPDATEINIFILE = 0x0001
+SPIF_SENDCHANGE = 0x0002
+
+_ACCEL_BAK = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data", "mouse_accel_backup.json")
+
+
+def get_mouse_accel() -> Tuple[int, int, int]:
+    arr = (ctypes.c_int * 3)()
+    _user32.SystemParametersInfoW(SPI_GETMOUSE, 0, ctypes.byref(arr), 0)
+    return int(arr[0]), int(arr[1]), int(arr[2])
+
+
+def set_mouse_accel(speed: int, th1: int, th2: int) -> bool:
+    arr = (ctypes.c_int * 3)(int(speed), int(th1), int(th2))
+    ok = _user32.SystemParametersInfoW(
+        SPI_SETMOUSE, 0, ctypes.byref(arr),
+        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+    return bool(ok)
+
+
+def disable_mouse_accel(log=None) -> bool:
+    """关掉「提高指针精确度」。返回 True = 现在是 1:1 线性。
+
+    原值落到 `data/mouse_accel_backup.json`：正常退出由 `restore_mouse_accel()`
+    还原；进程崩了文件还在，下次 disable 不覆盖它（那才是真原值），restore 仍能还原。
+    """
+    cur = get_mouse_accel()
+    if cur == (0, 0, 0):
+        return True                      # 本来就是线性，不必备份
+    if not os.path.exists(_ACCEL_BAK):
+        try:
+            os.makedirs(os.path.dirname(_ACCEL_BAK), exist_ok=True)
+            with open(_ACCEL_BAK, "w", encoding="utf-8") as f:
+                json.dump({"speed": cur[0], "th1": cur[1], "th2": cur[2]}, f)
+        except Exception as e:
+            if log:
+                log("[鼠标] 备份指针加速设置失败（退出时可能无法还原）: %s" % e)
+    set_mouse_accel(0, 0, 0)
+    now = get_mouse_accel()
+    if log:
+        log("[鼠标] 关指针加速 %s  原值=%s 现在=%s"
+            % ("成功" if now == (0, 0, 0) else "失败", cur, now))
+    return now == (0, 0, 0)
+
+
+def restore_mouse_accel(log=None) -> bool:
+    if not os.path.exists(_ACCEL_BAK):
+        return False
+    try:
+        with open(_ACCEL_BAK, encoding="utf-8") as f:
+            d = json.load(f)
+        set_mouse_accel(d.get("speed", 1), d.get("th1", 6), d.get("th2", 10))
+        os.remove(_ACCEL_BAK)
+        if log:
+            log("[鼠标] 指针加速已还原 %s"
+                % ((d.get("speed"), d.get("th1"), d.get("th2")),))
+        return True
+    except Exception as e:
+        if log:
+            log("[鼠标] 还原指针加速失败: %s" % e)
+        return False
 
 
 def list_ports() -> List[Tuple[str, str]]:
@@ -171,6 +249,9 @@ class InputDriver:
         # 暂停闸门（用户 2026-12-02：测试时别动我键盘）。置位后所有按键静默丢弃，
         # 只有 RELEASE 放行 —— 否则暂停那一刻按住的键会一直卡在按下状态。
         self.paused = False
+        # 指针加速是否被我关掉了（退出要还原）。只有握手成功才关——板子都没连上
+        # 的时候去动用户系统设置没有道理。
+        self._accel_off = False
         if self.port:
             self._open()
 
@@ -192,6 +273,13 @@ class InputDriver:
         # 握手成功后才起读线程：`ping()` 自己要用 readline 抢 ID 回包，
         # 线程先起会把那一行吃掉，永远握手失败。
         self._start_reader()
+        # 握手成功才关指针加速：MM 的位移必须 1:1，否则伺服在 <6px 死区里收不拢。
+        # atexit 兜一层，防止上层忘了调 close()（进程被 kill 时文件仍留着，下次
+        # 启动 disable 不会覆盖它，所以还能还原成真原值）。
+        if self.verified and not self._accel_off:
+            self._accel_off = disable_mouse_accel(self.log)
+            if self._accel_off:
+                atexit.register(restore_mouse_accel, self.log)
         return self.verified
 
     # ------------------------------------------------------- 固件回包读线程
@@ -303,6 +391,10 @@ class InputDriver:
         except Exception:
             pass
         self._ser = None
+        # 还原指针加速（在串口关掉之后做：先松手再动系统设置）
+        if self._accel_off:
+            restore_mouse_accel(self.log)
+            self._accel_off = False
 
     # ---------------------------------------------------------------- 底层
     def _write(self, line: str) -> bool:
@@ -426,15 +518,21 @@ class InputDriver:
             dx -= sx
             dy -= sy
         steps.append((dx, dy))
+        # 拆步间隔 6ms（原 2ms）。固件是 CircuitPython，主循环也是 2ms 轮询一次
+        # 串口，2ms 刚好卡在临界：报文在 USB CDC 缓冲里排队，然后攒成一批生效，
+        # 位移串到下一轮去（实测 move_to 交替成功/失败，dy=0 的轮次却走了 +139）。
+        # 6ms 给足一条报文被读走 + send_mouse 落地的余量，实测精确。
         for i, (sx, sy) in enumerate(steps):
             self._send_raw("MM %d %d" % (sx, sy))
             if i + 1 < len(steps):
-                time.sleep(0.002)
+                time.sleep(0.006)
 
-    def move_to(self, x: int, y: int, max_iter: int = 8, tol: int = 2) -> None:
+    def move_to(self, x: int, y: int, max_iter: int = 24, tol: int = 2) -> None:
         """闭环绝对定位：读真实光标 → 算差值 → 相对移动 → 再读。
 
-        单轮限 300px，避开 Windows 指针加速在大步长上的非线性区。
+        **每轮只发一条报文（≤127）**，不依赖 `move_by` 的拆步：拆步报文在 CDC
+        缓冲里会攒批生效，位移串到下一轮，闭环就会震荡发散。一条一读最笨但最稳。
+        2560x1440 对角线最多 21 轮，默认 24 轮留余量。
         前提是 `GetCursorPos` 在这款游戏里读数有效——探针 `probe_mouse` 验这一条。
         """
         for _ in range(max(1, max_iter)):
@@ -442,12 +540,18 @@ class InputDriver:
             dx, dy = int(x - cx), int(y - cy)
             if abs(dx) <= tol and abs(dy) <= tol:
                 return
-            if abs(dx) > 300:
-                dx = 300 if dx > 0 else -300
-            if abs(dy) > 300:
-                dy = 300 if dy > 0 else -300
+            dx = max(-127, min(127, dx))
+            dy = max(-127, min(127, dy))
             self.move_by(dx, dy)
-            time.sleep(0.004)
+            # 盯到光标真的动为止。**每轮只发了一条**，所以「变了」就等于这条
+            # 报文生效了，不会像多条拆步那样提前 break。固定 sleep 不行：一条
+            # 报文从串口到光标更新要 10~20ms（串口 0.7ms + 固件 2ms 轮询 +
+            # HID 报告 + Windows 处理），6ms 读到的是旧位置 → 重复发 → 积压。
+            deadline = time.perf_counter() + 0.03
+            while time.perf_counter() < deadline:
+                time.sleep(0.002)
+                if cursor_pos() != (cx, cy):
+                    break
 
     def mouse_down(self, button: str = "left") -> None:
         self._send_raw("MD %d" % _btn_bits(button))
