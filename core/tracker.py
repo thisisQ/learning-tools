@@ -26,6 +26,25 @@ from .matcher import Detection, _iou
 ATTACK_OBSERVATION_MAX_AGE_SEC = 0.50
 ATTACK_OBSERVATION_MAX_MISSES = 20
 
+# 04 §8「跨层怪不追」的落地口径（2026-12-03）。
+#   · 人物 pos 是**中心**（02 §3.1 cy = feet − char_h/2），加半个身位才是脚底；
+#   · 怪的 bbox 底边就是脚底（03 §3.2 模板贴外轮廓）；
+#   · 60 卡在 P1↔P2 实测落差 65px 之内，挡掉相邻平台的怪。
+# 只用来卡**框外候补**：盒内能打的一律放行，免得将来技能纵向判定超过 60 时误杀。
+PLAYER_HALF_H = 27.5
+OUT_OF_RANGE_MAX_DY = 60.0
+
+
+def mob_feet(mob, player_feet: Optional[float] = None) -> Optional[float]:
+    """怪脚底（画面 y）。取 bbox 底边；没有 bbox 才退回中心 + 半身。"""
+    bb = getattr(mob, "bbox", None)
+    if bb is not None and len(bb) >= 4:
+        return float(bb[1]) + float(bb[3])
+    c = getattr(mob, "center", None)
+    if c is not None:
+        return float(c[1]) + PLAYER_HALF_H
+    return None
+
 
 # --------------------------------------------------------------------------- 数据模型
 
@@ -391,12 +410,29 @@ class MobTracker:
         """
         cur = time.perf_counter() if now is None else float(now)
         pool = list(self.tracks if tracks is None else tracks)
+        player_feet = None
+        if player_pos is not None:
+            try:
+                player_feet = float(player_pos[1]) + PLAYER_HALF_H
+            except (TypeError, IndexError, ValueError):
+                player_feet = None
         cands: List[MonsterTarget] = []
         for t in pool:
             snap = self.snapshot(t, player_pos, attack_rect, facing, cur, rear_rect)
-            if (attack_rect is not None and not include_out_of_range
-                    and not (snap.is_in_attack_range or snap.needs_turn)):
-                continue
+            hittable = snap.is_in_attack_range or snap.needs_turn
+            if attack_rect is not None and not hittable:
+                if not include_out_of_range:
+                    continue
+                # 框外候补只捞**同层**的（04 §8 跨层怪不追）。
+                # 2026-12-03 实测：上层平台的怪被当成次优候补抢走 target，
+                # 状态机每帧「进 ATTACKING → can_reach 失败 → 退出」，6 条记录
+                # 全是出框、一次没打出去（y 溢出 187~259）。
+                # 注意这条只卡**框外**：已经在盒里的纵向上来多少都放行，
+                # 免得将来换纵向判定大的技能（around 类 up 可到 350）被误杀。
+                if player_feet is not None:
+                    feet = mob_feet(t, player_feet)
+                    if feet is None or abs(feet - player_feet) > OUT_OF_RANGE_MAX_DY:
+                        continue
             if require_fresh and not snap.is_fresh_for_attack:
                 continue
             cands.append(snap)

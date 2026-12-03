@@ -224,6 +224,34 @@ def selftest() -> int:
        "开开关后返回框外新鲜怪（战斗层靠它走逼近）",
        "返回 %s" % (p_out.describe() if p_out else "None"))
 
+    # ------------------------------------------------------------- 10c 框外候补按层过滤
+    # 2026-12-03 实测：上层平台的怪被当次优候补抢走 target → 每帧「进 ATTACKING →
+    # can_reach 失败 → 退出」，6 条打击记录全出框（y 溢出 187~259），一次没打出去。
+    print("\n[10c] 框外候补只捞同层（04 §8 跨层怪不追），盒内的一律放行")
+    tr_c = MobTracker(cfg)
+    tr_c.step([det(210100, "绿水灵", 400, 300)], ts=0.0)      # 同层（脚底差 0）、框外
+    p_same = tr_c.pick_target(player_pos=(850, 300), facing=1, attack_rect=box,
+                              include_out_of_range=True, now=0.0)
+    ck(p_same is not None and p_same.center[0] == 400,
+       "同层框外怪仍进池（逼近逻辑不受影响）",
+       "返回 %s" % (p_same.describe() if p_same else "None"))
+
+    tr_d = MobTracker(cfg)
+    tr_d.step([det(210100, "绿水灵", 400, 50)], ts=0.0)       # 上层平台，脚底差 250
+    p_up = tr_d.pick_target(player_pos=(850, 300), facing=1, attack_rect=box,
+                            include_out_of_range=True, now=0.0)
+    ck(p_up is None, "上层平台的怪不进池（不再抢 target 打空挥）",
+       "返回 %s" % (p_up.describe() if p_up else "None"))
+
+    tr_e = MobTracker(cfg)
+    tr_e.step([det(210100, "绿水灵", 700, 200)], ts=0.0)      # 脚底差 -100，但盒子够高
+    tall = (0.0, -100.0, 1200.0, 700.0)                        # 上 350 / 下 350（周身技）
+    p_in = tr_e.pick_target(player_pos=(850, 300), facing=1, attack_rect=tall,
+                            include_out_of_range=True, now=0.0)
+    ck(p_in is not None and p_in.is_in_attack_range,
+       "盒内可打的一律放行（纵向差 100 > 60 也不滤，防换大纵向技能误杀）",
+       "返回 %s" % (p_in.describe() if p_in else "None"))
+
     # ------------------------------------------------------------------ 02 §6.2 身后回身盒
     # 攻击盒改成「前方单侧、身后 0」之后，身后的怪只能靠 rear_attack_box 进来。
     # 不传 rear_rect 就是老行为：身后那只对它而言根本不存在。
