@@ -400,16 +400,8 @@ class VisionEngine:
             except Exception as e:
                 self.log("[视] 锁敌异常: %s" % e)
 
-            # 空台秒切要的「本帧有几只新鲜怪」。只数 tracker 里的新鲜轨迹，
-            # 不做平台归属换算（那要画面px:世界px 比例，全项目没标定过）——
-            # 用户 2026-12-02 的原话就是「屏幕里没怪就走」，视野内计数足够。
-            try:
-                n_fresh = len(self.tracker.fresh_tracks(now=t))
-            except Exception:
-                n_fresh = 0
-
             self.cache["ws"] = WorldState(
-                now=t, player_xy=res.player_pos, n_fresh=n_fresh,
+                now=t, player_xy=res.player_pos,
                 world_pos=((wpos.x, wpos.y) if (wpos is not None and getattr(wpos, "confident", False)) else None),
                 platform_id=(wpos.platform_id if wpos is not None else None),
                 player_found=res.player_found,

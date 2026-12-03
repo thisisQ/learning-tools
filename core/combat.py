@@ -117,10 +117,6 @@ class WorldState:
     target: Optional[object] = None                       # tracker.MonsterTarget
     platform_id: Optional[int] = None                     # 已知当前平台就填
     grounded: bool = True
-    # 本帧「新鲜」怪条数（tracker.fresh_tracks 的长度），只给空台秒切用。
-    # 用户 2026-12-02：屏幕里没怪就立刻换台，不再随机罚站 3~8 秒。
-    # 单帧 0 不可信（屏幕边缘的怪一帧有一帧无），连续计时由 PlatformPatrolFSM 做。
-    n_fresh: int = 0
 
     # ---- 便捷判定
     def fresh_target(self):
@@ -192,6 +188,9 @@ class PlatformPatrolFSM:
         self._empty_since: Optional[float] = None   # 视野连续无怪的起点（空台秒切）
         self._sweep_leg = 0                          # 0=去远端 1=回中心
         self._sweep_x: Optional[float] = None        # 当前这一段的目标世界 x
+        # 单站端到端扫屏的方向（+1 往右端 / -1 往左端）。多站模式不用它。
+        # 只在「还没定方向」时算一次，否则人一过中线就翻向，中间来回横跳。
+        self._sweep_dir: Optional[int] = None
         self._last_edge: Optional[PlatformEdge] = None
         self._last_ok = False
         self.legs_done = 0
@@ -210,6 +209,7 @@ class PlatformPatrolFSM:
         self._empty_since = None
         self._sweep_leg = 0
         self._sweep_x = None
+        self._sweep_dir = None
 
     @property
     def target_pid(self) -> Optional[int]:
@@ -323,6 +323,7 @@ class PlatformPatrolFSM:
         self.legs_done += 1
         self._sweep_leg = 0          # 每条新到的台子重新定扫屏方向
         self._sweep_x = None
+        self._sweep_dir = None
         self.phase = PatrolPhase.POSITIONING
         return self.phase
 
@@ -342,10 +343,11 @@ class PlatformPatrolFSM:
         把「边与边之间打怪绝对优先」拖掉。
 
         2026-12-03 两处收口（用户实测「没怪也走到平台尽头再折返」）：
-          · **只有一站**时整段跳过。走到远端后「下一站」还是自己，秒切回来又扫，
-            等于两端无限往返 —— 单平台测战斗时这就是纯噪声，直接回中点驻留。
-          · 多站时**远端到了就看视野**：连续 empty_sec 没怪就直接换站，不走回中心。
-            05 §2.2 的「中部驻留」是防被怪挤下去，没怪时横穿回来纯浪费。
+          · **只有一站**时不再走多站那套（走到远端后「下一站」还是自己，秒切回来又
+            扫，等于两端无限往返），改成 `_sweep_single()` 的端到端往返扫：
+            平台长了也不会站在中间干等，视野外的怪会被扫出来。
+          · 多站时**远端到了就看视野**：连续 empty_sec 没同层目标就直接换站，不走回
+            中心。05 §2.2 的「中部驻留」是防被怪挤下去，没怪时横穿回来纯浪费。
         """
         pid = self.owner.platform_of(ws)
         node = self.owner.platform_node(pid) if pid is not None else None
@@ -354,7 +356,7 @@ class PlatformPatrolFSM:
             # 不知道在哪条台 / 坐标解不出：不猜，直接驻留（旧代码在这里把 mid 扔了）
             return self._begin_dwell()
         if len(self.stops) == 1:
-            return self._begin_dwell()
+            return self._sweep_single(node, x)
         mid = 0.5 * (node.x_min + node.x_max)
         # 只在「还没定方向」时算一次远端 —— 每 tick 重算会用当前 x 判左右，
         # 人一过中线方向就反过来，在中间左右横跳永远到不了远端。
@@ -390,13 +392,69 @@ class PlatformPatrolFSM:
         self.phase = PatrolPhase.POSITIONING
         return self.phase
 
+    def _sweep_single(self, node, x: float) -> PatrolPhase:
+        """单平台端到端往返扫（用户 2026-12-03）。
+
+        只有一站时原来直接 `_begin_dwell()` 死等：屏幕外的怪永远看不见，平台长了
+        就自始至终站在中间（实测「平台过长、周围没怪了不会巡逻」）。
+
+        现在在平台两端 [x_min+sweep_edge, x_max-sweep_edge] 之间**往返扫**：
+          · 方向 `_sweep_dir` 只在没定过时算一次（朝离自己更远的那一端，先把没看过
+            的那半边看掉），到端点才掉头，绝不按实时 x 判左右（会中间来回横跳）；
+          · 每 tick 只走 sweep_step（150px，约 2s）就交还状态机 —— `_t_patrol`
+            每拍先判「能打 / 该追」，所以扫屏只在同层真没得打时推进，不会抢怪；
+          · 扫屏的 walk_to_x 挂了 `interrupt_check`（有怪进攻击盒就松手），
+            视觉 12fps 也不会「怪就在旁边还闷头走」；
+          · 平台比 sweep_min_w 还窄就直接驻留：两端都在一屏内，扫了也是原地踏步。
+        """
+        if (node.x_max - node.x_min) < self.sweep_min_w:
+            return self._begin_dwell()
+        lo = node.x_min + self.sweep_edge
+        hi = node.x_max - self.sweep_edge
+        if hi - lo <= float(self.sweep_tol):
+            return self._begin_dwell()
+        if self._sweep_dir is None:
+            self._sweep_dir = (1 if (node.x_max - x) >= (x - node.x_min) else -1)
+        tx = hi if self._sweep_dir > 0 else lo
+        if abs(x - tx) <= self.sweep_tol:
+            self._sweep_dir = -self._sweep_dir      # 到达端点 → 掉头扫另一端
+            self.phase = PatrolPhase.POSITIONING
+            return self.phase
+        step = max(-self.sweep_step, min(self.sweep_step, tx - x))
+        self.owner.motion.walk_to_x(
+            x + step, self.owner.get_player_x, tolerance=int(self.sweep_tol),
+            platform_bounds=(node.x_min, node.x_max),
+            timeout_sec=self._walk_timeout(x + step),
+            stop_event=self.owner.stop_event,
+            interrupt=self.owner.interrupt_check)
+        self.phase = PatrolPhase.POSITIONING
+        return self.phase
+
+    def _no_same_floor_target(self, ws: WorldState) -> bool:
+        """同层还有没有能打/该追的目标（用户 2026-12-03）。
+
+        原来这里和 `_dwelling` 看的是 `ws.n_fresh` —— 那是**全屏所有新鲜轨迹**，
+        包含头顶上层平台的怪。上层一直有怪时 `n_fresh > 0`，底层明明打完了也
+        不换台、不扫屏，人站着发呆（实测「周围没怪了不会巡逻」的另一半原因）。
+
+        `ws.target` 是 `pick_target(include_out_of_range=True)` 的结果，只包含
+        同层（脚底差 ≤ OUT_OF_RANGE_MAX_DY）且在平台范围内的怪；None 就是
+        「同层真没得打了」。拿这个当判据，上层有怪不影响本层判定。
+        走 `fresh_target()` 而不是裸 `target`：刚打死的那只还在 target 里挂着，
+        判死（陈旧）就该立刻扫屏/换台，不该继续站着等它。
+        """
+        fn = getattr(ws, "fresh_target", None)
+        if callable(fn):
+            return fn() is None
+        return getattr(ws, "target", None) is None
+
     def _view_empty_long(self, ws: WorldState) -> bool:
-        """视野里是否已经连续 empty_sec 没有新鲜怪（与 _dwelling 的秒切同一套计时）。
+        """视野里是否已经连续 empty_sec 没有同层目标（与 _dwelling 的秒切同一套计时）。
 
         扫屏到远端时用它决定「还要不要走回中心」：空台走回去没有意义。
         """
         now = time.perf_counter()
-        if int(getattr(ws, "n_fresh", 0) or 0) > 0:
+        if not self._no_same_floor_target(ws):
             self._empty_since = None
             return False
         if self._empty_since is None:
@@ -414,20 +472,30 @@ class PlatformPatrolFSM:
     def _dwelling(self, ws: WorldState) -> PatrolPhase:
         """空台秒切 + 超时兜底（05 §2.2 的「3~8 秒」被拆开，用户 2026-12-02 定）。"""
         now = time.perf_counter()
-        if int(getattr(ws, "n_fresh", 0)) <= 0:
+        if self._no_same_floor_target(ws):
             if self._empty_since is None:
                 self._empty_since = now
             elif now - self._empty_since >= self.empty_sec:
                 if len(self.stops) != 1:
                     self._advance_stop()
                     return self.phase
-                # 只有一站：没有「下一站」可切，继续原地驻留等怪刷（否则 idx+1 % 1
-                # 立刻回到自己 → OBSERVE → ARRIVED → 又扫一遍，无限往返）
+                # 只有一站：没有「下一站」可切（idx+1 % 1 恒回自己 → 又扫一遍的死循环），
+                # 改成回 POSITIONING 做端到端往返扫（用户 2026-12-03）。
+                # 驻留期间同层空了就出去找，不再站在中间等怪刷。
                 self._empty_since = None
+                self._sweep_dir = None
+                self.phase = PatrolPhase.POSITIONING
+                return self.phase
         else:
-            self._empty_since = None        # 看见怪：空台计时作废
-        if now >= self.dwell_until and len(self.stops) != 1:
-            self._advance_stop()
+            self._empty_since = None        # 同层看见目标：空台计时作废
+        if now >= self.dwell_until:
+            if len(self.stops) != 1:
+                self._advance_stop()
+            else:
+                # 单站驻留到上限还没进展：也去扫另一端（有怪但打不到/追不到的死角）
+                self._empty_since = None
+                self._sweep_dir = None
+                self.phase = PatrolPhase.POSITIONING
         return self.phase
 
     def _advance_stop(self) -> None:
@@ -436,6 +504,7 @@ class PlatformPatrolFSM:
         self._empty_since = None
         self._sweep_leg = 0
         self._sweep_x = None
+        self._sweep_dir = None
         self.phase = PatrolPhase.OBSERVE
 
     # ---------------------------------------------------------------- 边执行

@@ -1230,16 +1230,17 @@ def _test_sweep_dwell(ck: Check) -> None:
     ck(abs(p.x) <= 25.0, "最终停在平台中心附近（x≈0）", p.x)
 
     # ---- 2. 视野无怪：第一帧只起表，连续空了才走（防屏幕边缘一帧有一帧无）
+    #     判据是 `target is None`（同层无目标），不是 n_fresh（全屏含上层怪）。
     fsm, _box, _d, p = new_fsm()
     fsm.patrol.cur = pid
     fsm.patrol.phase = PatrolPhase.DWELLING
     fsm.patrol.dwell_until = time.perf_counter() + 99.0     # 上限给足，只考秒切
     idx0 = fsm.patrol.idx
-    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, target=None))
     ck(ph is PatrolPhase.DWELLING and fsm.patrol.idx == idx0,
        "空台第一帧只起表，不立刻切", (ph, fsm.patrol.idx))
     time.sleep(0.05)
-    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, target=None))
     ck(ph is PatrolPhase.OBSERVE and fsm.patrol.idx == idx0 + 1,
        "视野连续无怪 ≥ empty_sec → 立刻换站（不等 8 秒）", (ph, fsm.patrol.idx))
 
@@ -1248,12 +1249,15 @@ def _test_sweep_dwell(ck: Check) -> None:
     fsm.patrol.cur = pid
     fsm.patrol.phase = PatrolPhase.DWELLING
     fsm.patrol.dwell_until = time.perf_counter() + 99.0
-    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=2))
+    _live = _tgt(is_in_attack_range=False, distance=300, center=(1000, 400))
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid,
+                                    target=_live))
     ck(ph is PatrolPhase.DWELLING and fsm.patrol.idx == 0,
        "有怪且没到上限 → 留在原地打（不换站）", (ph, fsm.patrol.idx))
     fsm.patrol.dwell_until = time.perf_counter() + 0.06
     time.sleep(0.10)
-    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=2))
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid,
+                                    target=_live))
     ck(ph is PatrolPhase.OBSERVE and fsm.patrol.idx == 1,
        "有怪但到了 dwell_max → 强制换站（防卡角怪拖死）", (ph, fsm.patrol.idx))
 
@@ -1268,24 +1272,37 @@ def _test_sweep_dwell(ck: Check) -> None:
     ck(fsm.patrol._sweep_x is not None and abs(fsm.patrol._sweep_x) < 1.0,
        "窄台不扫远端，_sweep_x 直接指向中心", fsm.patrol._sweep_x)
 
-    # ---- 5. 只有一站：不扫屏、空台也不换站（2026-12-03 用户实测）
-    #    「测试就一个平台，没怪了还走到尽头再折返」。根因是 idx+1 % 1 恒回自己。
+    # ---- 5. 只有一站：端到端往返扫（2026-12-03 用户实测「周围没怪了站着干等」）
+    #    原来「只有一站」直接 _begin_dwell() 死等 —— 视野外的怪永远看不见，平台长了
+    #    就自始至终站在中间。现在在平台两端之间往返扫，每 tick 只走 sweep_step。
     fsm, _box, _d, p = new_fsm(platforms=[pid])
     fsm.pos_getter = lambda pp=p: (pp.x_now(), pp.y_now())
     p.x = -420.0
     fsm.patrol.cur = pid
     fsm.patrol.phase = PatrolPhase.ARRIVED
-    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))   # ARRIVED→站位
-    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
-    ck(ph is PatrolPhase.DWELLING and abs(p.x + 420.0) < 1.0,
-       "只有一站：不扫屏，进站位当拍就驻留、人一步没动", (ph, p.x))
-    idx0 = fsm.patrol.idx
-    time.sleep(0.05)
-    fsm.patrol.dwell_until = time.perf_counter() - 1.0        # 超时也到了
-    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
-    ck(ph is PatrolPhase.DWELLING and fsm.patrol.idx == idx0,
-       "只有一站：空台/超时都不换站（否则秒切回自己 → 又扫一遍）",
-       (ph, fsm.patrol.idx))
+    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))      # ARRIVED→站位
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
+    ck(ph is PatrolPhase.POSITIONING and fsm.patrol._sweep_dir == 1,
+       "只有一站：不再直接驻留，先朝远端扫（站左端 → 方向 +1）",
+       (ph, fsm.patrol._sweep_dir))
+    for _ in range(80):
+        if fsm.patrol._sweep_dir == -1:
+            break
+        fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
+    ck(fsm.patrol._sweep_dir == -1 and p.x > 300.0,
+       "走到右端 → 掉头扫回左边（往返，不是只走一趟）",
+       (fsm.patrol._sweep_dir, round(p.x, 1)))
+    ck(fsm.patrol.idx == 0, "只有一站：全程不换站（idx 恒 0，不秒切回自己）",
+       fsm.patrol.idx)
+
+    # 驻留中同层空了 → 转扫屏（node 拿不到的降级路径也不会死等）
+    fsm.patrol.phase = PatrolPhase.DWELLING
+    fsm.patrol._empty_since = time.perf_counter() - 1.0
+    ph = fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, target=None))
+    ck(ph is PatrolPhase.POSITIONING, "单站驻留中同层空台 → 转扫屏（不死等）", ph)
+
+    # 判据是「同层有没有目标」而不是「全屏有几只新鲜怪」：上层平台有怪不算数。
+    # （WorldState.n_fresh 这个全屏计数已经在 2026-12-03 去掉，见 _no_same_floor_target）
 
     # ---- 6. 多站 + 远端没怪：不横穿回中心，直接换站
     fsm, _box, _d, p = new_fsm()
@@ -1293,12 +1310,12 @@ def _test_sweep_dwell(ck: Check) -> None:
     p.x = -420.0
     fsm.patrol.cur = pid
     fsm.patrol.phase = PatrolPhase.ARRIVED
-    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
     fsm.patrol._empty_since = time.perf_counter() - 1.0       # 假装已经空了 1s
     for _ in range(80):
         if fsm.patrol.phase is not PatrolPhase.POSITIONING:
             break
-        fsm.patrol.tick(WorldState(player_found=True, platform_id=pid, n_fresh=0))
+        fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
     ck(fsm.patrol.idx == 1, "远端空台 → 直接换站", fsm.patrol.idx)
     ck(abs(p.x) > 200.0, "远端空台 → 不横穿回中心（人留在远端侧）", p.x)
 
