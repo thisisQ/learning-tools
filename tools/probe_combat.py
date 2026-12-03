@@ -1210,7 +1210,11 @@ def _test_sweep_dwell(ck: Check) -> None:
         return _mk_fsm(topo=tg, patrol=p2)
 
     # ---- 1. 站在左端 → 先扫右端（离自己远的那一侧），扫完回中心
+    #     远端边距 = max(sweep_edge, 技能前向射程)（2026-12-03 用户「留一个攻击距离」）。
+    #     这里钉死近战（前 95），免得跟着 config.json 里当前选的技能变。
     fsm, _box, _d, p = new_fsm()
+    fsm._cfg.setdefault("skills", {})["active"] = "melee"
+    edge = fsm.patrol._edge_now()
     fsm.pos_getter = lambda pp=p: (pp.x_now(), pp.y_now())   # 扫屏闭环读假人实时位置
     p.x = -420.0
     fsm.patrol.cur = pid
@@ -1223,8 +1227,9 @@ def _test_sweep_dwell(ck: Check) -> None:
         if fsm.patrol._sweep_x is not None:
             far.append(fsm.patrol._sweep_x)
         fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
-    ck(bool(far) and abs(far[0] - 460.0) < 1.0,
-       "站在左端(x=-420) → 先扫右端 x_max-40=460", far[:1])
+    ck(bool(far) and abs(far[0] - (500.0 - edge)) < 1.0,
+       "站在左端(x=-420) → 先扫右端 x_max-edge=%.0f（edge=射程 %.0f，不是死数 40）"
+       % (500.0 - edge, edge), far[:1])
     ck(fsm.patrol._sweep_leg == 1, "远端到点后转回中心段", fsm.patrol._sweep_leg)
     ck(fsm.patrol.phase is PatrolPhase.DWELLING, "扫完回中心 → DWELLING", fsm.patrol.phase)
     ck(abs(p.x) <= 25.0, "最终停在平台中心附近（x≈0）", p.x)
@@ -1276,6 +1281,8 @@ def _test_sweep_dwell(ck: Check) -> None:
     #    原来「只有一站」直接 _begin_dwell() 死等 —— 视野外的怪永远看不见，平台长了
     #    就自始至终站在中间。现在在平台两端之间往返扫，每 tick 只走 sweep_step。
     fsm, _box, _d, p = new_fsm(platforms=[pid])
+    fsm._cfg.setdefault("skills", {})["active"] = "melee"
+    edge = fsm.patrol._edge_now()
     fsm.pos_getter = lambda pp=p: (pp.x_now(), pp.y_now())
     p.x = -420.0
     fsm.patrol.cur = pid
@@ -1289,8 +1296,8 @@ def _test_sweep_dwell(ck: Check) -> None:
         if fsm.patrol._sweep_dir == -1:
             break
         fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
-    ck(fsm.patrol._sweep_dir == -1 and p.x > 300.0,
-       "走到右端 → 掉头扫回左边（往返，不是只走一趟）",
+    ck(fsm.patrol._sweep_dir == -1 and p.x > 500.0 - edge - 40.0,
+       "走到右端(≈%.0f) → 掉头扫回左边（往返，不是只走一趟）" % (500.0 - edge),
        (fsm.patrol._sweep_dir, round(p.x, 1)))
     ck(fsm.patrol.idx == 0, "只有一站：全程不换站（idx 恒 0，不秒切回自己）",
        fsm.patrol.idx)
@@ -1318,6 +1325,52 @@ def _test_sweep_dwell(ck: Check) -> None:
         fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
     ck(fsm.patrol.idx == 1, "远端空台 → 直接换站", fsm.patrol.idx)
     ck(abs(p.x) > 200.0, "远端空台 → 不横穿回中心（人留在远端侧）", p.x)
+
+    # ---- 7. 安全边距 = 当前技能前向射程（2026-12-03 用户：短平台会走到悬崖边）
+    #     远端/扫屏的边距直接取技能射程：近战 95 就停 95px，远程 260 就停 260px；
+    #     短台被射程吃光可扫段时直接站中间驻留，不贴边晃。
+    md2 = SimpleNamespace(mapid=999003,
+                          footholds=[{"id": 1, "x1": -200, "y1": 400, "x2": 200, "y2": 400,
+                                      "prev": 0, "next": 0}],
+                          ladders=[])
+    pg2 = PlatformGraph(md2, cfg)
+    tg2 = TopologyGraph(pg2, cfg)
+    pid2 = pg2.platforms[0].id
+
+    fsm, _box, _d, p = new_fsm()
+    fsm._cfg.setdefault("skills", {})["active"] = "ranged"
+    edge_r = fsm.patrol._edge_now()
+    ck(edge_r >= 200.0,
+       "远程技能的前向射程进了边距（edge=射程 %.0f），不是死数 40" % edge_r,
+       edge_r)
+
+    fsm2, _box2, _d2, p2v = _mk_fsm(topo=tg2, patrol={
+        "platforms": [pid2], "sweep_min_w": 320.0, "sweep_edge": 40.0,
+        "sweep_tol": 18.0, "sweep_step": 150.0, "empty_sec": 0.02, "dwell_max": 0.05})
+    fsm2._cfg.setdefault("skills", {})["active"] = "ranged"
+    fsm2.pos_getter = lambda pp=p2v: (pp.x_now(), pp.y_now())
+    p2v.x = 0.0
+    fsm2.patrol.cur = pid2
+    fsm2.patrol.phase = PatrolPhase.ARRIVED
+    fsm2.patrol.tick(WorldState(player_found=True, platform_id=pid2))
+    ph = fsm2.patrol.tick(WorldState(player_found=True, platform_id=pid2))
+    ck(ph is PatrolPhase.DWELLING and abs(p2v.x) <= 25.0,
+       "远程(前 %.0f) + 400 宽短台：可扫段被射程吃光 → 站中间驻留，不贴悬崖"
+       % round(edge_r), (ph, round(p2v.x, 1)))
+
+    fsm3, _box3, _d3, p3v = _mk_fsm(topo=tg2, patrol={
+        "platforms": [pid2, pid2 + 1], "sweep_min_w": 320.0, "sweep_edge": 40.0,
+        "sweep_tol": 18.0, "sweep_step": 150.0, "empty_sec": 0.02, "dwell_max": 0.05})
+    fsm3._cfg.setdefault("skills", {})["active"] = "ranged"
+    fsm3.pos_getter = lambda pp=p3v: (pp.x_now(), pp.y_now())
+    p3v.x = -150.0
+    fsm3.patrol.cur = pid2
+    fsm3.patrol.phase = PatrolPhase.ARRIVED
+    fsm3.patrol.tick(WorldState(player_found=True, platform_id=pid2))
+    fsm3.patrol.tick(WorldState(player_found=True, platform_id=pid2))
+    ck(fsm3.patrol._sweep_x is not None and abs(fsm3.patrol._sweep_x) < 1.0,
+       "多站 + 同一个短台：远端直接指中心（hi-lo<=tol 的保护没丢）",
+       fsm3.patrol._sweep_x)
 
 
 # --------------------------------------------------------------------------- 入口

@@ -327,6 +327,25 @@ class PlatformPatrolFSM:
         self.phase = PatrolPhase.POSITIONING
         return self.phase
 
+    def _edge_now(self) -> float:
+        """扫屏/远端的安全边距 = **脚本当前选的技能前向射程**（用户 2026-12-03 定）。
+
+        原来固定 sweep_edge=40，短平台上人一路走到悬崖边；现在留一个「攻击距离」：
+        近战 95 就停在离边 95px，远程 260 就停 260px，碎石乱击 330 就停 330px。
+        这样平台最边上那只怪刚好还在攻击盒里，既不漏打也不会被挤下悬崖。
+
+        **严格等于射程，不再 max(sweep_edge, 射程)**：技能库里最小的百裂拳也有
+        74 > 40，那个下限对任何一条技能都不会生效，留着只是让人以为边距会被抬高。
+        只有技能库读不到（射程 0）时才退回 sweep_edge 兜底。
+
+        窄台仍然走各自的 `hi - lo <= sweep_tol` 保护：两端都在射程内就直接驻留。
+        """
+        try:
+            r = float(self.owner.attack_reach_x())
+        except Exception:
+            r = 0.0
+        return r if r > 0.0 else float(self.sweep_edge)
+
     def _positioning(self, ws: WorldState) -> PatrolPhase:
         """宽台先扫远端，再回中心驻留。
 
@@ -358,17 +377,20 @@ class PlatformPatrolFSM:
         if len(self.stops) == 1:
             return self._sweep_single(node, x)
         mid = 0.5 * (node.x_min + node.x_max)
+        edge = self._edge_now()
+        lo_e, hi_e = node.x_min + edge, node.x_max - edge
         # 只在「还没定方向」时算一次远端 —— 每 tick 重算会用当前 x 判左右，
         # 人一过中线方向就反过来，在中间左右横跳永远到不了远端。
         if self._sweep_leg == 0 and self._sweep_x is None:
-            if (node.x_max - node.x_min) < self.sweep_min_w:
+            if ((node.x_max - node.x_min) < self.sweep_min_w
+                    or (hi_e - lo_e) <= float(self.sweep_tol)):
+                # 窄台 / 射程把可扫段吃掉：不扫，直接回中心驻留
                 self._sweep_leg = 1                     # 窄台：不扫，直接回中心
                 self._sweep_x = mid
             else:
-                # 走向离自己远的那一端，留 sweep_edge 边距（04 §5 边缘安全冗余）
-                far = ((node.x_max - self.sweep_edge)
-                       if (node.x_max - x) >= (x - node.x_min)
-                       else (node.x_min + self.sweep_edge))
+                # 走向离自己远的那一端，留 edge 边距（04 §5 边缘安全冗余；
+                # edge 跟着攻击距离走，见 _edge_now）
+                far = hi_e if (node.x_max - x) >= (x - node.x_min) else lo_e
                 self._sweep_x = far
         tx = self._sweep_x if self._sweep_x is not None else mid
         if abs(x - tx) <= self.sweep_tol:
@@ -398,7 +420,8 @@ class PlatformPatrolFSM:
         只有一站时原来直接 `_begin_dwell()` 死等：屏幕外的怪永远看不见，平台长了
         就自始至终站在中间（实测「平台过长、周围没怪了不会巡逻」）。
 
-        现在在平台两端 [x_min+sweep_edge, x_max-sweep_edge] 之间**往返扫**：
+        现在在平台两端 [x_min+edge, x_max-edge] 之间**往返扫**（edge 见 `_edge_now`，
+        跟着当前技能射程走，2026-12-03）：
           · 方向 `_sweep_dir` 只在没定过时算一次（朝离自己更远的那一端，先把没看过
             的那半边看掉），到端点才掉头，绝不按实时 x 判左右（会中间来回横跳）；
           · 每 tick 只走 sweep_step（150px，约 2s）就交还状态机 —— `_t_patrol`
@@ -409,8 +432,9 @@ class PlatformPatrolFSM:
         """
         if (node.x_max - node.x_min) < self.sweep_min_w:
             return self._begin_dwell()
-        lo = node.x_min + self.sweep_edge
-        hi = node.x_max - self.sweep_edge
+        edge = self._edge_now()
+        lo = node.x_min + edge
+        hi = node.x_max - edge
         if hi - lo <= float(self.sweep_tol):
             return self._begin_dwell()
         if self._sweep_dir is None:
@@ -634,6 +658,11 @@ class CombatFSM:
                  stop_event=None, hwnd: int = 0) -> None:
         c = (cfg or {}) if isinstance(cfg, dict) else {}
         cb = dict(c.get("combat") or {})
+        # 保留配置引用：巡逻的扫屏安全边距要按**当前技能射程**算（attack_reach_x）。
+        # UI 换技能直接改这个 dict，所以每拍读到的都是最新的那条技能。
+        self._cfg = c
+        self._reach_key = None                   # (技能ID, 技能表 mtime) → 缓存键
+        self._reach_val = 0.0
         self.driver = driver
         self.motion = motion
         self.topo = topo
@@ -753,6 +782,28 @@ class CombatFSM:
     def hold_radius(self) -> float:
         """定点半径（世界 px）= k × 一个身位宽。用户定了不设上限。"""
         return max(8.0, float(self.hold_k) * float(self.hold_body_w))
+
+    def attack_reach_x(self) -> float:
+        """当前技能的前向射程（画面 px，100% 缩放下 = 世界 px）。
+
+        只给巡逻算安全边距用（`PlatformPatrolFSM._edge_now`）：站在平台边上的怪
+        要打得着，人就得停在离悬崖一个「攻击距离」的地方。用户 2026-12-03：
+        「短平台打怪巡逻会走到平台边缘，安全距离留一个攻击距离的空间」。
+
+        每拍都要取，所以按 (技能ID, 技能表 mtime) 缓存 —— `skills.table()` 内部
+        会 `getmtime` 一次，40Hz 白白多做 syscall。换技能 / 重建技能表会自动失效。
+        读不到就返回 0（巡逻那边退回固定的 sweep_edge）。
+        """
+        try:
+            from . import skills as _sk
+            sid = str((self._cfg.get("skills") or {}).get("active") or "")
+            key = (sid, _sk.stamp())
+            if self._reach_key != key:
+                self._reach_key = key
+                self._reach_val = float(_sk.geometry(self._cfg).get("reach_x") or 0.0)
+            return self._reach_val
+        except Exception:
+            return 0.0
 
     def stop(self) -> None:
         try:

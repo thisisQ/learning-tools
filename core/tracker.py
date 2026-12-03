@@ -393,7 +393,9 @@ class MobTracker:
                     now: Optional[float] = None) -> Optional[MonsterTarget]:
         """技能/普攻要打谁。返回 None = 视野里没有可打的目标。
 
-        优先序（03 §7.1）：攻击盒内 > 方位一致 > 距离近。
+        优先序（03 §7.1）：攻击盒内 > 只需转身 > 距离近。
+        **方位一致只在「已经打得到」时算数**（2026-12-03）：盒外要跑过去打的怪
+        纯比距离，否则面朝方向远处的怪会把身后更近的那只压下去。
         保持（§7.2）：0.6s 内锁过、且**仍打得到**就继续打它，防单帧抖动来回换目标。
         怪被打死（漏检变陈旧）或自己走出盒 → 立刻解锁换下一只。
 
@@ -488,7 +490,13 @@ class MobTracker:
             # 02 §6.2：能直接打 > 只需转身 > 其它
             reach = 0 if c.is_in_attack_range else (1 if c.needs_turn else 2)
             same_side = 0 if (c.relative_direction == ("right" if facing >= 0 else "left")) else 1
-            return (reach, (same_side if prefer_facing else 0), c.distance)
+            # 朝向只在**已经打得到**（盒内 / 只需转身）时当偏好项；要迈步去追的
+            # 框外怪一律纯就近（2026-12-03 用户实测）。
+            # 原来看 same_side：面朝方向 400px 外有只怪，就会把身后 120px 那只压下去，
+            # 先跑远的再回头 —— 看着像「无视身后更近的怪」。框外那只反正要走过去，
+            # 走哪边都是走，就近最短。
+            return (reach, (same_side if (prefer_facing and reach < 2) else 0),
+                    c.distance)
 
         best = min(cands, key=key)
         if best.track_id != self._locked_id:

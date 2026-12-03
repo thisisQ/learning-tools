@@ -23,7 +23,7 @@
   },
   "patrol": {
     "platforms": [
-      1
+      18
     ],
     "mode": "platform",
     "hold": {

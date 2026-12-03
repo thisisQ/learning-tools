@@ -252,6 +252,26 @@ def selftest() -> int:
        "盒内出现目标 → 立刻放弃框外锁（优先保框内，不再出框）",
        "锁了 %s" % (p.describe() if p else "None"))
 
+    print("\n[9c] 朝向偏好只管「已经打得到」：框外追怪纯就近（2026-12-03 用户实测）")
+    # 现象：身后 120px 有怪，脚本却先去追面朝方向 400px 外那只。原因是 key(c) 里
+    # same_side 排在 distance 前面，且对 reach==2（框外要跑过去）也生效。
+    tri = MobTracker(cfg)
+    p = tri.pick_target(tracks=[traj(401, 1200, 300, 0.0),   # 面朝方向（右）410px
+                                traj(402, 650, 300, 0.0)],   # 身后 140px
+                        player_pos=(790, 300), facing=1, attack_rect=boxf,
+                        include_out_of_range=True, now=0.0)
+    ck(p is not None and p.track_id == 402,
+       "框外候补纯比距离：身后 140px 的那只优先于面朝方向 410px 那只",
+       "锁了 %s" % (p.describe() if p else "None"))
+
+    trj = MobTracker(cfg)
+    p = trj.pick_target(tracks=[traj(411, 760, 300, 0.0),    # 盒内、身后侧（d=30）
+                                traj(412, 880, 300, 0.0)],   # 盒内、面朝方向（d=90）
+                        player_pos=(790, 300), facing=1, attack_rect=boxf, now=0.0)
+    ck(p is not None and p.track_id == 412,
+       "盒内仍然优先面朝那只（朝向偏好没被一起删掉）",
+       "锁了 %s" % (p.describe() if p else "None"))
+
     print("\n[10] 只打攻击盒内 + 只打新鲜目标")
     tr = MobTracker(cfg)
     tr.step([det(210100, "绿水灵", 400, 300), det(210100, "绿水灵", 900, 300)], ts=0.0)
