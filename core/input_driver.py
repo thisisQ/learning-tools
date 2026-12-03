@@ -5,16 +5,31 @@
 发出去的，游戏侧看到的是硬件设备。塞进同一个类里会让人误以为两条路可以互换，
 实际上时序特性完全不同，所以这里只保留一条通道。
 
-协议（与固件约定）：
-    ID                       -> ID:SingleAutoPico
+协议（与固件 `固件/code.py` v1.1 约定，**以固件为准**）：
+    ID                       -> ID:SingleAutoPico:1.1
     KD <hid>                 -> 按下
     KU <hid>                 -> 抬起
     PRESS <hid> <ms>         -> 端侧原子按下-延时-抬起（不受串口抖动影响）
-    RELEASE                  -> 全部松开
+    MACRO <gap> <hold> <c,c,..> -> 端侧连招
+    RELEASE                  -> 全部松开（键盘 + 鼠标按钮）
+    MM <dx> <dy>             -> 鼠标**相对**移动，单包 -127..127
+    MC <btn>                 -> 点击（端侧按下-20ms-抬起，1=左 2=右 4=中）
+    MD <btn> / MU <btn>      -> 按下 / 抬起
+    MW <delta>               -> 滚轮（一格 120，正上负下，固件自己拆 ±127）
+
+2026-12-03 修正：旧版这里写的是 `MM=x y 绝对`/`MR`/`CLICK`/`WHEEL`，**四条全部
+不存在于固件**（固件只认 MM/MC/MD/MU/MW）。以前没暴露是因为 HUD 里没有鼠标入口。
+绝对定位靠 `move_to()` 读 `GetCursorPos` 闭环，不靠固件。
+
+并发：`_send` / `_send_raw` 共用一把锁。控鼠伺服线程（60Hz）与主线程的按键 /
+`release_all()` 会同时写串口，不加锁会串包（Pico 是按行解析的，半个包就成 ERR）。
+鼠标路径走 `_send_raw`，**不吃 `random_delay_ms`**：那条随机延时是给键盘做拟人
+节奏的，60Hz 一拍只有 16.7ms，白睡 0~8ms 等于丢掉半个控制周期。
 """
 
 from __future__ import annotations
 
+import ctypes
 import random
 import threading
 import time
@@ -54,6 +69,33 @@ def hid_of(key: str) -> int:
         if k == "0":
             return 0x27
     raise ValueError("未知按键: %s" % key)
+
+
+_BTN_BITS = {"left": 1, "right": 2, "middle": 4}
+
+
+def _btn_bits(button: str) -> int:
+    """按钮名 → 固件位值。**中键是 4，不是 3**（旧代码写 3，那是"左+右"）。"""
+    return _BTN_BITS.get(str(button).strip().lower(), 1)
+
+
+_user32 = ctypes.windll.user32
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def cursor_pos() -> Tuple[int, int]:
+    """系统光标屏幕坐标。**只给闭环定位用，不是游戏内准星位置**。
+
+    岩石区里游戏画的是自绘绿准星，系统光标可能被隐藏或锁死；`move_to()` 依赖
+    这个读数收敛，所以探针必须先验「发 MM 后它到底动不动」。不动就只能改用
+    屏幕检测绿准星做闭环（lie 模块的方案）。
+    """
+    p = _POINT()
+    _user32.GetCursorPos(ctypes.byref(p))
+    return int(p.x), int(p.y)
 
 
 def list_ports() -> List[Tuple[str, str]]:
@@ -115,6 +157,9 @@ class InputDriver:
         self.verified = False
         self._ser = None
         self._held: set = set()
+        # 串口写锁（2026-12-03）。控鼠伺服线程 60Hz 写 MM，主线程同时可能写 KD/KU
+        # 或 RELEASE；固件按行解析，两行交错就成半包 ERR 加一个丢掉的按键。
+        self._lock = threading.Lock()
         # 固件回包读线程（2026-12-02）。固件对每条命令都 reply 一行，
         # 以前从不读：CDC 缓冲堆满后 reply 静默失败，连 `WATCHDOG:released`
         # 这种「按键被固件松开了」的告警也一起丢掉。
@@ -260,22 +305,41 @@ class InputDriver:
         self._ser = None
 
     # ---------------------------------------------------------------- 底层
-    def _send(self, line: str) -> bool:
+    def _write(self, line: str) -> bool:
+        """真正落串口：**唯一**的写入口，锁在这一层。
+
+        锁只包 write+flush（微秒级），不包随机延时，否则 60Hz 的控鼠线程会被
+        键盘的拟人延时堵在后面。
+        """
         if not self._ser or not self.verified:
             return False
         if self.paused and not line.startswith("RELEASE"):
             return False
-        try:
-            self._ser.write((line + "\n").encode("utf-8"))
-            self._ser.flush()
-        except Exception as e:
-            self.log("[Pico] 写入失败: %s" % e)
-            self.verified = False
+        with self._lock:
+            try:
+                self._ser.write((line + "\n").encode("utf-8"))
+                self._ser.flush()
+            except Exception as e:
+                self.log("[Pico] 写入失败: %s" % e)
+                self.verified = False
+                return False
+        return True
+
+    def _send(self, line: str) -> bool:
+        """键盘路径：写完后按 `random_delay_ms` 做拟人扰动。"""
+        if not self._write(line):
             return False
         if self.random_delay_ms:
             # 拟人化：给每帧按键周期加一点高斯扰动，避免固定节奏
             time.sleep(random.uniform(0, self.random_delay_ms) / 1000.0)
         return True
+
+    def _send_raw(self, line: str) -> bool:
+        """鼠标 / 伺服路径：写完立刻返回，不加拟人延时。
+
+        60Hz 一拍 16.7ms，`random_delay_ms=8` 会白睡掉最多 48% 的控制周期。
+        """
+        return self._write(line)
 
     # ---------------------------------------------------------------- 键盘
     def key_down(self, key: str) -> None:
@@ -339,21 +403,70 @@ class InputDriver:
         return bool(self._ser) and self.verified
 
     # ---------------------------------------------------------------- 鼠标
-    def move_to(self, x: int, y: int) -> None:
-        self._send("MM %d %d" % (int(x), int(y)))
+    # 全部走 `_send_raw`：鼠标是控制回路，不吃拟人延时。
+    def position(self) -> Tuple[int, int]:
+        """系统光标坐标。**不是**游戏内准星；岩石区可能读不到真实值。"""
+        return cursor_pos()
 
     def move_by(self, dx: int, dy: int) -> None:
-        self._send("MR %d %d" % (int(dx), int(dy)))
+        """相对移动（固件 `MM`）。单包 ±127，超出自动拆步。
+
+        拆步之间留 2ms：Pico 每收一条就 `send_mouse()` 一次，背靠背连发会被
+        USB 缓冲合并成一条报告，位移丢掉。单步（60Hz 伺服的常态）不打这个
+        sleep，避免给控制周期加无谓开销。
+        """
+        dx, dy = int(dx), int(dy)
+        if not dx and not dy:
+            return
+        steps = []
+        while abs(dx) > 127 or abs(dy) > 127:
+            sx = max(-127, min(127, dx))
+            sy = max(-127, min(127, dy))
+            steps.append((sx, sy))
+            dx -= sx
+            dy -= sy
+        steps.append((dx, dy))
+        for i, (sx, sy) in enumerate(steps):
+            self._send_raw("MM %d %d" % (sx, sy))
+            if i + 1 < len(steps):
+                time.sleep(0.002)
+
+    def move_to(self, x: int, y: int, max_iter: int = 8, tol: int = 2) -> None:
+        """闭环绝对定位：读真实光标 → 算差值 → 相对移动 → 再读。
+
+        单轮限 300px，避开 Windows 指针加速在大步长上的非线性区。
+        前提是 `GetCursorPos` 在这款游戏里读数有效——探针 `probe_mouse` 验这一条。
+        """
+        for _ in range(max(1, max_iter)):
+            cx, cy = cursor_pos()
+            dx, dy = int(x - cx), int(y - cy)
+            if abs(dx) <= tol and abs(dy) <= tol:
+                return
+            if abs(dx) > 300:
+                dx = 300 if dx > 0 else -300
+            if abs(dy) > 300:
+                dy = 300 if dy > 0 else -300
+            self.move_by(dx, dy)
+            time.sleep(0.004)
+
+    def mouse_down(self, button: str = "left") -> None:
+        self._send_raw("MD %d" % _btn_bits(button))
+
+    def mouse_up(self, button: str = "left") -> None:
+        self._send_raw("MU %d" % _btn_bits(button))
 
     def click(self, x: Optional[int] = None, y: Optional[int] = None,
               hold: float = 0.04, button: str = "left") -> None:
+        """点击。`hold` 已无用——按下-抬起的间隔由**固件**固定 20ms，
+        这样才能保证不管串口抖动都能形成一个合法点击。参数留着只是为了
+        不破坏调用方签名。"""
         if x is not None and y is not None:
             self.move_to(x, y)
             time.sleep(0.02)
-        b = {"left": 1, "right": 2, "middle": 3}.get(button, 1)
-        self._send("CLICK %d %d" % (b, int(max(0.01, hold) * 1000)))
+        self._send_raw("MC %d" % _btn_bits(button))
 
     def wheel(self, delta: int, x: Optional[int] = None, y: Optional[int] = None) -> None:
+        """滚轮，一格 120，正上负下。±127 的拆步由固件做。"""
         if x is not None and y is not None:
             self.move_to(x, y)
-        self._send("WHEEL %d" % int(delta))
+        self._send_raw("MW %d" % int(delta))
