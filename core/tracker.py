@@ -218,7 +218,11 @@ class MobTracker:
         self.vel_floor = float(c.get("vel_floor", 0.2))
         self.ema_alpha = float(c.get("ema_alpha", 0.65))
         self.pos_alpha = float(c.get("pos_alpha", 0.75))
-        self.hold_sec = float(c.get("hold_sec", 0.15))
+        # §7.2 锁定保持窗口。0.15 → 0.6（2026-12-03）：
+        # 本机视觉 12fps，0.15s 只撑 1~2 帧 —— 刚进 ATTACKING 下一拍就换给框外怪，
+        # `can_reach()` 当场 False，日志 6 条全是「出框」一次没打出去。
+        # 0.6s ≈ 7 帧，够走完「进状态 → 转身 → 出手」；打死/出盒立刻释放，不空等。
+        self.hold_sec = float(c.get("hold_sec", 0.6))
         self.max_age = float(c.get("attack_max_age", ATTACK_OBSERVATION_MAX_AGE_SEC))
         self.max_misses_for_attack = int(c.get("attack_max_misses",
                                                ATTACK_OBSERVATION_MAX_MISSES))
@@ -390,7 +394,8 @@ class MobTracker:
         """技能/普攻要打谁。返回 None = 视野里没有可打的目标。
 
         优先序（03 §7.1）：攻击盒内 > 方位一致 > 距离近。
-        保持（§7.2）：0.15s 内锁过且仍新鲜就继续打它，防单帧抖动来回换目标。
+        保持（§7.2）：0.6s 内锁过、且**仍打得到**就继续打它，防单帧抖动来回换目标。
+        怪被打死（漏检变陈旧）或自己走出盒 → 立刻解锁换下一只。
 
         02 §6.2 补充：身后回身盒（rear_rect）命中的目标也算候选，标记
         `needs_turn=True`，优先级低于前盒。战斗层看到它先转身再打。
@@ -455,16 +460,29 @@ class MobTracker:
                 continue
             cands.append(snap)
         st["got"] = len(cands)
+        st["hold"] = 0     # 本次是否吃了保持锁（1=沿用上一拍的目标）
+        st["drop"] = 0     # 锁未过期但目标已打不到 → 提前释放换人
         self.last_pick_stats = st
         if not cands:
             self._locked_id = None
             return None
 
-        # Hold Latch：先看上一轮锁的那只还在不在
+        # Hold Latch（§7.2）：上一拍锁的那只还在，而且**现在还打得到**，就继续打它。
+        # 2026-12-03 两条补充（用户口径）：
+        #   · 优先保框内目标 —— 锁只对「盒内 / 可转身」生效；框外候补一律重排，
+        #     否则会出现「盒里有 1 只，却锁着 200px 外那只」→ 记录出框、退出。
+        #   · 死怪/失踪立刻解锁 —— cands 已经滤过 require_fresh（陈旧/漏检的不在池里，
+        #     轨迹被回收的在上一步就清了 _locked_id），这里再兜「还在视野但走出了盒」：
+        #     立刻换下一只，绝不为了这半秒锁着打空的。
         if self._locked_id is not None and cur < self._locked_until:
             for c in cands:
-                if c.track_id == self._locked_id:
+                if c.track_id != self._locked_id:
+                    continue
+                if c.is_in_attack_range or c.needs_turn:
+                    st["hold"] = 1
                     return c
+                st["drop"] = 1
+                break
 
         def key(c: MonsterTarget):
             # 02 §6.2：能直接打 > 只需转身 > 其它

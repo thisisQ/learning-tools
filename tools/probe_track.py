@@ -179,7 +179,7 @@ def selftest() -> int:
        "tracks=%d" % len(tr2.tracks))
 
     # ---------------------------------------------------------------- 9 锁敌保持
-    print("\n[9] 锁敌 + 保持窗口（§7.2）：0.15s 内不许换目标")
+    print("\n[9] 锁敌 + 保持窗口（§7.2）：0.6s 内不许换目标")
     tr = MobTracker(cfg)
     wide = (0.0, 0.0, 1366.0, 768.0)
     tr.step([det(210100, "绿水灵", 800, 300), det(210100, "绿水灵", 812, 300)], ts=0.0)
@@ -188,15 +188,69 @@ def selftest() -> int:
        "锁了 %s" % (str(p.center) if p else "None"))
     locked = p.track_id
     # 锁定的那只往右跑远了，另一只站着不动 —— 严格按距离已经该换了
-    tr.step([det(210100, "绿水灵", 830, 300), det(210100, "绿水灵", 812, 300)], ts=0.05)
-    p = tr.pick_target(player_pos=(790, 300), facing=1, attack_rect=wide, now=0.05)
-    ck(p is not None and p.track_id == locked, "保持窗口内不换目标",
+    tr.step([det(210100, "绿水灵", 830, 300), det(210100, "绿水灵", 812, 300)], ts=0.30)
+    p = tr.pick_target(player_pos=(790, 300), facing=1, attack_rect=wide, now=0.30)
+    ck(p is not None and p.track_id == locked, "保持窗口内 0.30s 不换目标（12fps 下 0.15s 只够 1~2 帧）",
        "换成 %s（d=%.0f）" % (p.track_id if p else "None", p.distance if p else -1))
-    tr.step([det(210100, "绿水灵", 860, 300), det(210100, "绿水灵", 812, 300)], ts=0.20)
-    p = tr.pick_target(player_pos=(790, 300), facing=1, attack_rect=wide, now=0.20)
+    tr.step([det(210100, "绿水灵", 860, 300), det(210100, "绿水灵", 812, 300)], ts=0.70)
+    p = tr.pick_target(player_pos=(790, 300), facing=1, attack_rect=wide, now=0.70)
     ck(p is not None and p.track_id != locked and abs(p.center[0] - 812) <= 3,
        "窗口过期后改锁更近的那只（cx≈812）",
        "锁了 %s" % (str(p.center) if p else "None"))
+
+    # ------------------------------------------------- 9b 保持锁的释放条件（2026-12-03）
+    # 用户口径：0.6s 只给「还打得到」的目标吃。怪被打死（漏检变陈旧）/ 自己走出盒
+    # 就立刻释放换下一只，不许为了这半秒锁着打空的；盒内有目标时不许锁框外候补。
+    print("\n[9b] 保持锁释放：死了 / 出盒立刻换人，盒内优先于框外")
+    from core.tracker import TrackedMob
+
+    def traj(tid: int, cx: float, cy: float, ts: float,
+             w: float = 40.0, h: float = 40.0) -> TrackedMob:
+        return TrackedMob(track_id=tid, name="绿水灵",
+                          bbox=(int(cx - w / 2), int(cy - h / 2), int(w), int(h)),
+                          cx=float(cx), cy=float(cy), w=w, h=h, score=0.90,
+                          last_update_ts=ts, last_track_ts=ts,
+                          attack_observation_hard_timeout_sec=0.30)
+
+    boxf = (750.0, 250.0, 900.0, 350.0)       # 前盒：以 anchor(=cx,cy) 判框
+
+    trf = MobTracker(cfg)
+    p = trf.pick_target(tracks=[traj(101, 800, 300, 0.0), traj(102, 880, 300, 0.0)],
+                        player_pos=(790, 300), facing=1, attack_rect=boxf, now=0.0)
+    ck(p is not None and p.track_id == 101, "先锁盒内最近的那只（#101，d=10）",
+       "锁了 %s" % (p.describe() if p else "None"))
+    # ① 同一只往右滑出盒（还在视野里，只是打不到了）
+    p = trf.pick_target(tracks=[traj(101, 920, 300, 0.10), traj(102, 880, 300, 0.10)],
+                        player_pos=(790, 300), facing=1, attack_rect=boxf, now=0.10)
+    ck(p is not None and p.track_id == 102,
+       "锁定目标走出攻击盒 → 立刻换下一只（不等 0.6s）",
+       "锁了 %s" % (p.describe() if p else "None"))
+
+    # ② 被打死：漏检后时间戳不再更新 → 0.4s 后已陈旧，池里根本没有它
+    trg = MobTracker(cfg)
+    p = trg.pick_target(tracks=[traj(201, 800, 300, 0.0), traj(202, 880, 300, 0.0)],
+                        player_pos=(790, 300), facing=1, attack_rect=boxf, now=0.0)
+    locked_g = p.track_id if p else None
+    p = trg.pick_target(tracks=[traj(201, 800, 300, 0.0),      # 死亡后不再刷新
+                                traj(202, 880, 300, 0.40)],
+                        player_pos=(790, 300), facing=1, attack_rect=boxf, now=0.40)
+    ck(locked_g == 201 and p is not None and p.track_id == 202,
+       "锁定目标被打死变陈旧 → 立刻换下一只（不对尸体空挥）",
+       "锁了 %s" % (p.describe() if p else "None"))
+
+    # ③ 盒内优先：上一拍锁的是框外候补，这一拍盒里出现目标 → 立刻放弃框外锁
+    trh = MobTracker(cfg)
+    p = trh.pick_target(tracks=[traj(301, 400, 300, 0.0)], player_pos=(790, 300),
+                        facing=1, attack_rect=boxf,
+                        include_out_of_range=True, now=0.0)
+    ck(p is not None and p.track_id == 301, "框外同层怪仍能被锁（逼近要靠它）",
+       "锁了 %s" % (p.describe() if p else "None"))
+    p = trh.pick_target(tracks=[traj(301, 400, 300, 0.10), traj(302, 800, 300, 0.10)],
+                        player_pos=(790, 300), facing=1, attack_rect=boxf,
+                        include_out_of_range=True, now=0.10)
+    ck(p is not None and p.track_id == 302,
+       "盒内出现目标 → 立刻放弃框外锁（优先保框内，不再出框）",
+       "锁了 %s" % (p.describe() if p else "None"))
 
     print("\n[10] 只打攻击盒内 + 只打新鲜目标")
     tr = MobTracker(cfg)

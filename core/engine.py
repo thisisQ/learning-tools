@@ -390,11 +390,13 @@ class VisionEngine:
                     if _st and (t - getattr(self, "_pool_log_at", 0.0)) >= 0.5:
                         self._pool_log_at = t
                         self.log("[锁] 池%d 盒%d 转身%d 同层框外%d 切%d 陈旧%d "
-                                 "dy最小%s → 选%d" % (
+                                 "dy最小%s → 选%d%s" % (
                                      _st["pool"], _st["box"], _st["turn"],
                                      _st["far_same"], _st["far_cut"], _st["stale"],
                                      "-" if _st["dy_min"] is None
-                                     else "%.0f" % _st["dy_min"], _st["got"]))
+                                     else "%.0f" % _st["dy_min"], _st["got"],
+                                     " 持锁" if _st.get("hold")
+                                     else (" 解锁" if _st.get("drop") else "")))
             except Exception as e:
                 self.log("[视] 锁敌异常: %s" % e)
 
