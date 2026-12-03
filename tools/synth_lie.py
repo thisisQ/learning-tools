@@ -183,11 +183,16 @@ def apply_target(base: np.ndarray, sdf_full: np.ndarray, p: RefractParams,
 # ---------------------------------------------------------------- 底图
 
 
-def clean_base(frame_paths, hole_center, hole_r=95):
-    """取一张真实帧做底图，并把它自己那处真目标用「半周期帧」的同一块填掉。
+def clean_base(frame_paths, hole_center, hole_r=88):
+    """取一张真实帧做底图，并把它自己那处真目标用「同相位帧」的同一块填掉。
 
-    F120 / F223 背景相位差半周期，但实测整幅相位相关 shift < 2px，
+    F120 / F223 / F327 三帧背景**完全同相位**（整周期 ~103 帧，=6.28s，
+    对上 spec 的 bg_omega_rad_s=1.0），两两局部 NCC 可达 1.000、差分只剩目标 blob，
     所以可以直接用后者的同位置像素盖掉前者身上的目标。
+
+    注意：除了这三帧以外的任意两帧背景都**对不上**（实测全幅搜最优平移 ncc 仅 0.2~0.6），
+    背景是 ExactR0xyWave 波场而不是刚体平移，所以底图无法靠平移合成，
+    只能用这一张 + 随机裁窗/小位移来造多样性。
     """
     a = cv2.imread(frame_paths[0], cv2.IMREAD_COLOR)
     b = cv2.imread(frame_paths[1], cv2.IMREAD_COLOR)
@@ -282,6 +287,220 @@ def preview(args):
     print("saved:", os.path.join(args.outdir, "b0_variety.png"))
 
 
+# ---------------------------------------------------------------- 批量合成
+
+
+def make_crosshair(size=34):
+    """按实测参数画一个绿准星（34x34、面积 427、BGR≈(3,236,109)）。
+
+    直接从真实帧抠会带一圈岩石底色雾（alpha 羽化把周围像素也贴上去了），
+    程序画反而干净，且遮挡效果一致 —— 目的是让模型别把准星当特征。
+    """
+    s = size
+    img = np.zeros((s, s, 3), np.uint8)
+    a = np.zeros((s, s), np.uint8)
+    c = (s // 2, s // 2)
+    col = (3, 236, 109)
+    cv2.circle(img, c, 14, col, 2, cv2.LINE_AA)
+    cv2.circle(a, c, 14, 255, 2, cv2.LINE_AA)
+    cv2.line(img, (c[0] - 6, c[1]), (c[0] + 6, c[1]), col, 2, cv2.LINE_AA)
+    cv2.line(img, (c[0], c[1] - 6), (c[0], c[1] + 6), col, 2, cv2.LINE_AA)
+    cv2.circle(img, c, 2, col, -1, cv2.LINE_AA)
+    cv2.line(a, (c[0] - 6, c[1]), (c[0] + 6, c[1]), 255, 2, cv2.LINE_AA)
+    cv2.line(a, (c[0], c[1] - 6), (c[0], c[1] + 6), 255, 2, cv2.LINE_AA)
+    cv2.circle(a, c, 2, 255, -1, cv2.LINE_AA)
+    return img, a
+
+
+def grab_crosshair(frame, pad=2):
+    """从真实帧里抠一个绿准星（带 alpha）。保留给需要真实纹理的场合。"""
+    b, g, r = cv2.split(frame.astype(np.int16))
+    m = ((g - np.maximum(r, b) > 40) & (g > 120)).astype(np.uint8)
+    if m.sum() < 30:
+        return None
+    ys, xs = np.nonzero(m)
+    x0, y0 = max(0, xs.min() - pad), max(0, ys.min() - pad)
+    x1 = min(frame.shape[1], xs.max() + pad + 1)
+    y1 = min(frame.shape[0], ys.max() + pad + 1)
+    crop = frame[y0:y1, x0:x1].copy()
+    # 二值 alpha + 1px 羽化：羽化太宽会把周围岩石半透明贴上去，形成一眼可见的雾块
+    a = cv2.GaussianBlur(m[y0:y1, x0:x1] * 255, (3, 3), 0.6)
+    return crop, a
+
+
+def paste_crosshair(img, ch, rng, at=None):
+    crop, a = ch
+    h, w = crop.shape[:2]
+    H, W = img.shape[:2]
+    if h >= H or w >= W:
+        return img
+    if at is None:
+        x = int(rng.integers(0, W - w + 1))
+        y = int(rng.integers(0, H - h + 1))
+    else:
+        x = int(np.clip(at[0] - w // 2, 0, W - w))
+        y = int(np.clip(at[1] - h // 2, 0, H - h))
+    roi = img[y:y + h, x:x + w].astype(np.float32)
+    al = (a.astype(np.float32) / 255.0)[..., None]
+    img[y:y + h, x:x + w] = np.clip(
+        crop.astype(np.float32) * al + roi * (1 - al), 0, 255).astype(np.uint8)
+    return img
+
+
+def photometric(img, rng):
+    """光度增强：亮度/对比度/gamma/轻模糊/噪声。抓屏与编码差异都靠它兜。"""
+    f = img.astype(np.float32) * rng.uniform(0.88, 1.12) + rng.uniform(-10, 10)
+    m = float(f.mean())
+    f = (f - m) * rng.uniform(0.92, 1.10) + m
+    if rng.random() < 0.45:
+        f = 255.0 * np.power(np.clip(f, 0, 255) / 255.0, rng.uniform(0.88, 1.15))
+    out = np.clip(f, 0, 255).astype(np.uint8)
+    if rng.random() < 0.30:
+        out = cv2.GaussianBlur(out, (0, 0), rng.uniform(0.3, 0.7))
+    if rng.random() < 0.45:
+        out = np.clip(out.astype(np.float32) +
+                      rng.normal(0, rng.uniform(1.0, 3.0), out.shape),
+                      0, 255).astype(np.uint8)
+    return out
+
+
+def jitter_base(base, rng, max_shift=12.0, max_rot=1.2, max_scale=0.03):
+    """模拟相邻时刻的背景：小位移 + 微旋转缩放。
+
+    实测背景每帧真实位移 6~11px（225px 振幅 / 6.28s），所以 ±12px 在物理上合理；
+    而背景并非刚体平移（波场），大位移会造出游戏里不存在的纹理，故不做大范围平移。
+    """
+    h, w = base.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), rng.uniform(-max_rot, max_rot),
+                                1.0 + rng.uniform(-max_scale, max_scale))
+    M[0, 2] += rng.uniform(-max_shift, max_shift)
+    M[1, 2] += rng.uniform(-max_shift, max_shift)
+    return cv2.warpAffine(base, M, (w, h), flags=cv2.INTER_LINEAR,
+                          borderMode=cv2.BORDER_REFLECT)
+
+
+def _rand_params(args, rng) -> RefractParams:
+    """每个样本抖动一圈渲染参数，避免模型只认固定强度。
+
+    标定依据（_b1_calib.py，真值锚点 F120 vs F223）：
+    目标 bbox 内 mean|Δ| 真图 34.8、边界 5px 环 27.9、内部 45.2；
+    默认参数（strength 1.5 / stroke 14 / shadow 10）只能到 23.2 / 22.8 / 32.0，
+    所以 stroke/shadow 基准上调到 24/17，strength 提到 1.6~2.8。
+    """
+    s = float(np.exp(rng.uniform(np.log(args.smin), np.log(args.smax))))
+    return RefractParams(
+        amp_wave=4.0 * rng.uniform(0.6, 1.4),
+        amp_facet=4.0 * rng.uniform(0.6, 1.4),
+        amp_rim=18.0 * rng.uniform(0.75, 1.25),
+        rim_tau=8.0 * rng.uniform(0.8, 1.2),
+        wavelength=165.0 * rng.uniform(0.9, 1.1),
+        blur_sigma=0.8 * rng.uniform(0.8, 1.2),
+        mix=1.0,
+        darken=float(rng.uniform(0.0, 8.0)),
+        strength=s,
+        stroke=24.0 * rng.uniform(0.7, 1.3),
+        shadow=17.0 * rng.uniform(0.7, 1.3),
+        mode="rim" if rng.random() < 0.7 else "mix",
+    )
+
+
+def batch(args):
+    W, H = args.size
+    rng = np.random.default_rng(args.seed)
+
+    base = clean_base([args.frame_a, args.frame_b], tuple(args.hole))
+    if base.shape[1] < W or base.shape[0] < H:
+        raise SystemExit("底图 %dx%d 小于目标尺寸 %dx%d" % (
+            base.shape[1], base.shape[0], W, H))
+
+    # 准星素材：程序绘制（抠真实帧会带一圈底色雾），尺寸/颜色按实测
+    chs = [make_crosshair(34)]
+    print("底图 %dx%d  准星 %dx%d  输出 %dx%d" % (
+        base.shape[1], base.shape[0], chs[0][0].shape[1], chs[0][0].shape[0], W, H))
+
+    img_dir = os.path.join(args.out, "images")
+    lbl_dir = os.path.join(args.out, "labels")
+    for split in ("train", "val"):
+        os.makedirs(os.path.join(img_dir, split), exist_ok=True)
+        os.makedirs(os.path.join(lbl_dir, split), exist_ok=True)
+
+    n_val = int(round(args.batch * args.val))
+    n_train = args.batch - n_val
+    stats = {"pos": 0, "neg": 0, "xhair": 0, "shape": np.zeros(20, int)}
+    sdf_cache = {}
+
+    for k in range(args.batch):
+        split = "val" if k >= n_train else "train"
+        view = jitter_base(base, rng)
+        # 随机裁窗：这一步顺带让底图上的假诱饵位置也随机化
+        x0 = int(rng.integers(0, base.shape[1] - W + 1))
+        y0 = int(rng.integers(0, base.shape[0] - H + 1))
+        view = view[y0:y0 + H, x0:x0 + W].copy()
+
+        labels = []
+        if rng.random() >= args.neg:
+            idx = int(rng.integers(0, 20))
+            if idx not in sdf_cache:
+                sdf_cache[idx] = load_sdf(idx)
+            sdf = sdf_cache[idx]
+            sc = float(rng.uniform(args.scale_min, args.scale_max))
+            ang = float(rng.uniform(0.0, 360.0))
+            m0 = (sdf < 0).astype(np.uint8)
+            _, _, bw, bh = cv2.boundingRect(m0)
+            hw, hh = bw * sc / 2.0, bh * sc / 2.0
+            pad = 6.0
+            if 2 * hw + 2 * pad >= W or 2 * hh + 2 * pad >= H:
+                sc *= 0.6
+                hw, hh = bw * sc / 2.0, bh * sc / 2.0
+            cx = float(rng.uniform(hw + pad, W - hw - pad))
+            cy = float(rng.uniform(hh + pad, H - hh - pad))
+            sdf_full = sdf_to_frame(sdf, (H, W), (cx, cy), sc, ang)
+            view = apply_target(view, sdf_full, _rand_params(args, rng), rng)
+            m = (sdf_full < 0).astype(np.uint8)
+            bx, by, bwd, bht = cv2.boundingRect(m)
+            labels.append((bx, by, bwd, bht))
+            stats["pos"] += 1
+            stats["shape"][idx] += 1
+        else:
+            stats["neg"] += 1
+
+        if chs and rng.random() < args.xhair:
+            ch = chs[int(rng.integers(0, len(chs)))]
+            at = None
+            if labels and rng.random() < 0.6:
+                # 实机里准星是追着目标跑的，六成概率压在目标附近，
+                # 否则模型会把「有准星处」学成负样本，跟住目标时反而漏框
+                bx, by, bw, bh = labels[0]
+                at = (bx + bw / 2.0 + rng.uniform(-0.55, 0.55) * bw,
+                      by + bh / 2.0 + rng.uniform(-0.55, 0.55) * bh)
+            view = paste_crosshair(view, ch, rng, at=at)
+            stats["xhair"] += 1
+
+        view = photometric(view, rng)
+
+        name = "lie_%06d" % k
+        cv2.imwrite(os.path.join(img_dir, split, name + ".jpg"), view,
+                    [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        with open(os.path.join(lbl_dir, split, name + ".txt"), "w", encoding="utf-8") as f:
+            for (bx, by, bwd, bht) in labels:
+                f.write("0 %.6f %.6f %.6f %.6f\n" % (
+                    (bx + bwd / 2.0) / W, (by + bht / 2.0) / H,
+                    bwd / float(W), bht / float(H)))
+
+        if args.batch >= 100 and (k + 1) % max(1, args.batch // 10) == 0:
+            print("  %3d%%  %d/%d" % (int(100 * (k + 1) / args.batch), k + 1, args.batch))
+
+    yml = os.path.join(args.out, "data.yaml")
+    with open(yml, "w", encoding="utf-8") as f:
+        f.write("path: %s\ntrain: images/train\nval: images/val\n\n"
+                "names:\n  0: target\n" % os.path.abspath(args.out).replace("\\", "/"))
+    print("\n完成: train=%d val=%d  正样本=%d 负样本=%d 贴准星=%d"
+          % (n_train, n_val, stats["pos"], stats["neg"], stats["xhair"]))
+    used = np.nonzero(stats["shape"])[0]
+    print("用到的形状 %d/20：%s" % (len(used), list(used)))
+    print("data.yaml ->", yml)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description="测谎目标合成器")
     ap.add_argument("--preview", action="store_true", help="出单帧并排对照图")
@@ -301,6 +520,17 @@ def build_parser():
     ap.add_argument("--shadow", type=float, default=10.0, help="边界外侧压暗")
     ap.add_argument("--strength", type=float, default=1.0, help="全局幅度倍率")
     ap.add_argument("--mode", default="rim", choices=["wave", "facet", "rim", "mix"])
+    ap.add_argument("--batch", type=int, default=0, help="批量生成 N 张 YOLO 训练图")
+    ap.add_argument("--out", default="data/lie_yolo", help="数据集输出目录")
+    ap.add_argument("--size", type=int, nargs=2, default=[576, 384],
+                    help="输出 W H（3:2，32 的倍数）")
+    ap.add_argument("--neg", type=float, default=0.28, help="负样本比例（不含目标）")
+    ap.add_argument("--xhair", type=float, default=0.25, help="随机贴绿准星的概率")
+    ap.add_argument("--val", type=float, default=0.10, help="验证集比例")
+    ap.add_argument("--smin", type=float, default=1.6, help="strength 下限")
+    ap.add_argument("--smax", type=float, default=2.8, help="strength 上限")
+    ap.add_argument("--scale-min", type=float, default=0.92, dest="scale_min")
+    ap.add_argument("--scale-max", type=float, default=1.08, dest="scale_max")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--win", type=int, default=110, help="对比窗半径 px")
     ap.add_argument("--hole", type=int, nargs=2, default=[98, 183],
@@ -314,7 +544,9 @@ def build_parser():
 
 if __name__ == "__main__":
     a = build_parser().parse_args()
-    if a.preview:
+    if a.batch > 0:
+        batch(a)
+    elif a.preview:
         preview(a)
     else:
         build_parser().print_help()
