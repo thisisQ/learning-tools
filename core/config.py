@@ -409,6 +409,14 @@ DEFAULTS: dict = {
         "walk_tolerance": 18,     # 回放走位容差（05 §4.1 的值）
     },
 
+    # ---------------- 测谎小游戏（阶段 0/S1） ----------------
+    "lie": {
+        # 模板目录：测谎弹窗的 chrome / pre_notice / crosshair 等 PNG。
+        # 来源是北斗仿真端 `D:\BeiDou_Shapes_v4_Release\shapes_sim_assets`，
+        # 不是冒险岛解包资源。留空则用 core/lie.py 里的 DEFAULT_ASSETS。
+        "assets_dir": "",
+    },
+
     # ---------------- L4 巡逻与战斗（05） ----------------
     "patrol": {
         "verify_sec": [0.2, 0.4],
