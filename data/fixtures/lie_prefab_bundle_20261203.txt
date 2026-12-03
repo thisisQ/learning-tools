@@ -1,0 +1,90 @@
+真机 AssetBundle 解剖结果（2026-12-03）
+========================================
+
+【0】本文件结论一句话
+上轮"HTML 里的石头贴图是仿真端替身、背景属于另一个域"的结论，**作废**。
+贴图是真的（三方逐字节相同），平铺参数也是真的；replica 与真机唯一的差别是
+波的**相位/幅度**，而真机每局相位随机 → "逐帧对齐真机"这个门禁本身就不成立。
+
+【1】真机客户端位置（从 assets_spec.json 的 source_provenance 追到）
+  spec 里写的是 E:\mxdonline\...（E 盘已无），实际在 D 盘：
+  D:/冒险岛online/mxdclassic/Maplestory_Classic_Data/StreamingAssets/aa/w/
+    prefab_92f0a4d0c9ccb93c6b19fd0343b50120.bundle      90,288,170 B  ← 石盘用这个
+    spritesheet_34da445088826ac44d931e478e11ce39.bundle  4,418,676 B  ← 倒计时/准星特效
+  aa 目录共 42 个 bundle / 2.5 GB。
+
+【2】prefab bundle 里有什么
+  UnityFS v8，Unity 6000.3.16f1。对象统计（前几类）：
+    MonoBehaviour 53469（全部 read 失败：bundle 没带 typetree，ValueError）
+    GameObject 35394 / RectTransform 35093 / CanvasRenderer 30247
+    Texture2D 2926 / Sprite 2919
+    Material 11 / Shader 6 / RenderTexture 1 / LineRenderer 1 / BoxCollider2D 1
+  → 这是个整包 UI 资源（聊天框、商城、Stella 等），石盘只是其中一件。
+
+【3】石盘材质（pid 4531412716391052671）
+  LieDetectorMat
+    shader = -5258447350592386080（名字为空，bundle 去名了）
+    floats: 全是 Standard 那套默认值（_Glossiness 0.5 / _Metallic 0 / _Parallax 0.02 …）
+    唯一非 Standard 的颜色项：
+      _Resolution = (750.0000, 500.0000, 0.0, 0.0)      ← 石盘逻辑分辨率硬真值
+    texenv:
+      _MainTex = Lie_detector_bg_tile_0   scale=(1,1) offset=(0,0)
+      _BackTex / _PathTex = pid 0（空）
+  → 运行时波形参数（bg_omega / bg_ax_uv / bg_ay_uv）不在材质里，
+    和 assets_spec.json 的 physics_defaults 一致：它们是**运行时下发的**。
+
+【4】底图贴图（pid -1395494392159242129）
+  Lie_detector_bg_tile_0   90×60  format=3(RGB24)  mip=1  imageSize=16200
+  数据在 .resS offset=82643184（obj.image 会走 fmod_toolkit→pyfmodex 而失败，
+  改成自己按 offset 从 .resS 切字节即可）
+  落盘：data/lie_webgl/Lie_detector_bg_tile_0.png
+
+【5】三方逐字节比对（决定性）
+  真机 bundle 解出的底图  vs  shapes_sim_assets/rock_texture_90x60.png    mean|Δ| = 0.00
+  shapes_sim_assets 那张   vs  滑鼠001.html 里嵌的 stone                     mean|Δ| = 0.00
+  stone_thumb.png(128×128) vs  rock_texture_90x60                          mean|Δ| = 44.1
+     （同均值 RGB(156.8,126.1,67.4)，是"平铺后"的缩略图，不是另一张美术）
+  真帧全幅平均色 RGB(156.6,125.7,67.0) 与贴图均值差 0.3。
+
+【6】平铺参数也对上了
+  tile_x=5, tile_y=5  →  750/5=150、500/5=100
+  真帧局部自相关：x 方向 +150px → 0.068，y 方向 +100px → 0.153
+  渲染同尺子：    x 方向 +150px → 0.057，y 方向 +100px → 0.211
+
+【7】"尺子上限"实验（把门禁怎么算说清楚）
+  同一把尺子 = 25 个 64×64 局部块各自模板匹配，取中位 NCC。
+    真帧 vs 纯平铺（无任何形变）        0.349
+    渲染 vs 纯平铺（量 shader 形变强度） 0.360     ← 形变幅度与真机同量级
+    真帧 vs 渲染                         0.698
+    真帧 vs 同相位真帧                    0.936
+    真帧 vs 错相位真帧（同组 idx20/14/2、跨组） 0.584~0.674
+  两张各自偏离纯平铺 0.35 的图，彼此却有 0.70 → **形变是同一种，只是相位/幅度错开**。
+
+【8】为什么扫 t 救不了：真机相位每局随机
+  扫 t∈[0,126) 共 252 点（覆盖 t 的全周期与 t/20 的整周期），中位 NCC 全程 0.604~0.705，
+  最优 t=91.5 也只有 0.705 —— t 不是区分量。
+  另外 t 与 t+125.66 渲染结果 mean|Δ| 仅 0.027，说明 cb0[15].x（t/20）那一路几乎不起作用。
+  跨组同 index 的真帧：cycle_00012#1 vs cycle_00122#1 = 0.936（同相位），
+  但 cycle_00001#8 vs cycle_00050#8 = 0.629（不同相位）
+  → **同一局的相位是连续演化的，跨局是随机的。**
+  所以"让渲染对齐某一张真帧"没有意义，也不该当门禁。
+
+【9】修正后的门禁 (a)
+  判据：渲染对真帧的局部中位 NCC 必须 ≥ "真帧 vs 错相位真帧"的天花板。
+  实测 0.698 ≥ 0.584~0.674  →  PASS。
+  推论：生成训练集时 t 应当**逐样本随机**（这本身就是最合理的增广，
+  且能逼模型忽略背景相位）。
+
+【10】没拿到的东西（以及为什么不影响）
+  - MonoBehaviour 全读不出（bundle 无 typetree）→ 运行时参数拿不到；
+    但 assets_spec.json 的 physics_defaults 已经给了 bg_omega=1.0 / bg_ax_uv=0.30 / bg_ay_uv=0.20。
+  - Shader 的 m_ParsedForm.m_PropInfo 字段名对不上没继续解；
+    arena.frag 已经从 HTML 抽出来了（662KB，官方反编译版），够用。
+
+【11】环境记录（这台机器 pip 解析不了索引）
+  pip install 任何包都报 "from versions: none"（pypi 200 但 15s，清华源 0.5s，pip 就是拿不到）。
+  办法：curl 直取 wheel 再 --no-index --find-links 本地装。
+  本次装入：UnityPy 1.25.4 / lz4 4.4.5 / blake3 1.0.9 / brotli 1.2.1 / attrs / fsspec
+            / fmod_toolkit 0.1.3 / tpk_ar 0.2.4(sdist)
+  texture2ddecoder / etcpak / astc-encoder-py 只有 ≤cp39 轮子，没装；
+  UnityPy 对它们是懒加载，只要不解压缩纹理就不影响（RGB24 自己切字节即可）。
