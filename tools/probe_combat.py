@@ -618,6 +618,47 @@ def _test_states(ck: Check) -> None:
        "怪在画面左侧 → 往左走到「怪前方 approach_stop」(实到%.0f 期望%.0f)"
        % (plB.x_now(), expB))
 
+    # 9c) 远处同平台的怪要主动过去打（2026-12-03 删掉 `distance > 420` 画面距离上限）。
+    #     旧口径：`t.distance` 是画面像素距离，1366 宽的屏幕里同平台另一头（500~1000px）
+    #     的怪被判「太远」→ 只追身边 420px 内的 → 远处有怪站着不动（用户实测）。
+    #     新口径：同层（脚底差 ≤40）且怪的世界 x 落在当前平台 [x_min,x_max] ±60 内就追。
+    fsmD, boxD, _dD, plD = _mk_fsm()
+    fsmD.pos_getter = lambda: (plD.x_now(), plD.y_now())
+    fsmD.platform_of = lambda _ws: 1
+    fsmD.platform_bounds = lambda _pid: (-500.0, 500.0)
+    fsmD.state = BotState.PATROLLING
+    # 玩家世界 x=0、画面 x=700 → 怪画面 center=1100 就是世界 x=400（同平台另一头，画面差 760）
+    boxD["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 400.0),
+                            world_pos=(0.0, 400.0), platform_id=1, facing=1,
+                            target=_tgt(is_in_attack_range=False, distance=760,
+                                        center=(1100, 400)), player_found=True)
+    fsmD.tick()
+    ck(fsmD.state is BotState.APPROACHING,
+       "同平台 760px 外的怪也过去打（旧 420px 上限下这里会站着不动）", fsmD.state)
+
+    # 走位超时按距离推：写死 3.0s 时走 900px（实测走速 60~92px/s）会在半路超时退回巡逻。
+    seen: Dict[str, float] = {}
+
+    def _rec_walk(tx, getter=None, **kw):
+        seen["to"] = float(kw.get("timeout_sec") or 0.0)
+        return True
+
+    fsmD.motion.walk_to_x = _rec_walk
+    fsmD.state = BotState.APPROACHING
+    fsmD.tick()
+    ck(seen.get("to", 0.0) > 3.0,
+       "逼近走位超时按剩余距离推（不是写死 3.0s）", seen)
+
+    # 同层但另一块平台（世界 x 越界）→ 不追，交给巡逻换台
+    fsmD.state = BotState.PATROLLING
+    boxD["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 400.0),
+                            world_pos=(0.0, 400.0), platform_id=1, facing=1,
+                            target=_tgt(is_in_attack_range=False, distance=750,
+                                        center=(1450, 400)), player_found=True)
+    fsmD.tick()
+    ck(fsmD.state is BotState.PATROLLING,
+       "同层但世界 x 超出本平台 ±60 → 不追（跨断层的怪交给巡逻）", fsmD.state)
+
     # 10) 怪走出攻击框要立刻退出，不许对着空气连挥
     fsmC, boxC, dC, _pC = _mk_fsm()
     fsmC.state = BotState.ATTACKING

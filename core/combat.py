@@ -37,6 +37,15 @@ _SAME_FLOOR_DY = 40.0
 # 注意 `WorldState.player_xy` 是**身体中心**，不是脚底。
 _PLAYER_HALF_H = 27.5
 
+# 「值不值得走过去」的平台边界余量（04 §8 同层才追）。
+#
+# 2026-12-03 删掉原来 `_should_approach` 里 `distance > 420` 的硬上限：那是**画面
+# 像素距离**，同一条平台另一头（500~1000px）的怪同层却被判「太远」→ 脚本只追身边
+# 420px 内的，远处站着不动。改成用**平台世界坐标范围**卡：怪的世界 x 落在当前平台
+# [x_min-余量, x_max+余量] 内才追。
+# 余量 60 ≈ 4 格：怪站在平台边缘时检测框中心会略偏出边界，卡死会漏打。
+APPROACH_PLATFORM_MARGIN = 60.0
+
 
 class _StopAny:
     """把多个停止源合成一个 `is_set()` 对象。
@@ -1002,19 +1011,27 @@ class CombatFSM:
         # 画面 px → 世界 px：运行环境固定 100% 缩放（用户 2026-12-03 定），抓屏像素
         # 与世界坐标 1:1，所以「人物的世界 x + 怪在画面上的水平差」就是怪的世界 x。
         # **绝不能把 center[0] 直接当世界 x** —— 两者差一整个相机偏移，方向都会反。
-        mob_wx = (float(ws.world_pos[0])
-                  + (float(center[0]) - float(ws.player_xy[0])))
+        mob_wx = self._mob_world_x(ws, center)
+        if mob_wx is None:
+            self._hold_log("approach_nowpos", "[逼近] 缺世界坐标，先不走", every=5.0)
+            self.enter(BotState.PATROLLING)
+            return
         # 别瞄准怪中心（2026-12-03）。原来直接瞄 center，停止只靠 interrupt；检测是
         # 异步的（实测 ~12fps / 80ms 一帧），相向而行一帧就差 20~40px，interrupt 晚
         # 一拍就是「走到怪脸上被撞才打」。留一个 approach_stop 的空档，自己停在刀光
         # 边缘，怪再挪一拍也已经进盒。
         sign = 1.0 if float(center[0]) >= float(ws.player_xy[0]) else -1.0
         target_wx = mob_wx - sign * float(self.approach_stop)
+        # 走位超时按距离给（用户 2026-12-03）。原来写死 3.0s，配上 420px 上限刚好够；
+        # 上限删掉后同平台另一头（600~900px）要走 5~7s，3s 到点就会中途退回
+        # PATROLLING 再重进 APPROACHING，表现为「走到一半停一下再走」。
+        # `_walk_timeout` 自带 3.5s 下限（05 §4.1 的默认值），比写死的 3.0 更宽松。
         ok = self.motion.walk_to_x(
             target_wx, self.get_player_x,
             tolerance=self.approach_tol,
             platform_bounds=self.platform_bounds(self.platform_of(ws)),
-            interrupt=self.interrupt_check, timeout_sec=3.0)
+            interrupt=self.interrupt_check,
+            timeout_sec=self.patrol._walk_timeout(target_wx))
         if self.motion.last_walk_priority_interrupted:
             self.enter(BotState.ATTACKING)
             return
@@ -1250,6 +1267,21 @@ class CombatFSM:
             return None
         return float(bb[1]) + float(bb[3])
 
+    def _mob_world_x(self, ws: WorldState, center) -> Optional[float]:
+        """怪的世界 x（画面 px → 世界 px）。
+
+        运行环境固定 100% 缩放（用户 2026-12-03 定），抓屏像素与世界坐标 1:1，
+        所以「人物的世界 x + 怪在画面上的水平差」就是怪的世界 x。
+        **绝不能把 center[0] 直接当世界 x** —— 两者差一整个相机偏移，方向都会反。
+        """
+        if center is None or ws.world_pos is None or ws.player_xy is None:
+            return None
+        try:
+            return (float(ws.world_pos[0])
+                    + (float(center[0]) - float(ws.player_xy[0])))
+        except (TypeError, IndexError, ValueError):
+            return None
+
     def _should_approach(self, ws: WorldState) -> bool:
         t = ws.fresh_target()
         # 能打到（含只需转身）就不用走过去
@@ -1267,8 +1299,17 @@ class CombatFSM:
             mob_feet = float(center[1]) + _PLAYER_HALF_H
         if abs(mob_feet - player_feet) > _SAME_FLOOR_DY:
             return False
-        if float(getattr(t, "distance", 0.0)) > 420.0:
-            return False
+        # 距离不设上限（用户 2026-12-03）。原来是 `distance > 420` —— 画面像素距离，
+        # 把同平台另一头的怪全挡掉了，只追身边 420px 以内的（实测「远处有怪不过去」）。
+        # 换成同平台判定：怪的世界 x 必须落在当前平台范围内。同层但被墙/断层隔开的
+        # 另一块平台上的怪不追（追了走位也会被 platform_bounds 卡住、白耗一个超时），
+        # 同平台的怪不管多远都走过去。拿不到世界坐标 / 平台边界时不卡，退回放开。
+        wx = self._mob_world_x(ws, center)
+        bounds = self.platform_bounds(self.platform_of(ws))
+        if wx is not None and bounds is not None:
+            if not (bounds[0] - APPROACH_PLATFORM_MARGIN
+                    <= wx <= bounds[1] + APPROACH_PLATFORM_MARGIN):
+                return False
         return True
 
     # ---------------------------------------------------------------- 诊断
