@@ -26,7 +26,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -202,6 +202,195 @@ class ArenaLocator:
         if sub.ndim == 3:
             sub = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
         return int((sub > 210).sum())
+
+
+# ---------------------------------------------------------------- 折射定位
+# 追踪段的前提（2026-12-03 三局实测，详见
+# `data/fixtures/lie_transparent_findings_20261203.txt`）：
+# 真身淡出后是**纯折射体** —— 只扭曲底图、不改亮度，所以亮度 / 模板 / 锐度 /
+# 结构张量 / 光流旋度 / 光流残差 六种判据全部被岩石高频纹理淹没（热点每帧乱跳）。
+#
+# 唯一能显形的路：背景是**正弦摆动**（dx 序列 +9.2→+3.8→−3.7→−9.3→…，
+# 峰值间隔 103 帧 ≈ 5.15s，对上 spec 的 bg_omega_rad_s=1.0），所以必然存在
+# "净位移≈0"的帧对；那一对直接相减，背景自相消，只剩独立运动的目标。
+#
+# 对齐必须用 **FFT 相位相关**（`cv2.phaseCorrelate`，亚像素）：
+# 实测残差 mean 46.3 -> 12.4、分块热点/中位 9.0x。
+# LK 光流只有 ~0.5px 精度，在这个尺度的岩石等高线上会被放大成满屏白线，信号全埋。
+#
+# 已知限制：20fps 下能用的帧对每 5 秒只有 1 次（过零 ±2 帧）。
+# 60fps 不会缩短背景公转周期，但相邻帧只差 ~0.017rad（<1°），
+# 届时把纯平移换成小角度仿射配准就能每帧相消。
+
+BOTTOM_EXCLUDE = 5        # 底部 5 行是 UI 白线（实测恒为 750 个 >210 像素）
+GREEN_DOM = 30            # G - max(R,B) > 30 才算准星（实测准星绿度峰值 153）
+GREEN_MIN = 100           # 防暗部噪点误判
+CROSS_PAD = 16            # 准星豁免半径；实测准星 34x34，外扩 16 足够盖住描边
+LOOP_RESP_MIN = 0.45      # 相位相关响应下限（过零实测 0.89~0.90，失配掉到 0.02~0.19）
+LOOP_SHIFT_MAX = 2.0      # 净位移上限 px（过零实测 0.99 / 1.6）
+BLOB_PCT = 98.5           # 残差图的分位阈值（再低就全是岩石边）
+BLOB_MIN_AREA = 800       # 实测真目标残差块 832~1397 px²，取 800 留余量
+
+
+def _gray(img: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+
+
+def green_mask(frame: np.ndarray) -> np.ndarray:
+    """绿准星掩膜（uint8 0/1）。灰帧返回全 0 —— 没有颜色信息就无从判断。
+
+    判据是 `G - max(R,B) > GREEN_DOM` 且 `G > GREEN_MIN`：
+    实测准星 464~525 个绿像素、绿度峰值 153，而岩石区 G-max(R,B) 最大值是 −11，
+    所以两个门限都有巨大余量，不必调。
+    """
+    if frame is None or frame.ndim != 3:
+        return np.zeros((frame.shape[0], frame.shape[1]) if frame is not None else (0, 0), np.uint8)
+    b, g, r = cv2.split(frame.astype(np.int16))
+    m = (g - np.maximum(r, b) > GREEN_DOM) & (g > GREEN_MIN)
+    return m.astype(np.uint8)
+
+
+def crosshair_zone(frame: np.ndarray, pad: int = CROSS_PAD) -> np.ndarray:
+    """准星豁免区（0/1）。**按绿像素自适应**，不硬编码坐标。
+
+    为什么要自适应：下一局鼠标停的位置会变，开伺服追踪后准星更会满盘跑；
+    硬编码一个矩形既会漏挖新位置的准星，又会把固定区域平白挖瞎。
+    """
+    m = green_mask(frame)
+    if m.size == 0 or not m.any():
+        return np.zeros_like(m)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
+    return cv2.dilate(m, k, iterations=1)
+
+
+@dataclass
+class Residual:
+    """一对帧的对齐残差。坐标/位移都是帧内像素。"""
+    dx: float
+    dy: float
+    response: float
+    shift: float
+    diff: np.ndarray      # float32，准星区与底部 UI 已置零
+
+    def ok(self) -> bool:
+        return self.response >= LOOP_RESP_MIN and self.shift <= LOOP_SHIFT_MAX
+
+
+def align_residual(ref: np.ndarray, img: np.ndarray, pad: int = CROSS_PAD,
+                   bottom_exclude: int = BOTTOM_EXCLUDE) -> Residual:
+    """相位相关对齐 img 到 ref，返回 absdiff 残差图。
+
+    **两帧的准星位置可能不同**（鼠标在动），所以各自算豁免区再取并集置零；
+    否则相减后会同时留下新旧两个准星影子。
+    """
+    rg = _gray(ref)
+    ig = _gray(img)
+    if rg.shape != ig.shape:
+        raise ValueError("两帧尺寸不一致: %s vs %s" % (rg.shape, ig.shape))
+    h = rg.shape[0] - bottom_exclude
+    w = rg.shape[1]
+    if h <= 8 or w <= 8:
+        raise ValueError("帧太小: %dx%d" % (w, h))
+
+    a = rg[:h, :w].astype(np.float32) / 255.0
+    b = ig[:h, :w].astype(np.float32) / 255.0
+    (dx, dy), resp = cv2.phaseCorrelate(a, b)
+
+    full = ig.astype(np.float32)
+    M = np.float32([[1, 0, dx], [0, 1, dy]])
+    warped = cv2.warpAffine(full, M, (full.shape[1], full.shape[0]),
+                            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                            borderMode=cv2.BORDER_REPLICATE)
+    d = np.abs(warped - rg.astype(np.float32))
+    d[h:, :] = 0.0
+
+    zone = np.maximum(crosshair_zone(ref, pad), crosshair_zone(img, pad))
+    d[zone > 0] = 0.0
+
+    return Residual(float(dx), float(dy), float(resp),
+                    float(np.hypot(dx, dy)), d)
+
+
+@dataclass
+class LoopPair:
+    idx: int          # 相对 frames 下标
+    dx: float
+    dy: float
+    response: float
+    shift: float
+
+
+def find_loop_pairs(frames: Sequence[np.ndarray], ref_idx: int = 0, span: int = 120,
+                    resp_min: float = LOOP_RESP_MIN,
+                    shift_max: float = LOOP_SHIFT_MAX,
+                    bottom_exclude: int = BOTTOM_EXCLUDE) -> List[LoopPair]:
+    """从 ref_idx 往后扫 span 帧，挑出"背景自己转回原位"的帧对。
+
+    span=0 表示扫完整个序列。只做平移估计，不生成残差图（省内存）。
+    返回按 shift 升序 —— 第一个就是最佳帧对。
+    """
+    if not frames:
+        return []
+    n = len(frames)
+    ref_idx = max(0, min(ref_idx, n - 1))
+    stop = n if span <= 0 else min(n, ref_idx + 1 + span)
+    ref = _gray(frames[ref_idx])
+    h = ref.shape[0] - bottom_exclude
+    w = ref.shape[1]
+    if h <= 8 or w <= 8:
+        return []
+    a = ref[:h, :w].astype(np.float32) / 255.0
+
+    out: List[LoopPair] = []
+    for j in range(ref_idx + 1, stop):
+        g = _gray(frames[j])
+        if g.shape[0] < ref.shape[0] or g.shape[1] < ref.shape[1]:
+            continue
+        b = g[:h, :w].astype(np.float32) / 255.0
+        (dx, dy), resp = cv2.phaseCorrelate(a, b)
+        sh = float(np.hypot(dx, dy))
+        if resp >= resp_min and sh <= shift_max:
+            out.append(LoopPair(j, float(dx), float(dy), float(resp), sh))
+    # 净位移优先，同位移时响应高的更可信（半周期与全周期都能归零，两者都可相消）
+    out.sort(key=lambda p: (round(p.shift, 2), -p.response))
+    return out
+
+
+@dataclass
+class Blob:
+    area: int
+    cx: int
+    cy: int
+    w: int
+    h: int
+
+    def box(self) -> Tuple[int, int, int, int]:
+        return (self.cx - self.w // 2, self.cy - self.h // 2, self.w, self.h)
+
+
+def residual_blobs(diff: np.ndarray, pct: float = BLOB_PCT,
+                   min_area: int = BLOB_MIN_AREA, blur: float = 2.0) -> List[Blob]:
+    """残差图 -> 候选块列表（按面积降序）。
+
+    先高斯（sigma=2）压掉单像素岩石边，再按分位阈值二值化 —— 不用绝对值阈值，
+    因为残差量级会随背景速度变化，分位阈值自动跟着走。
+    """
+    if diff is None or diff.size == 0:
+        return []
+    dd = cv2.GaussianBlur(diff.astype(np.float32), (0, 0), blur)
+    thr = float(np.percentile(dd, pct))
+    m = (dd > thr).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, _, st, cent = cv2.connectedComponentsWithStats(m, 8)
+    out: List[Blob] = []
+    for k in range(1, n):
+        area = int(st[k, 4])
+        if area < min_area:
+            continue
+        out.append(Blob(area, int(cent[k][0]), int(cent[k][1]),
+                        int(st[k, 2]), int(st[k, 3])))
+    out.sort(key=lambda b: b.area, reverse=True)
+    return out
 
 
 class PhaseInfo:
