@@ -2415,6 +2415,7 @@ class HudWindow(QMainWindow):
             self.hw = hw
             self.on_log("[启] 找到游戏窗口 %d" % hw)
         self._alive = True
+        self._focus_paused = False           # 失焦自动暂停，焦点回来自动恢复
         self._start_identify()
 
     def _focus_game(self, why: str = "") -> None:
@@ -2547,21 +2548,29 @@ class HudWindow(QMainWindow):
         """主线程：取最新一帧 + 快照，标注并刷新界面。不碰引擎内部状态。"""
         if not self._alive:
             return
-        # 前台闸门（用户 2026-12-02）：Pico 是真实 HID 键盘，按键只送前台窗口。
-        # 切到本界面 / 微信后按键全丢，状态机却照常推进 —— 实测「爬绳到顶翻越后
-        # y 一步没动」就是这么来的。不在前台就**停止脚本**（用户要求：不自动切回，
-        # 只留日志），由用户自己点回游戏再重新开始。
+        # 前台闸门（用户 2026-12-02 提、2026-12-03 改成「只停按键」）。
+        # Pico 是真实 HID 键盘，按键只送前台窗口。切到本界面 / 微信后按键全丢，
+        # 状态机却照常推进 —— 实测「爬绳到顶翻越后 y 一步没动」就是这么来的。
+        # 原实现直接 stop_vision()，切回来必须重新点启动（一轮远程对比要重开四五遍）。
+        # 现在复用 F10 那套 paused 闸门：状态机冻结、driver release_all() 松掉正按着的键，
+        # 视觉线程照跑，焦点回来自动接上。用户自己按 F10 暂停时不动它（见 _focus_paused）。
         if (self._eng_thread is not None and self._eng_thread.is_alive()
                 and self.hw):
             try:
                 from core.window import foreground_hwnd, title_of
                 fg = int(foreground_hwnd())
                 if fg != int(self.hw):
-                    self.on_log("[停] 游戏不在前台（当前「%s」）：Pico 按键进不了游戏，"
-                                "已停止脚本" % (title_of(fg) or "?"))
-                    self.stop_vision()
-                    self.title.setText("已停止 · 游戏不在前台")
+                    if not getattr(self, "_focus_paused", False):
+                        if not getattr(self.eng, "paused", False):
+                            self._focus_paused = True
+                            self.eng.set_paused(True)
+                        self.on_log("[焦点] 游戏不在前台（当前「%s」）：已暂停按键，"
+                                    "切回游戏自动继续" % (title_of(fg) or "?"))
                     return
+                if getattr(self, "_focus_paused", False):
+                    self._focus_paused = False
+                    self.eng.set_paused(False)
+                    self.on_log("[焦点] 已回到游戏：继续")
             except Exception:
                 pass
         v = getattr(self.eng, "vision", None) if self.eng is not None else None
