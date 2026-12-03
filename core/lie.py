@@ -50,6 +50,19 @@ PRENOTICE_HIT = 0.85     # 1/4 降采样实测 0.897 / 0.345（全分辨率是 0
 BRIGHT_HIT = 3000        # 实测倒计时 7835 / 追踪 392
 BRIGHT_MISS = 1500       # 迟滞：噪声上沿留足余量
 
+# --- 白光锁种（2026-12-03 补，对应 S2 第一关「InitialTargetCoverage」）---
+# 倒计时阶段全场只有真身是实心纯白，十几个假诱饵都是透明的。所以这一段的
+# 高亮质心就是**零误差起点**，不需要任何检测器。
+WHITE_ON = 210           # 白像素阈值，沿用 bright_count 的 >210
+WHITE_GONE_SEC = 0.50    # 白形消失满这么久 -> white_finished 永久锁死
+SEED_EMA = 0.35          # 质心平滑系数（实测 22 帧质心恒定，EMA 只为压单帧毛刺）
+
+# 关于网上教程里的「白占比 white > 0.20」：那是它自己 ROI 的口径，不能直接搬。
+# 我们的 ROI 是 750x344（已扣顶部倒计时带），实测倒计时白像素 7835 ->
+# ratio = 0.0304；追踪期 392 -> 0.0015。用 0.20 当门槛会永不触发。
+# 所以这里沿用已经标定过的**绝对像素数**（BRIGHT_HIT / BRIGHT_MISS），
+# 同时把 ratio 一起报出来，方便以后换 ROI 时重新标定。
+
 # **用秒不用帧**：帧数阈值会隐式依赖调用频率。第一版写成 ENTER_FRAMES=3 /
 # EXIT_FRAMES=8，在 4fps 的离线采样下就变成 0.75s / 2.0s，DONE 迟了 1.7 秒；
 # 在 30fps 下又变成 0.1s / 0.27s，抖一下就该退场。改成秒后与采样率无关。
@@ -99,6 +112,19 @@ class ArenaHit:
 
     def arena(self) -> Tuple[int, int, int, int]:
         return (self.arena_x, self.arena_y, self.arena_w, self.arena_h)
+
+
+@dataclass
+class BrightBlob:
+    """倒计时阶段的白形测量。坐标是**帧内**坐标，直接能当 seed 用。"""
+    count: int                              # >210 亮像素数（已排顶部带+底部 UI 线）
+    ratio: float                            # count / ROI 面积（实测倒计时 0.0304）
+    center: Optional[Tuple[float, float]]   # 亮度加权质心；None=这帧没白形
+    size: Optional[Tuple[int, int]]         # 最大连通域 bbox 宽高（实测约 130x130）
+    count_raw: int = 0                      # 含底部 UI 线的原始计数，等价 bright_count
+
+    def __bool__(self) -> bool:
+        return self.center is not None
 
 
 class ArenaLocator:
@@ -203,6 +229,69 @@ class ArenaLocator:
             sub = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
         return int((sub > 210).sum())
 
+    # ------------------------------------------------------------ 白光锁种
+    @staticmethod
+    def bright_blob(frame: np.ndarray, hit: ArenaHit) -> "BrightBlob":
+        """倒计时阶段的白形：像素数 + 占比 + 加权质心（屏幕坐标）。
+
+        与 `bright_count` 的两处差别，都是必须的：
+        1. **排除底部 BOTTOM_EXCLUDE 行** —— 那里是 UI 白线，实测恒有 750 个
+           >210 像素，占倒计时总亮度的 9.6%，不排会把质心整体往下拽。
+        2. **挖掉绿准星后再取质心** —— 准星常停在白形正中，它自己不白（纯绿
+           gray≈117），但会在白形上戳一个洞；填洞后才不会偏。
+
+        质心用亮度加权（`gray - WHITE_ON`），比二值重心更贴图形中心：
+        白形内部有明暗渐变，边缘像素权重小，抗毛刺。
+        """
+        x, y, w, h = hit.arena()
+        y0 = y + TOP_EXCLUDE
+        x1, y1 = x + w, y + h
+        if y0 >= y1 or x1 > frame.shape[1] or y1 > frame.shape[0]:
+            return BrightBlob(0, 0.0, None, None, 0)
+        sub = frame[y0:y1, x:x1]
+        gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY) if sub.ndim == 3 else sub
+        white = (gray > WHITE_ON)
+        raw = int(white.sum())          # 含底部 UI 线，与 bright_count 等价
+        if BOTTOM_EXCLUDE > 0:
+            white[-BOTTOM_EXCLUDE:, :] = False
+
+        # 挖绿准星：只挖自己这块 ROI 里的绿像素，避免整帧算一遍
+        if sub.ndim == 3:
+            b, g, r = cv2.split(sub.astype(np.int16))
+            ghost = ((g - np.maximum(r, b) > GREEN_DOM) & (g > GREEN_MIN)).astype(np.uint8)
+            if ghost.any():
+                k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * CROSS_PAD + 1,) * 2)
+                ghost = cv2.dilate(ghost, k, iterations=1)
+                white = white & (~ghost.astype(bool))
+
+        n = int(white.sum())
+        ratio = n / float(white.size) if white.size else 0.0
+        if n < 50:
+            return BrightBlob(n, ratio, None, None, raw)
+
+        # 填洞（准星 + 图形自身的深色缝隙）再取最大连通域
+        u8 = white.astype(np.uint8)
+        u8 = cv2.morphologyEx(u8, cv2.MORPH_CLOSE,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
+        num, lab, stats, _ = cv2.connectedComponentsWithStats(u8, 8)
+        if num <= 1:
+            return BrightBlob(n, ratio, None, None, raw)
+        big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        blob = (lab == big)
+        bw, bh = int(stats[big, cv2.CC_STAT_WIDTH]), int(stats[big, cv2.CC_STAT_HEIGHT])
+
+        # 亮度加权质心（只在连通域内、且原本就是白的像素上加权）
+        wgt = np.where(blob & white, np.maximum(gray.astype(np.float32) - WHITE_ON, 1.0), 0.0)
+        tot = float(wgt.sum())
+        if tot <= 0:
+            cx = stats[big, cv2.CC_STAT_LEFT] + bw / 2.0
+            cy = stats[big, cv2.CC_STAT_TOP] + bh / 2.0
+        else:
+            ys, xs = np.nonzero(wgt)
+            cx = float((xs * wgt[ys, xs]).sum() / tot)
+            cy = float((ys * wgt[ys, xs]).sum() / tot)
+        return BrightBlob(n, ratio, (x + cx, y0 + cy), (bw, bh), raw)
+
 
 # ---------------------------------------------------------------- 折射定位
 # 追踪段的前提（2026-12-03 三局实测，详见
@@ -210,17 +299,25 @@ class ArenaLocator:
 # 真身淡出后是**纯折射体** —— 只扭曲底图、不改亮度，所以亮度 / 模板 / 锐度 /
 # 结构张量 / 光流旋度 / 光流残差 六种判据全部被岩石高频纹理淹没（热点每帧乱跳）。
 #
-# 唯一能显形的路：背景是**正弦摆动**（dx 序列 +9.2→+3.8→−3.7→−9.3→…，
-# 峰值间隔 103 帧 ≈ 5.15s，对上 spec 的 bg_omega_rad_s=1.0），所以必然存在
-# "净位移≈0"的帧对；那一对直接相减，背景自相消，只剩独立运动的目标。
+# 唯一能显形的路：背景是**正弦摆动**（dx 序列 +9.2→+3.8→−3.7→−9.3→…），
+# 周期由 spec `physics_defaults` 给定：bg_omega_rad_s=1.0 -> **T = 2π ≈ 6.283s**，
+# x 振幅 bg_ax_uv=0.30 -> 750*0.30 = **225px**（y 是 500*0.20 = 100px）。
+# 所以必然存在"净位移≈0"的帧对；那一对直接相减，背景自相消，只剩独立运动的目标。
+#
+# **2026-12-03 更正**：此前把这个周期报成 10.3s（按 20fps 把 207 帧硬除出来）是错的。
+# 那批 `lie_grab_r2` 是 PNG 抓帧，PNG 编码耗时不均，实测只有 ~16.5fps ——
+# 207 帧 = 12.55s = 正好 2 个整周期，103 帧 = 6.24s ≈ 1 个周期。
+# 教训：**周期只能用时间戳算，不能用帧号推**。抓帧列表里没有时间戳的批次，
+# 一律不能拿来做周期标定。
 #
 # 对齐必须用 **FFT 相位相关**（`cv2.phaseCorrelate`，亚像素）：
 # 实测残差 mean 46.3 -> 12.4、分块热点/中位 9.0x。
 # LK 光流只有 ~0.5px 精度，在这个尺度的岩石等高线上会被放大成满屏白线，信号全埋。
 #
-# 已知限制：20fps 下能用的帧对每 5 秒只有 1 次（过零 ±2 帧）。
-# 60fps 不会缩短背景公转周期，但相邻帧只差 ~0.017rad（<1°），
-# 届时把纯平移换成小角度仿射配准就能每帧相消。
+# 已知限制：像素级相消仍是**整周期门**（每 6.28s 一个定位窗口），
+# 所以 TRACK 前 6.28s 是盲区。绕开它的路是上游先出框（YOLO），
+# 用「星座网 + 椭圆公转剥离」（`core/lie_track.py`，待建）在坐标域做减法，
+# 那一步跟周期完全解耦 —— 只要 >=3 个框位移一致就能剥离。
 
 BOTTOM_EXCLUDE = 5        # 底部 5 行是 UI 白线（实测恒为 750 个 >210 像素）
 GREEN_DOM = 30            # G - max(R,B) > 30 才算准星（实测准星绿度峰值 153）
@@ -396,19 +493,28 @@ def residual_blobs(diff: np.ndarray, pct: float = BLOB_PCT,
 class PhaseInfo:
     """一帧的判定结果。上层只看这几个字段，不碰内部状态。"""
 
-    __slots__ = ("phase", "changed", "chrome", "bright", "hit", "since")
+    __slots__ = ("phase", "changed", "chrome", "bright", "hit", "since",
+                 "seed", "white_finished")
 
-    def __init__(self, phase, changed, chrome, bright, hit, since):
+    def __init__(self, phase, changed, chrome, bright, hit, since,
+                 seed=None, white_finished=False):
         self.phase = phase
         self.changed = changed
         self.chrome = chrome
         self.bright = bright
         self.hit = hit
         self.since = since
+        self.seed = seed                    # 倒计时白形的质心（帧内坐标）
+        self.white_finished = white_finished  # 白形已永久关停
 
     def __repr__(self):
-        return "Phase(%s chrome=%.2f bright=%d changed=%s)" % (
+        s = "Phase(%s chrome=%.2f bright=%d changed=%s" % (
             self.phase, self.chrome, self.bright, self.changed)
+        if self.seed is not None:
+            s += " seed=(%.1f,%.1f)" % self.seed
+        if self.white_finished:
+            s += " white_gone"
+        return s + ")"
 
 
 class LieSession:
@@ -429,6 +535,11 @@ class LieSession:
         self._miss_since: Optional[float] = None   # 连续丢失的起点
         self._low_since: Optional[float] = None    # 亮像素连续偏低的起点
         self._notice_tpl = self._load_notice()
+        # --- 白光锁种 ---
+        self.seed: Optional[Tuple[float, float]] = None   # 白形质心（EMA 平滑后）
+        self.white_finished = False                       # 白形已永久关停
+        self._white_gone_since: Optional[float] = None    # 白形连续消失的起点
+        self._seed_peak = 0                               # 本局白形像素峰值（门控用）
 
     def _load_notice(self):
         """预警提示模板。缺失不影响主流程（只是少一个 NOTICE 判据）。
@@ -473,12 +584,19 @@ class LieSession:
         self.log("[测谎] %s -> %s" % (self.phase, phase))
         self.phase = phase
         self._since = time.time()
+        if phase == COUNT:
+            # 新一局开倒计时：白形窗口重置（上一局的 finished 不能带过来）
+            self.seed = None
+            self.white_finished = False
+            self._white_gone_since = None
+            self._seed_peak = 0
         return True
 
     def update(self, frame: np.ndarray) -> PhaseInfo:
         now = time.time()
         if frame is None:
-            return PhaseInfo(self.phase, False, 0.0, 0, None, 0.0)
+            return PhaseInfo(self.phase, False, 0.0, 0, None, 0.0,
+                             seed=self.seed, white_finished=self.white_finished)
 
         hit = self.locator.locate(frame)
         chrome = hit.score if hit else 0.0
@@ -513,9 +631,43 @@ class LieSession:
             changed = self._set(DONE)
 
         # --- 倒计时 / 追踪 ---
+        # 白形监视要覆盖 COUNT **和** TRACK：COUNT 在 bright<BRIGHT_MISS 后 0.1s
+        # 就切 TRACK，比 0.5s 的关停门限早得多，只看 COUNT 会让 white_finished
+        # 永远没机会置位。置位后自动停止计算（每帧省一次 750x344 灰度）。
         bright = 0
-        if hit is not None:
+        want_blob = (self.phase in (COUNT, TRACK) and hit is not None
+                     and not self.white_finished)
+        if want_blob:
+            blob = self.locator.bright_blob(frame, hit)
+            bright = blob.count_raw
+            if blob:
+                # 淡出残留帧必须挡在门外：实测 F43~F46 还剩 5178/2915/2091/1165 个
+                # 白像素（bright_count 判据认为"还亮"），但质心已被拖到 (329,237)，
+                # 吃进 EMA 会把起点拉偏十几像素。
+                # 门限 = max(BRIGHT_HIT, 0.85 * 本局峰值)：实心白形 6169~6216，
+                # F43 的 5178 正好被挡住，F42 的 6182 通过。
+                self._seed_peak = max(self._seed_peak, blob.count)
+                solid = blob.count >= max(BRIGHT_HIT, int(0.85 * self._seed_peak))
+                if solid:
+                    if self.seed is None:
+                        self.seed = blob.center
+                    else:
+                        a = SEED_EMA
+                        self.seed = (self.seed[0] + a * (blob.center[0] - self.seed[0]),
+                                     self.seed[1] + a * (blob.center[1] - self.seed[1]))
+                self._white_gone_since = None
+            else:
+                # 白形消失按秒计（同 ENTER_SEC 的规范），满 0.5s 永久关停。
+                # 不关停的话，局末的过关白字横幅会被当成新白形吸走准星。
+                if self._white_gone_since is None:
+                    self._white_gone_since = now
+                elif (now - self._white_gone_since) >= WHITE_GONE_SEC:
+                    self.white_finished = True
+                    self._white_gone_since = None
+                    self.log("[测谎] 白形消失满 %.2fs -> 永久关停" % WHITE_GONE_SEC)
+        elif hit is not None:
             bright = self.locator.bright_count(frame, hit)
+
         if self.phase == COUNT and hit is not None:
             if bright < BRIGHT_MISS:
                 if self._low_since is None:
@@ -527,7 +679,8 @@ class LieSession:
                 self._low_since = None
         # TRACK 不回头：真身淡出后不会重新变亮，回退只会让状态抖动。
 
-        return PhaseInfo(self.phase, changed, chrome, bright, hit, now - self._since)
+        return PhaseInfo(self.phase, changed, chrome, bright, hit, now - self._since,
+                         seed=self.seed, white_finished=self.white_finished)
 
     # ------------------------------------------------------------ 生命周期
     def reset(self) -> None:
@@ -536,3 +689,7 @@ class LieSession:
         self._hit_since = self._miss_since = self._low_since = None
         self.locator._last = None
         self.locator._miss = 0
+        self.seed = None
+        self.white_finished = False
+        self._white_gone_since = None
+        self._seed_peak = 0
