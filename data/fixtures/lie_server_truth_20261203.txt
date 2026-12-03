@@ -1,0 +1,8 @@
+2026-12-03 09:30:34.648 [ INFO] ==> [测谎] 已下发原生封包 sessionId=1 player=Admin(1) diff=normal duration=18.0s passRatio=0.6
+2026-12-03 09:30:59.595 [ INFO] ==> [测谎] 收到回执 sessionId=1 player=Admin status=PASSED reason=COMPLETED_PASS hitRatio=97.5% passRatio=60% elapsed=18.01s
+2026-12-03 09:58:35.729 [ INFO] ==> [测谎] 已下发原生封包 sessionId=2 player=Admin(1) diff=normal duration=18.0s passRatio=0.6
+2026-12-03 09:59:00.668 [ INFO] ==> [测谎] 收到回执 sessionId=2 player=Admin status=FAILED reason=COMPLETED_FAIL hitRatio=0.0% passRatio=60% elapsed=18.00s
+2026-12-03 11:17:18.576 [ INFO] ==> [测谎] 已下发原生封包 sessionId=3 player=Admin(1) diff=normal duration=18.0s passRatio=0.6
+2026-12-03 11:17:43.528 [ INFO] ==> [测谎] 收到回执 sessionId=3 player=Admin status=FAILED reason=COMPLETED_FAIL hitRatio=0.0% passRatio=60% elapsed=18.01s
+2026-12-03 11:20:48.709 [ INFO] ==> [测谎] 已下发原生封包 sessionId=4 player=Admin(1) diff=normal duration=18.0s passRatio=0.6
+2026-12-03 11:21:13.667 [ INFO] ==> [测谎] 收到回执 sessionId=4 player=Admin status=FAILED reason=COMPLETED_FAIL hitRatio=4.7% passRatio=60% elapsed=18.00s
