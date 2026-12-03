@@ -1,0 +1,29 @@
+第 9 步 复现门禁  2026-12-03 20:30:34
+============================================================
+
+[gate_a]
+  passed                 False
+  best_mean              42.173049777777784
+  best_t                 6.46
+  scan_min               42.173049777777784
+  scan_med               46.02341777777777
+  scan_max               48.76660888888888
+  real_pair_baseline     6.034384888888889
+  threshold              10.0
+  renders                1501
+  seconds                7.023977279663086
+  ref                    cycle_00001#6
+
+[gate_b]
+  passed                 False
+  samples                40
+  candidates             450
+  iou_min                0.7169525142923813
+  iou_median             0.8218506456862604
+  iou_max                0.8651582199215162
+  iou_ge_thr             4
+  real_pair_iou_median   0.722699628189156
+  threshold              0.85
+  best_cfg               [('L4 s0.060 sh1', 20), ('L4 s0.055 sh1', 9), ('L4 s0.055 sh2', 3), ('S2-01 sh1', 3), ('S2-02 sh2', 3)]
+
+结论: 门禁未过，不许进第 10 步

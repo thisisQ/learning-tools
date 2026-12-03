@@ -25,3 +25,7 @@ tools/_*.py
 .idea/
 Thumbs.db
 desktop.ini
+
+# 抽出来的原版图集（2MB 版权素材，可由 tools/lie_webgl_extract.py 从 HTML 重新生成）
+data/lie_webgl/native_atlas.png
+data/lie_webgl/cursor.png
