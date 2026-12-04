@@ -195,7 +195,7 @@ class _FullRunner:
 def make_runner(cfg, base, lo_seg, hi_seg):
     b = dict(base)
     for key in ("cursor_r", "blank_r", "nms_r", "white_thr",
-                "white_dilate", "prev_white_fill", "hist_win"):
+                "white_dilate", "prev_white_fill"):
         if key in cfg:
             b[key] = cfg[key]
     if cfg["bypass"]:
@@ -267,12 +267,6 @@ def sweep_configs(kind: str):
             d["name"] = (("orc " if kind == "wborc" else "") + nm)
             out.append(d)
         return out
-    if kind == "hw":
-        # 抹洞圆心改进：hist[t-P] 单点 → 邻域窗口中位数 + LOCK 优先 + 离群剔除。
-        # 判据：full > 54.7% 且 t>=2P > 71.5%。
-        return [{"name": "hw%d" % w, "bypass": False, "cursor_r": 0,
-                 "blank_r": 110, "hist_win": w, "prev_white_fill": True}
-                for w in (0, 2, 4, 6)]
     if kind in ("br", "brn"):
         # 抹鬼影半径 × NMS 半径锁甜蜜点。盲区从 31.6 提到 42.6 后 hist 位置更准，
         # 110 这个半径是按「boxFilter=111 把强残差晕染到 110px」定的，可能要跟着松。
@@ -353,29 +347,6 @@ def selftest() -> int:
          "off=%.1f on=%.3f" % (0.0 if r_off is None else r_off[28:44, 66:82].max(),
                                0.0 if r_on is None else r_on[28:44, 66:82].max()))
 
-    # ⑤ hist 邻域圆心：单点跳飞要被中位数压掉，连续 COAST 要输给 LOCK
-    d5 = DiscMatchDetector(hist_win=4, blank_r=0)
-    base_hist = {10: (300.0, 250.0, True), 11: (302.0, 251.0, True),
-                 12: (301.0, 249.0, True), 13: (300.0, 252.0, False),
-                 14: (700.0, 60.0, False)}          # 最后一帧是跳飞的假点
-    d5._hist.update(base_hist)
-    gx, gy = d5._ghost_point(12)
-    show("[5] 邻域中位数压掉跳飞点", abs(gx - 301.0) < 5 and abs(gy - 250.0) < 5,
-         "得到 (%.1f, %.1f)" % (gx, gy))
-    # 窗口里 LOCK 只剩一条、其余全是 COAST 时，必须只用那条 LOCK
-    d5._hist.clear()
-    d5._hist.update({8: (100.0, 100.0, False), 9: (105.0, 102.0, False),
-                     10: (108.0, 104.0, False), 11: (400.0, 300.0, True),
-                     12: (110.0, 106.0, False)})
-    gx, gy = d5._ghost_point(10)
-    show("[6] LOCK 优先于多数 COAST", abs(gx - 400.0) < 5 and abs(gy - 300.0) < 5,
-         "得到 (%.1f, %.1f)" % (gx, gy))
-    # hist_win=0 必须退回单点，且只返回二元组
-    d5.hist_win = 0
-    d5._hist.clear()
-    d5._hist.update({7: (11.0, 22.0, False), 8: (55.0, 66.0, True)})
-    p0 = d5._ghost_point(8)
-    show("[7] hist_win=0 退回单点 (x, y)", p0 == (55.0, 66.0), "得到 %r" % (p0,))
     print("\nselftest %s" % ("全过" if ok else "有 FAIL"))
     return 0 if ok else 1
 
@@ -392,13 +363,12 @@ def main() -> int:
     ap.add_argument("--bypass-tracker", action="store_true",
                     help="直接吃 [01] top-1，绕过 [03][04]")
     ap.add_argument("--sweep", nargs="?", const="main", default="",
-                    choices=["main", "diag", "diag2", "wb", "wborc", "br", "brn", "hw"],
+                    choices=["main", "diag", "diag2", "wb", "wborc", "br", "brn"],
                     help="一次解码跑多套配置：main=bypass/full × 挖/不挖 cursor；"
                          "diag=天花板/闭环 × 挖/不挖 cursor 四格；"
                          "diag2=不抹/seedonly/闭环/full/天花板五格（回归基线）；"
                          "wb=白光残留判决（闭环）；wborc=同一批配置配 oracle hist；"
-                         "br/brn=full 栈扫 blank_r × nms_r(120/100)，分两批避免 OOM；"
-                         "hw=full 栈扫 hist_win 0/2/4/6（抹洞圆心邻域中位数）")
+                         "br/brn=full 栈扫 blank_r × nms_r(120/100)，分两批避免 OOM")
     ap.add_argument("--bgr", action="store_true",
                     help="三通道残差（和探针严格同源，但要多 280MB 内存）")
     ap.add_argument("--cursor-r", type=int, default=0,
@@ -407,8 +377,6 @@ def main() -> int:
                     help="过亮门限，0=沿用 white_on(210)")
     ap.add_argument("--white-dilate", type=int, default=24,
                     help="过亮掩膜膨胀半径，0=不膨胀")
-    ap.add_argument("--hist-win", type=int, default=0,
-                    help="抹洞圆心取 hist 邻域窗口半宽，0=只信 hist[t-P] 单点")
     ap.add_argument("--prev-white-fill", default=None,
                     action=argparse.BooleanOptionalAction,
                     help="prev 是 COUNT 帧时，把它过亮像素处 al 填成 cur（残差归零）。"
@@ -459,8 +427,6 @@ def main() -> int:
                 white_dilate=a.white_dilate)
     if a.prev_white_fill is not None:          # None = 用 detector 自己的默认
         base["prev_white_fill"] = a.prev_white_fill
-    if a.hist_win:
-        base["hist_win"] = a.hist_win
 
     if a.sweep:
         cfgs = sweep_configs(a.sweep)
