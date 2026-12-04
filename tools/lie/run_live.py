@@ -1,0 +1,441 @@
+"""实机跑一局测谎：真游戏窗口 -> `[02a]~[05]` 全链 -> 控制台状态 -> 读服务端回执。
+
+为什么单文件、为什么没有触发逻辑
+------------------------------
+本脚本只做「看到 COUNT 就跟」。触发测谎由你在后台/GM 指令手动下发
+（`!devtest speed=110 spin=-100 duration=18 pass_ratio=0.6 flashes=0`），
+不替用户发包、不猜参数。一局一跑，判决去 `server.log` 的 `[测谎]` 拿。
+
+为什么抓「全屏 DC 裁客户区」而不是窗口 DC
+----------------------------------------
+`tools/lie/rec_game.py` 实测：窗口 DC 不受 DWM 节拍约束，同一画面重复抓、间隔乱跳
+（整周期对齐算错过，P=207）；全屏裁客户区被 vsync 锁住，59.9fps / p50 16.70ms。
+而且这款游戏走 GPU 合成，窗口 BitBlt 会出纯白。所以固定 `ScreenCapture(0, crop=client)`。
+
+坐标三套（混用必炸，这里一次说清）
+---------------------------------
+* 帧内 = 客户区内，`ScreenCapture` 的 crop 原点就是客户区，所以帧内 == 客户区坐标；
+* 盘内 = 帧内 - `arena_xy`，`[01]~[04]` 全在这套里；
+* 屏幕 = 客户区原点 `origin` + 帧内。`driver.position()` 与 `click_at` 用它。
+`origin` 必须传 `client_rect()` 的左下角两个值，否则 `servo.py` 里「绿准心丢了就用
+系统光标兜底」那条分支会整体偏一个窗口偏移量（窗口不在 (0,0) 时必歪）。
+
+安全
+----
+默认 `--dry`：只读光标、只算不发。`--send` 才接管鼠标，3 秒倒计时，ESC 随时停。
+`--send` 下进 DONE 会自动点「确认」——那是 `LiePipeline` 的正常流程，鼠标自己动别慌。
+
+用法
+----
+    python tools/lie/run_live.py --selftest          # 无窗口、无硬件
+    python tools/lie/run_live.py --dry               # 对坐标（游戏已开、站在测谎区）
+    python tools/lie/run_live.py --dry --dump logs/_live
+    python tools/lie/run_live.py --send              # 真闭环（板子插好）
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import sys
+import time
+from collections import Counter
+from ctypes import wintypes
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))))
+
+import cv2
+import numpy as np
+
+# `core.window` 必须在任何抓屏之前 import：它模块级调
+# `SetProcessDpiAwareness(2)`，晚一步系统就会按 125%/150% 缩放返回客户区矩形，
+# `client_rect` / `origin` / crop 三个值一起歪，还查不出来。
+from core import window as win
+from core.capture import ScreenCapture
+from core.input_driver import InputDriver, cursor_pos
+
+from core.lie.beam import BeamFilter
+from core.lie.detector import DiscMatchDetector, NullDetector
+from core.lie.pipeline import LiePipeline
+from core.lie.servo import MouseServo, load_glove
+from core.lie.stabilizer import Stabilizer
+from core.lie.stage_seed import StageManager
+from core.lie.tracker import DiscTracker2
+
+DEFAULT_KEYWORD = "北斗"
+DEFAULT_LOG = "D:/BeiDou_Shapes_v4_Release/Beidou/data/logs/server.log"
+FPS = 60.0
+
+
+# ---------------------------------------------------------------- 驱动替身
+class _DryDriver:
+    """只记账不发包：`--dry` 时替掉 Pico，用来看"本来会走多少"。"""
+
+    def __init__(self) -> None:
+        self.port = ""
+        self.moves = 0
+        self.px = 0.0
+
+    def position(self):
+        return cursor_pos()
+
+    def move_by(self, dx, dy):
+        dx, dy = int(dx), int(dy)
+        if dx or dy:
+            self.moves += 1
+            self.px += (dx * dx + dy * dy) ** 0.5
+
+    def click(self, x=None, y=None, **_kw):
+        pass
+
+
+def _esc_pressed() -> bool:
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000)
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 找窗口
+def _enumerate(keyword: str) -> list:
+    """列出标题含 keyword 的可见窗口：[(hwnd, title, class, client_rect)]。"""
+    u = ctypes.windll.user32
+    out = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                        wintypes.LPARAM)
+    def _cb(hwnd, _):
+        if u.IsWindowVisible(hwnd):
+            n = u.GetWindowTextLengthW(hwnd)
+            if n > 0:
+                b = ctypes.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(hwnd, b, n + 1)
+                if keyword in b.value:
+                    cls = ctypes.create_unicode_buffer(256)
+                    u.GetClassNameW(hwnd, cls, 256)
+                    out.append((hwnd, b.value, cls.value, win.client_rect(hwnd)))
+        return True
+
+    u.EnumWindows(_cb, 0)
+    return out
+
+
+def _pick_window(keyword: str, min_w: int, min_h: int):
+    """挑游戏窗口，别挑到「北斗服务管理器」。
+
+    标题含「北斗」的窗口至少有 2 个（管理器 704x471 + 游戏 1334x797），
+    `win.find_by_keyword` 只返回枚举到的第一个，实测抓到管理器上——阶段机
+    于是找不到石盘，一路 IDLE，还以为是判据坏了。这里按「客户区够大」+
+    「类名带 Maple」两条打分，并把落选原因打出来。
+    """
+    cands = _enumerate(keyword)
+    if not cands:
+        return None, []
+    scored = []
+    for hwnd, title, cls, rect in cands:
+        w, h = (rect[2], rect[3]) if rect else (0, 0)
+        big = w >= min_w and h >= min_h
+        maple = "maple" in cls.lower()
+        scored.append(((2 if maple else 0) + (1 if big else 0), hwnd, title, cls, rect))
+    scored.sort(key=lambda r: -r[0])
+    best = scored[0]
+    if best[0] and best[4]:
+        return best[1], scored
+    return None, scored
+
+
+# ---------------------------------------------------------------- 服务端回执
+def _read_receipt(path: str, offset: int = 0) -> list:
+    """读 `server.log` 从 offset 起新增的 `[测谎]` 行。返回去掉时间戳的行。"""
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "rb") as f:
+            f.seek(min(offset, os.path.getsize(path)))
+            raw = f.read()
+    except OSError:
+        return []
+    txt = raw.decode("utf-8", errors="replace")
+    out = []
+    for ln in txt.splitlines():
+        if "[测谎]" in ln:
+            out.append(ln.split("[测谎]", 1)[1].strip())
+    return out
+
+
+# ---------------------------------------------------------------- 主流程
+def run(a) -> int:
+    hw = int(a.hwnd) if a.hwnd else 0
+    if not hw:
+        hw, cands = _pick_window(a.keyword, a.min_size[0], a.min_size[1])
+        for sc, h_, t_, cls_, r_ in cands:
+            print("  候选 %-8s %-32s %-28s %s" %
+                  ("%d 分" % sc, t_[:32], cls_[:28], r_))
+        if not hw:
+            print("找不到游戏窗口（标题含 %r 且客户区 >= %dx%d）。"
+                  % (a.keyword, a.min_size[0], a.min_size[1]))
+            print("游戏客户端没开？或者用 --hwnd 直接给句柄。")
+            return 1
+    rect = win.client_rect(hw)
+    if not rect:
+        print("窗口句柄无效（最小化？）")
+        return 1
+    ox, oy, cw, ch = rect
+    print("窗口 %r" % win.title_of(hw))
+    print("客户区 %dx%d @ (%d,%d)   屏幕 %dx%d"
+          % (cw, ch, ox, oy, ctypes.windll.user32.GetSystemMetrics(0),
+             ctypes.windll.user32.GetSystemMetrics(1)))
+    print("光标 %s   帧内坐标 = 屏幕 - (%d,%d)" % (cursor_pos(), ox, oy))
+
+    grab = ScreenCapture(0, crop=(ox, oy, cw, ch))
+    frame = grab.grab()
+    if frame is None or frame.size == 0:
+        print("抓屏失败（被独占 / 最小化 / 分辨率变了）")
+        return 1
+    print("首帧 %dx%d  区域 %s" % (frame.shape[1], frame.shape[0], grab.region()))
+
+    glove = load_glove(a.asset_dir) if a.asset_dir else None
+    stage = StageManager(a.asset_dir)
+    print("素材目录 %s\n石盘定位 %s   UI 特效 %s"
+          % (stage.ui.dir, "可用" if stage.locator.usable else "不可用",
+             "可用" if stage.fx.usable else "不可用"))
+    if not stage.locator.usable:
+        print("警告：石盘定位不可用 -> 阶段机会一直 IDLE，检查 assets_dir")
+
+    if a.send:
+        driver = InputDriver(port=a.port, log=print)
+        if not driver.ready():
+            print("Pico 没握手成功（端口 %r）。先插板子，或先用 --dry。" % driver.port)
+            return 1
+        print("驱动端口 %s" % driver.port)
+        for k in (3, 2, 1):
+            print("  %d 秒后接管鼠标…（ESC 取消）" % k)
+            time.sleep(1.0)
+            if _esc_pressed():
+                print("已取消")
+                return 0
+    else:
+        driver = _DryDriver()
+        print("干跑：只算不发（--send 才真动鼠标）")
+
+    servo = MouseServo(driver, alpha=a.alpha, max_step=a.max_step,
+                       glove_tpl=glove, origin=(ox, oy))
+    pipe = LiePipeline(stage, DiscMatchDetector(period=a.period), DiscTracker2(),
+                       Stabilizer(), beam=BeamFilter(), servo=servo)
+
+    log_off = os.path.getsize(a.server_log) if os.path.isfile(a.server_log) else 0
+    dump = a.dump
+    if dump:
+        os.makedirs(dump, exist_ok=True)
+
+    t0 = time.perf_counter()
+    deadline = t0
+    n = 0
+    dts = []
+    modes = Counter()
+    states = Counter()
+    saved = set()
+    seen_track = False
+    done_t = None
+    print("\n%5s %7s %-6s %-11s %-22s %-9s %8s" %
+          ("帧", "t(s)", "phase", "arena", "lock", "state", "移动px"))
+    last = time.perf_counter()
+    try:
+        while True:
+            now = time.perf_counter()
+            if now - t0 > a.sec:
+                print("到 --sec %.0fs，收尾" % a.sec)
+                break
+            if _esc_pressed():
+                print("ESC 停止")
+                break
+
+            frame = grab.grab()
+            if frame is None or frame.size == 0:
+                time.sleep(0.01)
+                continue
+            t = now - t0
+            out = pipe.tick(frame, t)
+            n += 1
+            dts.append(now - last)
+            last = now
+
+            phase = stage.phase
+            if phase == "TRACK":
+                if not seen_track:
+                    seen_track = True
+                    print("  >>> 进 TRACK（t=%.2fs）开始跟" % t)
+            if phase == "DONE":
+                if done_t is None:
+                    done_t = t
+                    print("  >>> 进 DONE（t=%.2fs）结算" % t)
+                    if a.send:
+                        print("  （--send 下会自动点「确认」，鼠标自己动是正常流程）")
+                elif t - done_t > a.settle:
+                    print("结算 %.1fs，收尾" % (t - done_t))
+                    break
+
+            if out is not None:
+                modes[out.mode] += 1
+                states[servo.last_state] += 1
+
+            if dump and phase in ("COUNT", "TRACK", "DONE") and phase not in saved:
+                saved.add(phase)
+                p = os.path.join(dump, "live_%s_%04d.png" % (phase, n))
+                cv2.imwrite(p, frame)
+                print("  dump %s" % p)
+
+            if n % a.log_every == 0 or (out is not None and out.mode == "LOCK" and n % 6 == 0):
+                if out is not None:
+                    print("%5d %7.2f %-6s %-11s (%.0f,%.0f,%-5s) %-9s %8.0f"
+                          % (n, t, phase, "-", out.x, out.y, out.mode,
+                             servo.last_state, getattr(driver, "px", 0.0)))
+                else:
+                    print("%5d %7.2f %-6s %-11s %-22s %-9s %8.0f"
+                          % (n, t, phase, "-", "-", servo.last_state,
+                             getattr(driver, "px", 0.0)))
+
+            deadline += 1.0 / FPS
+            slack = deadline - time.perf_counter()
+            if slack > 0:
+                time.sleep(slack)
+            else:
+                deadline = time.perf_counter()   # 落后就重新对齐，不追帧
+
+    except KeyboardInterrupt:
+        print("Ctrl-C 停止")
+    finally:
+        grab.release()
+
+    if dts:
+        arr = np.array(dts) * 1000.0
+        print("\n共 %d 帧 / %.1fs  帧间隔 p50 %.1fms p95 %.1fms  有效 %.1ffps"
+              % (n, time.perf_counter() - t0, np.percentile(arr, 50),
+                 np.percentile(arr, 95), 1000.0 / max(1e-6, np.median(arr))))
+    print("lock %s   last_state %s   累计移动 %.0fpx / %d 次"
+          % (dict(modes), dict(states), getattr(driver, "px", 0.0),
+             getattr(driver, "moves", 0)))
+
+    time.sleep(1.2)   # 等回执落盘
+    lines = _read_receipt(a.server_log, log_off)
+    if lines:
+        print("\n--- 服务端回执 ---")
+        for ln in lines:
+            print("  " + ln)
+    else:
+        print("\n服务端没有新的 [测谎] 行（日志路径 %s；这局是手动触发的吗？）"
+              % a.server_log)
+    return 0
+
+
+# ---------------------------------------------------------------- 自测
+def selftest() -> int:
+    """无窗口、无硬件。验：替身驱动 / origin 换算 / 回执解析 / 总装接线。"""
+    fails = []
+
+    def chk(name, ok, extra=""):
+        print("  [%s] %s  %s" % ("ok  " if ok else "FAIL", name, extra))
+        if not ok:
+            fails.append(name)
+
+    print("run_live selftest")
+
+    # 1. 替身驱动只记账
+    d = _DryDriver()
+    d.move_by(3, 4)
+    d.move_by(0, 0)
+    chk("替身驱动只记账不发包", d.moves == 1 and abs(d.px - 5.0) < 1e-6,
+        "moves=%d px=%.1f" % (d.moves, d.px))
+
+    # 2. origin 换算：屏幕 -> 帧内 -> 盘内。lock 比准心右 10、下 20 就该 move(10,20)
+    frame = np.full((500, 750, 3), 60, np.uint8)     # 全灰 -> 无绿准心 -> 走兜底分支
+    origin, arena_xy = (100, 50), (308, 134)
+    real_pos = (origin[0] + arena_xy[0] + 40, origin[1] + arena_xy[1] + 60)
+    d2 = _DryDriver()
+    d2.position = lambda: real_pos                   # 假装系统光标停在那里
+    srv = MouseServo(d2, alpha=1.0, max_step=40, origin=origin)
+    from core.lie.schema import TargetLock
+    srv.step(arena_xy, frame, TargetLock(50.0, 80.0, "LOCK", 0.9))
+    chk("origin 兜底换算 (10,20)", (d2.moves == 1 and abs(d2.px - 22.36) < 0.01),
+        "px=%.2f" % d2.px)
+
+    # 3. alpha=1.0 直追：lock 跳一下，位移应等于全差（不平滑）
+    d3 = _DryDriver()
+    d3.position = lambda: (origin[0] + arena_xy[0], origin[1] + arena_xy[1])
+    srv3 = MouseServo(d3, alpha=1.0, max_step=40, origin=origin)
+    srv3.step(arena_xy, frame, TargetLock(0.0, 0.0, "LOCK", 0.9))
+    srv3.step(arena_xy, frame, TargetLock(40.0, 0.0, "LOCK", 0.9))
+    chk("alpha=1.0 单帧追上 40px", abs(d3.px - 40.0) < 1e-6, "px=%.1f" % d3.px)
+
+    # 4. 回执解析
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_selftest_server.log")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write("2026-12-04 12:00:00.000 [ INFO] ==> [测谎] 已下发原生封包 sessionId=9\n")
+        f.write("noise\n")
+        f.write("2026-12-04 12:00:25.000 [ INFO] ==> [测谎] 收到回执 sessionId=9 "
+                "status=PASSED hitRatio=100.0% passRatio=60%\n")
+    got = _read_receipt(p, 0)
+    os.remove(p)
+    chk("回执解析出 2 行且含 status", len(got) == 2 and "status=PASSED" in got[1],
+        str(got[-1][:40]))
+
+    # 5. 总装接线：NullDetector 无候选，30 帧不抛异常
+    class _FakeStage:
+        phase = "TRACK"
+
+        def update(self, frame_bgr, t):
+            from core.lie.stage_seed import StageOut
+            return StageOut("TRACK", (0, 0), frame_bgr, None, None)
+
+        def reset(self):
+            pass
+
+    d4 = _DryDriver()
+    pipe = LiePipeline(_FakeStage(), NullDetector(), DiscTracker2(), Stabilizer(),
+                       beam=BeamFilter(), servo=MouseServo(d4, origin=(0, 0)))
+    ok = True
+    try:
+        for i in range(30):
+            pipe.tick(frame, i / 60.0)
+    except Exception as e:                      # noqa: BLE001
+        ok = False
+        print("    异常：%r" % (e,))
+    chk("总装 30 帧无异常", ok)
+
+    print("\n自测 %d 项，失败 %d 项" % (5, len(fails)))
+    return 1 if fails else 0
+
+
+# ---------------------------------------------------------------- CLI
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--send", action="store_true", help="真接管鼠标（默认干跑）")
+    ap.add_argument("--dry", action="store_true", help="显式干跑（本来就是默认）")
+    ap.add_argument("--keyword", default=DEFAULT_KEYWORD)
+    ap.add_argument("--hwnd", type=int, default=0)
+    ap.add_argument("--min-size", type=int, nargs=2, default=(1000, 700),
+                    metavar=("W", "H"), help="客户区下限，用于把服务管理器筛掉")
+    ap.add_argument("--sec", type=float, default=45.0, help="最长运行秒数")
+    ap.add_argument("--settle", type=float, default=4.0, help="进 DONE 后再等几秒收尾")
+    ap.add_argument("--alpha", type=float, default=1.0)
+    ap.add_argument("--max-step", type=int, default=40)
+    ap.add_argument("--period", type=int, default=376, help="整周期帧数（59.9fps 下 6.267s）")
+    ap.add_argument("--port", default="", help="Pico 串口，空=自动找")
+    ap.add_argument("--asset-dir", default="")
+    ap.add_argument("--dump", default="", help="存 COUNT/TRACK/DONE 首帧的目录")
+    ap.add_argument("--server-log", default=DEFAULT_LOG)
+    ap.add_argument("--log-every", type=int, default=20)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    if a.dry and a.send:
+        print("--dry 与 --send 二选一")
+        return 1
+    return run(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
