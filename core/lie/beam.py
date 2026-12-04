@@ -20,9 +20,12 @@ class BeamFilter:
     """[04] 单真身波束滤波：防跳变双门限 + 丢帧 COAST 惯性滑行。"""
 
     def __init__(self, max_coast_sec: float = 0.35, jump_gate: float = 65.0,
-                 switch_score: float = 70.0) -> None:
+                 switch_score: float = 0.0) -> None:
         self.max_coast_sec = max_coast_sec
         self.jump_gate = jump_gate
+        # 换轨只要过 jump_gate 就放行。原先默认 70 分是硬门，但 [03] 的 score 是
+        # `分/95` 量纲，正常轨都在 60~95 之间抖动，70 分这条门在有候选时几乎必然
+        # 把真轨换轨拦死（--seed-oracle 消融里首锁 131px 掉到 30.7% 就是这个原因）。
         self.switch_score = switch_score
         self.active_tid: Optional[int] = None
         self.qx = 0.0
@@ -67,4 +70,9 @@ class BeamFilter:
             sx, sy = stab.to_screen(self.qx, self.qy)
             return TargetLock(sx, sy, "COAST", 0.4)
 
+        # COAST 也超时 -> 真丢。必须清 active_tid：不清的话真轨回来时
+        # `best.tid != active_tid` 会走 jump_gate 分支，而此刻 qx/qy 还停在
+        # 几秒前的旧位置，距离必然 > gate 且分数不够 → 永远重新锁不上。
+        self.active_tid = None
+        self.vx = self.vy = 0.0
         return TargetLock(0.0, 0.0, "LOST", 0.0)
