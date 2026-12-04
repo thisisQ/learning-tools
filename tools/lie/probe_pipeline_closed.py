@@ -194,7 +194,8 @@ class _FullRunner:
 
 def make_runner(cfg, base, lo_seg, hi_seg):
     b = dict(base)
-    for key in ("cursor_r", "blank_r"):
+    for key in ("cursor_r", "blank_r", "white_blank", "white_thr",
+                "white_dilate", "prev_white_fill"):
         if key in cfg:
             b[key] = cfg[key]
     if cfg["bypass"]:
@@ -225,15 +226,47 @@ def sweep_configs(kind: str):
         # 各自值多少分，是每次改 [01] 之后必须重跑的回归基线。
         return [
             {"name": "noblank c0", "bypass": True, "blank_r": 0,
-             "cursor_r": 0, "oracle": False},
+             "cursor_r": 0, "oracle": False, "prev_white_fill": False},
             {"name": "seedonly c0", "bypass": True, "blank_r": 110,
-             "cursor_r": 0, "oracle": False, "seed_hist": True},
+             "cursor_r": 0, "oracle": False, "seed_hist": True,
+             "prev_white_fill": False},
+            # 历史基线（白光填洞关）—— 与 73ad6f3 那版逐位可比
             {"name": "closed c0", "bypass": True, "blank_r": 110,
-             "cursor_r": 0, "oracle": False},
-            {"name": "full c0", "bypass": False, "cursor_r": 0, "oracle": False},
+             "cursor_r": 0, "oracle": False, "prev_white_fill": False},
+            {"name": "full c0", "bypass": False, "cursor_r": 0, "oracle": False,
+             "prev_white_fill": False},
+            # 新基线（默认行为）
+            {"name": "closed fill", "bypass": True, "blank_r": 110,
+             "cursor_r": 0, "oracle": False, "prev_white_fill": True},
             {"name": "oracle c0", "bypass": True,
-             "cursor_r": 0, "oracle": True},
+             "cursor_r": 0, "oracle": True, "prev_white_fill": False},
         ]
+    if kind in ("wb", "wborc"):
+        # 白光残留判决实验。前两轮已经判掉两档（别复活）：
+        #   · 遮当前帧 >210：盲区从第 4 帧起最大灰度只有 204~209，一字节不差；
+        #   · 遮 COUNT 帧整条 y<156 + 白光：盲区 31.6%→14.9%，把真身一起切了。
+        # 剩下唯一没验的：只处理 COUNT 帧的**过亮像素**（倒计时数字，5.3k px）。
+        # 归因探针 probe_blind_white 已量出：盲区 1/3 的失败 top-1 落在那里，
+        # 命中帧 0%、真值 0% —— 处理它理论上是纯收益。
+        # 注意不能「踢出 valid」（洞边造峰，盲区归零），要把 al 填成 cur。
+        base = {"bypass": True, "cursor_r": 0, "blank_r": 110,
+                "oracle": (kind == "wborc")}
+        variants = [
+            ("closed", {"prev_white_fill": False}),
+            ("fill d24", {"prev_white_fill": True, "white_thr": 210,
+                          "white_dilate": 24}),
+            ("fill d40", {"prev_white_fill": True, "white_thr": 210,
+                          "white_dilate": 40}),
+            ("fill d0", {"prev_white_fill": True, "white_thr": 210,
+                         "white_dilate": 0}),
+        ]
+        out = []
+        for nm, kw in variants:
+            d = dict(base)
+            d.update(kw)
+            d["name"] = (("orc " if kind == "wborc" else "") + nm)
+            out.append(d)
+        return out
     # main：走不走 [03][04] × 挖不挖 cursor
     return [
         {"name": "bypass c0", "bypass": True, "cursor_r": 0, "oracle": False},
@@ -241,7 +274,6 @@ def sweep_configs(kind: str):
         {"name": "full c0", "bypass": False, "cursor_r": 0, "oracle": False},
         {"name": "full c26", "bypass": False, "cursor_r": 26, "oracle": False},
     ]
-
 
 # ---------------------------------------------------------------- selftest
 def selftest() -> int:
@@ -285,6 +317,27 @@ def selftest() -> int:
     # ③ blank_r=0 只是不挖洞，不该改变「有 hist」的计数语义
     show("[3] blank_r=0 仍记 n_hist_use", d_off.n_hist_use > 0,
          "use=%d" % d_off.n_hist_use)
+
+    # ④ white_blank 必须在过亮区把响应清成 0：真身不发光就不受影响的语义前提
+    def run_wb(on):
+        d = DiscMatchDetector(period=1, ksize=5, blank_r=0, cursor_r=0,
+                              top_exclude=0, white_blank=on, white_thr=210,
+                              white_dilate=0)
+        d.observe_count(fr(0), 0.0, (50.0, 35.0))
+        g = fr(1).copy()
+        g[28:44, 66:82] = 255                # 小块过亮（白光余晖，不破坏对齐）
+        d.detect(g, 1.0 / 60.0)
+        return d.last_resp
+
+    r_off, r_on = run_wb(False), run_wb(True)
+    # 判据用「相对下降」而不是绝对值：合成纹理本身有 20~40 的高频残差，
+    # 掩膜后该块应落回背景量级（<40% 原始值）。
+    ok_wb = (r_off is not None and r_on is not None
+             and r_off[28:44, 66:82].max() > 5.0
+             and r_on[28:44, 66:82].max() < 0.4 * r_off[28:44, 66:82].max())
+    show("[4] white_blank 清掉过亮区响应", ok_wb,
+         "off=%.1f on=%.3f" % (0.0 if r_off is None else r_off[28:44, 66:82].max(),
+                               0.0 if r_on is None else r_on[28:44, 66:82].max()))
     print("\nselftest %s" % ("全过" if ok else "有 FAIL"))
     return 0 if ok else 1
 
@@ -301,14 +354,26 @@ def main() -> int:
     ap.add_argument("--bypass-tracker", action="store_true",
                     help="直接吃 [01] top-1，绕过 [03][04]")
     ap.add_argument("--sweep", nargs="?", const="main", default="",
-                    choices=["main", "diag", "diag2"],
+                    choices=["main", "diag", "diag2", "wb", "wborc"],
                     help="一次解码跑多套配置：main=bypass/full × 挖/不挖 cursor；"
                          "diag=天花板/闭环 × 挖/不挖 cursor 四格；"
-                         "diag2=不抹/seedonly/闭环/full/天花板五格（回归基线）")
+                         "diag2=不抹/seedonly/闭环/full/天花板五格（回归基线）；"
+                         "wb=白光残留判决（闭环）；wborc=同一批配置配 oracle hist"
+                         "（两次跑，12 套同时开会 OOM）")
     ap.add_argument("--bgr", action="store_true",
                     help="三通道残差（和探针严格同源，但要多 280MB 内存）")
     ap.add_argument("--cursor-r", type=int, default=0,
                     help="挖绿准心半径，默认 0=不挖（实测挖 26 反而削真身）")
+    ap.add_argument("--white-blank", action="store_true",
+                    help="把当前帧灰度 >white_thr 的过亮区踢出 valid（治白光余晖）")
+    ap.add_argument("--white-thr", type=int, default=0,
+                    help="过亮门限，0=沿用 white_on(210)")
+    ap.add_argument("--white-dilate", type=int, default=24,
+                    help="过亮掩膜膨胀半径，0=不膨胀")
+    ap.add_argument("--prev-white-fill", default=None,
+                    action=argparse.BooleanOptionalAction,
+                    help="prev 是 COUNT 帧时，把它过亮像素处 al 填成 cur（残差归零）。"
+                         "默认沿用 detector 的 True，--no-prev-white-fill 关掉做消融")
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--oracle-hist", action="store_true",
                     help="hist 换成真值（分锅用：判 [01] 实现有没有 bug，不代表实机）")
@@ -351,7 +416,10 @@ def main() -> int:
 
     seed = truths.get(lo_seg - 1) or (376.0, 253.0)
     base = dict(period=a.period, blank_r=a.blank_r, cursor_r=a.cursor_r,
-                store_bgr=a.bgr)
+                store_bgr=a.bgr, white_blank=a.white_blank,
+                white_thr=a.white_thr, white_dilate=a.white_dilate)
+    if a.prev_white_fill is not None:          # None = 用 detector 自己的默认
+        base["prev_white_fill"] = a.prev_white_fill
 
     if a.sweep:
         cfgs = sweep_configs(a.sweep)

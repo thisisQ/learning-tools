@@ -109,6 +109,8 @@ class DiscMatchDetector:
     1. 入 ring：当前帧进历史缓冲（COUNT 帧标记 `is_count`，残差/对齐要额外遮遮罩）；
     2. 取 `n - period` 帧，跨 P 帧 `phaseCorrelate` 对齐到当前帧；
     3. 灰度差 → 两帧准心位置各挖一个圆 → 掩膜归一化 `boxFilter(resid*valid)/boxFilter(valid)`；
+       其中 `prev_is_count` 时先把 COUNT 帧的过亮像素（倒计时数字/白光）在 `al` 上
+       填成 `cur`，否则这些像素会造出比真身更强的假峰（盲区 1/3 的失败就落在这里）；
     4. 抹 `hist[n-period]`（我们自己上一周期的输出）半径 `blank_r`；
     5. NMS 取 Top-k 峰值转 `Cand`。
 
@@ -123,6 +125,8 @@ class DiscMatchDetector:
                  resp_min: float = 0.5, box: float = DISC_BOX,
                  cursor_r: int = 0, top_exclude: int = 156,
                  white_on: int = 210, count_dilate: int = 24,
+                 white_blank: bool = False, white_thr: int = 0,
+                 white_dilate: int = 24, prev_white_fill: bool = True,
                  store_bgr: bool = False) -> None:
         self.period = int(period)
         self.ksize = int(ksize)
@@ -136,6 +140,10 @@ class DiscMatchDetector:
         self.top_exclude = int(top_exclude)
         self.white_on = int(white_on)
         self.count_dilate = int(count_dilate)
+        self.white_blank = bool(white_blank)
+        self.white_thr = int(white_thr) if int(white_thr) > 0 else int(white_on)
+        self.white_dilate = int(white_dilate)
+        self.prev_white_fill = bool(prev_white_fill)
         self.store_bgr = bool(store_bgr)
 
         self._frames: Deque[np.ndarray] = deque(maxlen=self.period + 1)
@@ -208,7 +216,36 @@ class DiscMatchDetector:
                                  flags=cv2.INTER_LINEAR) > 250
 
         bad = self._cursor_penalty(cur, al, prev_is_count, dx, dy)
-        valid = (warp_ok & ~bad).astype(np.float32)
+        valid = warp_ok & ~bad
+        # 当前帧的过亮区（倒计时结束时的白光余晖）在残差里会造大片假峰。
+        # 挖的是**实际过亮像素**，不是固定半径的圆：真身本身不发光就不受影响。
+        if self.white_blank:
+            wht = self._gray(cur) > self.white_thr
+            if self.white_dilate > 0 and wht.any():
+                k = cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE,
+                    (2 * self.white_dilate + 1, 2 * self.white_dilate + 1))
+                wht = cv2.dilate(wht.astype(np.uint8) * 255, k) > 127
+            valid &= ~wht
+        # `al` 那半边若来自 COUNT 帧，倒计时数字/白光的**过亮像素**会漏进残差：
+        # 盲区 1/3 的失败 top-1 就落在那里（命中帧 0%、真值 0%）。
+        #
+        # 做法是**把 al 填成 cur**（该处残差恰为 0），而不是把这些像素踢出
+        # `valid`：踢出去会在洞边把 `res/den` 抬起来造新峰，实测比不遮更差
+        # （盲区 31.6%→0.0%，和 warp 黑边造峰是同一个坑）。
+        if self.prev_white_fill and prev_is_count:
+            pw = self._gray(prev) > self.white_thr
+            if pw.any():
+                if self.white_dilate > 0:
+                    k = cv2.getStructuringElement(
+                        cv2.MORPH_ELLIPSE,
+                        (2 * self.white_dilate + 1, 2 * self.white_dilate + 1))
+                    pw = cv2.dilate(pw.astype(np.uint8) * 255, k) > 127
+                pw = cv2.warpAffine(pw.astype(np.uint8) * 255, M, (w, h),
+                                    flags=cv2.INTER_NEAREST) > 127
+                if pw.any():
+                    al[pw] = cur[pw]
+        valid = valid.astype(np.float32)
         resid = np.abs(cur.astype(np.float32) - al.astype(np.float32))
         if resid.ndim == 3:
             resid = resid.mean(axis=2)
