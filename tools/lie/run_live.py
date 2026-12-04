@@ -165,8 +165,35 @@ def _read_receipt(path: str, offset: int = 0) -> list:
     return out
 
 
-# ---------------------------------------------------------------- 主流程
+# ---------------------------------------------------------------- 帧率/日志
+class _Tee:
+    """同时写控制台和日志文件（收尾复盘要看全程，不能只有最后几行）。"""
+
+    def __init__(self, *fs) -> None:
+        self.fs = fs
+
+    def write(self, s):
+        for f in self.fs:
+            f.write(s)
+        return len(s)
+
+    def flush(self):
+        for f in self.fs:
+            try:
+                f.flush()
+            except Exception:
+                pass
+
+
 def run(a) -> int:
+    fh = None
+    if a.log:
+        os.makedirs(a.log, exist_ok=True)
+        p = os.path.join(a.log, "live_%s.txt" % time.strftime("%Y%m%d_%H%M%S"))
+        fh = open(p, "w", encoding="utf-8")
+        sys.stdout = _Tee(sys.stdout, fh)
+        print("日志 %s" % p)
+
     hw = int(a.hwnd) if a.hwnd else 0
     if not hw:
         hw, cands = _pick_window(a.keyword, a.min_size[0], a.min_size[1])
@@ -206,7 +233,7 @@ def run(a) -> int:
 
     if a.send:
         driver = InputDriver(port=a.port, log=print)
-        if not driver.ready():
+        if not driver.ready:
             print("Pico 没握手成功（端口 %r）。先插板子，或先用 --dry。" % driver.port)
             return 1
         print("驱动端口 %s" % driver.port)
@@ -222,8 +249,15 @@ def run(a) -> int:
 
     servo = MouseServo(driver, alpha=a.alpha, max_step=a.max_step,
                        glove_tpl=glove, origin=(ox, oy))
-    pipe = LiePipeline(stage, DiscMatchDetector(period=a.period), DiscTracker2(),
-                       Stabilizer(), beam=BeamFilter(), servo=servo)
+
+    # 不再把「秒」折算成「帧」：实机帧间隔抖动 60%+，任何折算都会让 t-P 漂掉。
+    # 检测器按时间戳取 t-period_sec 那一帧（见 detector._pick_lag）。
+    print("整周期 %.3fs（按时间戳取参考帧，不依赖帧率）" % a.period_sec)
+
+    pipe = LiePipeline(
+        stage,
+        DiscMatchDetector(period_sec=a.period_sec, resp_min=a.resp_min),
+        DiscTracker2(), Stabilizer(), beam=BeamFilter(), servo=servo)
 
     log_off = os.path.getsize(a.server_log) if os.path.isfile(a.server_log) else 0
     dump = a.dump
@@ -238,9 +272,17 @@ def run(a) -> int:
     states = Counter()
     saved = set()
     seen_track = False
+    trk = []
+    trk_t0 = None
     done_t = None
-    print("\n%5s %7s %-6s %-11s %-22s %-9s %8s" %
-          ("帧", "t(s)", "phase", "arena", "lock", "state", "移动px"))
+    rec_dir = ""
+    rec_n = 0
+    if a.rec:
+        rec_dir = os.path.join(a.rec, "rec_%s" % time.strftime("%H%M%S"))
+        os.makedirs(rec_dir, exist_ok=True)
+    print("\n>>> 就绪，可以输入 !devtest 了（现在开始盯屏）")
+    print("%5s %7s %-6s %-11s %-22s %-9s %6s" %
+          ("帧", "t(s)", "phase", "arena", "lock", "state", "rec"))
     last = time.perf_counter()
     try:
         while True:
@@ -259,23 +301,46 @@ def run(a) -> int:
             t = now - t0
             out = pipe.tick(frame, t)
             n += 1
-            dts.append(now - last)
+            dtf = now - last
             last = now
+            dts.append(dtf)
 
             phase = stage.phase
             if phase == "TRACK":
+                trk.append(dtf)
                 if not seen_track:
                     seen_track = True
+                    trk_t0 = t
                     print("  >>> 进 TRACK（t=%.2fs）开始跟" % t)
-            if phase == "DONE":
-                if done_t is None:
-                    done_t = t
-                    print("  >>> 进 DONE（t=%.2fs）结算" % t)
-                    if a.send:
-                        print("  （--send 下会自动点「确认」，鼠标自己动是正常流程）")
-                elif t - done_t > a.settle:
-                    print("结算 %.1fs，收尾" % (t - done_t))
-                    break
+
+            # COUNT 段是 [01] 的 hist 源头，必须一起录，否则离线复算没有参考帧。
+            # 坐标复用 ArenaLocator 的上一帧缓存（`_last`），不额外跑一次定位。
+            if rec_dir and phase in ("COUNT", "TRACK"):
+                hit = getattr(stage.locator, "_last", None)
+                if hit is not None:
+                    ax, ay, aw, ah = hit.arena()
+                    sub = frame[ay:ay + ah, ax:ax + aw]
+                    if sub.size:
+                        cv2.imwrite(os.path.join(rec_dir, "%05d_%07.3f.jpg" % (n, t)),
+                                    sub, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                        rec_n += 1
+
+            if phase == "DONE" and done_t is None:
+                done_t = t
+                print("  >>> 进 DONE（t=%.2fs）结算" % t)
+                if trk:
+                    v = np.array(trk) * 1000.0
+                    p50 = float(np.percentile(v, 50))
+                    fps_t = 1000.0 / p50 if p50 > 0 else 0.0
+                    print("  TRACK 段 %d 帧 / %.1fs，帧间隔 p50 %.1fms（%.1ffps）p95 %.1fms"
+                          % (len(trk), t - (trk_t0 or t), p50, fps_t,
+                             np.percentile(v, 95)))
+                if a.send:
+                    print("  （--send 下会自动点「确认」，鼠标自己动是正常流程）")
+            # 一局一跑：DONE 之后不管阶段机又漂到哪，settle 到点就收
+            if done_t is not None and t - done_t > a.settle:
+                print("结算 %.1fs，收尾" % (t - done_t))
+                break
 
             if out is not None:
                 modes[out.mode] += 1
@@ -289,13 +354,12 @@ def run(a) -> int:
 
             if n % a.log_every == 0 or (out is not None and out.mode == "LOCK" and n % 6 == 0):
                 if out is not None:
-                    print("%5d %7.2f %-6s %-11s (%.0f,%.0f,%-5s) %-9s %8.0f"
+                    print("%5d %7.2f %-6s %-11s (%.0f,%.0f,%-5s) %-9s %6d"
                           % (n, t, phase, "-", out.x, out.y, out.mode,
-                             servo.last_state, getattr(driver, "px", 0.0)))
+                             servo.last_state, rec_n))
                 else:
-                    print("%5d %7.2f %-6s %-11s %-22s %-9s %8.0f"
-                          % (n, t, phase, "-", "-", servo.last_state,
-                             getattr(driver, "px", 0.0)))
+                    print("%5d %7.2f %-6s %-11s %-22s %-9s %6d"
+                          % (n, t, phase, "-", "-", servo.last_state, rec_n))
 
             deadline += 1.0 / FPS
             slack = deadline - time.perf_counter()
@@ -314,9 +378,15 @@ def run(a) -> int:
         print("\n共 %d 帧 / %.1fs  帧间隔 p50 %.1fms p95 %.1fms  有效 %.1ffps"
               % (n, time.perf_counter() - t0, np.percentile(arr, 50),
                  np.percentile(arr, 95), 1000.0 / max(1e-6, np.median(arr))))
-    print("lock %s   last_state %s   累计移动 %.0fpx / %d 次"
-          % (dict(modes), dict(states), getattr(driver, "px", 0.0),
-             getattr(driver, "moves", 0)))
+    print("lock %s   last_state %s" % (dict(modes), dict(states)))
+    if rec_dir:
+        with open(os.path.join(rec_dir, "meta.txt"), "w", encoding="utf-8") as f:
+            f.write("period_sec=%.4f\nrec=%d\nt0=%.3f\n"
+                    "arena=%s\nwin=%dx%d@(%d,%d)\n"
+                    % (a.period_sec, rec_n, t0,
+                       stage.locator._last.arena() if getattr(stage.locator, "_last", None) else None,
+                       cw, ch, ox, oy))
+        print("录制 %d 帧 -> %s" % (rec_n, rec_dir))
 
     time.sleep(1.2)   # 等回执落盘
     lines = _read_receipt(a.server_log, log_off)
@@ -327,6 +397,8 @@ def run(a) -> int:
     else:
         print("\n服务端没有新的 [测谎] 行（日志路径 %s；这局是手动触发的吗？）"
               % a.server_log)
+    if fh:
+        fh.flush()
     return 0
 
 
@@ -404,7 +476,10 @@ def selftest() -> int:
         print("    异常：%r" % (e,))
     chk("总装 30 帧无异常", ok)
 
-    print("\n自测 %d 项，失败 %d 项" % (5, len(fails)))
+    # 6. ready 是 property，别写成 driver.ready()（实机踩过，3 秒就退出）
+    chk("InputDriver.ready 是属性", isinstance(InputDriver.ready, property))
+
+    print("\n自测 %d 项，失败 %d 项" % (6, len(fails)))
     return 1 if fails else 0
 
 
@@ -422,10 +497,18 @@ def main(argv=None) -> int:
     ap.add_argument("--settle", type=float, default=4.0, help="进 DONE 后再等几秒收尾")
     ap.add_argument("--alpha", type=float, default=1.0)
     ap.add_argument("--max-step", type=int, default=40)
-    ap.add_argument("--period", type=int, default=376, help="整周期帧数（59.9fps 下 6.267s）")
+    ap.add_argument("--period-sec", type=float, default=6.277,
+                    help="整周期物理时长（秒），376 帧 @59.9fps。按时间戳取参考帧")
+    ap.add_argument("--resp-min", type=float, default=0.15,
+                    help="跨周期对齐响应门限；59.9fps 石盘录像标的是 0.5，"
+                         "实机岩石纹理图上 phaseCorrelate 只有 0.04~0.25，"
+                         "0.5 会把每一帧都判成「背景对不上」直接丢弃")
     ap.add_argument("--port", default="", help="Pico 串口，空=自动找")
     ap.add_argument("--asset-dir", default="")
     ap.add_argument("--dump", default="", help="存 COUNT/TRACK/DONE 首帧的目录")
+    ap.add_argument("--rec", default="",
+                    help="把 COUNT+TRACK 段每帧石盘裁切存盘（JPEG），供离线复算")
+    ap.add_argument("--log", default="logs", help="整局日志目录，空=不写")
     ap.add_argument("--server-log", default=DEFAULT_LOG)
     ap.add_argument("--log-every", type=int, default=20)
     a = ap.parse_args(argv)

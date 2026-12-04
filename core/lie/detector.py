@@ -114,8 +114,11 @@ class DiscMatchDetector:
     4. 抹 `hist[n-period]`（我们自己上一周期的输出）半径 `blank_r`；
     5. NMS 取 Top-k 峰值转 `Cand`。
 
-    `hist` 用**帧号**索引而不是时间戳：`t` 是浮点，376 帧 × 帧间隔抖动会让
-    `t-P` 落在两帧之间，查表会漏。
+    `period_sec > 0` 时 `hist` / 参考帧按**时间戳**索引（实机必须走这条）：
+    帧号索引假设帧间隔恒定，实测实机 28fps 下 p50 34.9ms / p95 56.7ms，
+    `period` 帧对应的真实时长漂在 6.0~7.0s，`phaseCorrelate` 从 0.88 掉到 0.07，
+    出峰率 76.4% → 10%（`rec_180403` 519 帧实测）。`period_sec <= 0` 退化成
+    原来的帧号索引（离线 vsync 录像用，59.9fps 下两者等价）。
     """
 
     name = "discmatch"
@@ -127,8 +130,12 @@ class DiscMatchDetector:
                  white_on: int = 210, count_dilate: int = 24,
                  white_thr: int = 0, white_dilate: int = 24,
                  prev_white_fill: bool = True,
-                 store_bgr: bool = False) -> None:
+                 store_bgr: bool = False,
+                 period_sec: float = 0.0,
+                 lag_tol: float = 0.20) -> None:
         self.period = int(period)
+        self.period_sec = float(period_sec)
+        self.lag_tol = float(lag_tol)
         self.ksize = int(ksize)
         self.blank_r = int(blank_r)
         self.nms_r = int(nms_r)
@@ -145,8 +152,13 @@ class DiscMatchDetector:
         self.prev_white_fill = bool(prev_white_fill)
         self.store_bgr = bool(store_bgr)
 
-        self._frames: Deque[np.ndarray] = deque(maxlen=self.period + 1)
-        self._is_count: Deque[bool] = deque(maxlen=self.period + 1)
+        # 时间索引时 ring 要够长：按 60fps 上限留足 P 秒，否则高帧率下取不到 t-P 帧
+        self._max_n = self.period + 1
+        if self.period_sec > 0:
+            self._max_n = max(self._max_n, int(self.period_sec * 60) + 16)
+        self._frames: Deque[np.ndarray] = deque(maxlen=self._max_n)
+        self._is_count: Deque[bool] = deque(maxlen=self._max_n)
+        self._t: Deque[float] = deque(maxlen=self._max_n)
         self._n = 0                        # 帧号（每 observe_count / detect 各 +1）
         self._hist: Dict[int, Tuple[float, float]] = {}
         self._cursor: Optional[Tuple[float, float]] = None
@@ -160,6 +172,7 @@ class DiscMatchDetector:
     def reset(self) -> None:
         self._frames.clear()
         self._is_count.clear()
+        self._t.clear()
         self._n = 0
         self._hist.clear()
         self._cursor = None
@@ -180,7 +193,7 @@ class DiscMatchDetector:
         这样 TRACK 前 6.27s（t−P 落在倒计时）也能抹对鬼影 —— 实测这段
         可相减 177/376 帧，遮掉数字带与白光后 top-1 67.2%。
         """
-        self._push(arena_bgr, True)
+        self._push(arena_bgr, True, t)
         if seed_xy is not None:
             self._hist[self._n] = (float(seed_xy[0]), float(seed_xy[1]))
 
@@ -191,16 +204,25 @@ class DiscMatchDetector:
 
     # ------------------------------------------------------------ 主流程
     def detect(self, arena_bgr: np.ndarray, t: float) -> Sequence[Cand]:
-        self._push(arena_bgr, False)
+        self._push(arena_bgr, False, t)
         self.last_resp = None
         self.last_peaks = []
-        if len(self._frames) <= self.period:
-            return []                       # 盲区：还没有 P 帧前的历史
-
-        cur = self._frames[-1]
-        # ring 满时 index 0 就是 n-P 帧（deque 负索引是 O(n)，别用 -1-P）
-        prev = self._frames[0]
-        prev_is_count = self._is_count[0]
+        if self.period_sec > 0:
+            j = self._pick_lag(t)
+            if j is None:
+                return []                   # 盲区：还没有 t-P 附近的历史帧
+            cur = self._frames[-1]
+            prev = self._frames[j]
+            prev_is_count = self._is_count[j]
+            prev_n = (self._n - len(self._frames) + 1) + j
+        else:
+            if len(self._frames) <= self.period:
+                return []                   # 盲区：还没有 P 帧前的历史
+            cur = self._frames[-1]
+            # ring 满时 index 0 就是 n-P 帧（deque 负索引是 O(n)，别用 -1-P）
+            prev = self._frames[0]
+            prev_is_count = self._is_count[0]
+            prev_n = self._n - self.period
 
         dx, dy, pc = self._align(cur, prev, prev_is_count)
         self.last_pc = pc
@@ -249,7 +271,7 @@ class DiscMatchDetector:
         ok = den >= self.min_valid
         resp[ok] = num[ok] / den[ok]
 
-        ghost = self._hist.get(self._n - self.period)
+        ghost = self._hist.get(prev_n)
         if ghost is None:
             self.n_hist_none += 1
         else:
@@ -268,14 +290,39 @@ class DiscMatchDetector:
                 for px, py, sc in self.last_peaks]
 
     # ------------------------------------------------------------ 内部
-    def _push(self, arena_bgr: np.ndarray, is_count: bool) -> None:
+    def _pick_lag(self, t: float) -> Optional[int]:
+        """返回时间戳最接近 `t - period_sec` 那一帧在 ring 里的索引。
+
+        实机抓屏不是 vsync，帧间隔 p50 34.9ms / p95 56.7ms（抖动 60%+），
+        用固定帧号取 t-P 会漂 5%~15%，`phaseCorrelate` 直接从 0.88 掉到 0.07。
+        偏差超过 `lag_tol` 就当没有历史帧（宁可不判，也不拿错帧去相减）。
+        """
+        target = float(t) - self.period_sec
+        ts = self._t
+        n = len(ts)
+        if n < 2 or ts[0] > target + self.lag_tol:
+            return None                     # 历史还不够长
+        best_j, best = None, float("inf")
+        for j in range(n - 2, -1, -1):      # n-1 是当前帧自己，不能用
+            d = abs(ts[j] - target)
+            if d < best:
+                best, best_j = d, j
+            elif ts[j] < target - self.lag_tol:
+                break
+        if best_j is None or best > self.lag_tol:
+            return None
+        return best_j
+
+    def _push(self, arena_bgr: np.ndarray, is_count: bool,
+              t: float = 0.0) -> None:
         img = arena_bgr if self.store_bgr else cv2.cvtColor(
             arena_bgr, cv2.COLOR_BGR2GRAY)
         self._n += 1
         self._frames.append(img)
         self._is_count.append(bool(is_count))
-        if len(self._hist) > self.period + 64:
-            floor = self._n - self.period - 8
+        self._t.append(float(t))
+        if len(self._hist) > self._max_n + 64:
+            floor = self._n - self._max_n - 8
             for k in [k for k in self._hist if k < floor]:
                 del self._hist[k]
 
