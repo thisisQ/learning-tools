@@ -25,6 +25,24 @@ bg_ax_uv=0.30 -> 225px（实测 141 偏小：相参只测得到刚性分量）�
 这是坐标域的判据，跟外观无关 —— 也因为真身是纯折射体（表面看不见），
 坐标域几乎是唯一稳的判据。`core/lie.py` 的周期相减是**像素域**的另一路，两者互补。
 
+检测只做初始化，跟踪靠 NCC 重捕（2026-12-04 改）
+----------------------------------------------
+实测 r3 708 帧：YOLO 每帧确有 4.75 个框、框宽 123px（人工标 133），但
+**一次运行建出 591 条轨迹**（应 ≈6），相邻帧 34% 的框在 55px 内找不到对应，
+把 conf 从 0.05 提到 0.55 这个比例纹丝不动（30~36%）——说明模型每帧在
+"石盘上挑 5 个像凸起的地方"，挑的不是同一批。这是域差，不是阈值问题。
+
+所以旧方案「匈牙利跟踪 + 刚体相对位移方差 ≤5px 判群」被证伪：
+框心直线拟合残差实测 10.4px，而真身每帧只走 4px，信噪比 0.4，
+任何位置差分判据都不可能在 5px 容差下成立。
+
+改法（教程里的 a 方案）：
+  1. 用 `ShiftTracker`（相位相关）逐帧测整幅平移，把画面**扳回石盘坐标系**；
+  2. 已有轨迹在预测位置 ±SEARCH_R 内做 `TM_CCOEFF_NORMED` 局部重捕 —— 位移来自像素，
+     不来自检测器；诱饵在稳定帧里完全静止，真身以 4px/帧 平滑推进；
+  3. YOLO 框只用来**开新轨迹**和**救回 NCC 丢失的轨迹**，且距任何轨迹中心
+     <INIT_SEP 的框一律忽略 —— 这是把 591 条轨迹压回 6 条的关键。
+
 一条踩过的坑（别再犯）
 ----------------------
 判"背景是不是刚性平移"**必须用相邻帧**（33fps 下位移 5px）。
@@ -374,12 +392,7 @@ def classify(chains: Sequence[Sequence[Cand]], em: EllipseMotion):
     return cands[0][0], scored
 
 
-# ================================================================ 刚体星座网
-# 教程里的第二关：用候选框的**几何关系**判真假，跟外观无关。
-# 诱饵钉在石盘上 —— 它们两两之间的相对位移恒定，整群一起公转；
-# 真目标脱离底板独立巡航 —— 与任何诱饵的相对位移都会漂。
-# 于是「最大刚体子集」= 诱饵群，它的质心位移就是背景 offset。
-
+# ================================================================ 指派
 def hungarian(cost: np.ndarray) -> List[Tuple[int, int]]:
     """Kuhn-Munkres 最优指派，O(n^3)。自写而不引 scipy（pip 索引不通，装不上）。
 
@@ -442,263 +455,311 @@ def hungarian(cost: np.ndarray) -> List[Tuple[int, int]]:
 
 @dataclass
 class Track:
-    """一条候选轨迹。"""
+    """一条轨迹。位置同时记屏幕坐标（cx,cy）与石盘坐标（qx,qy）。"""
     tid: int
     cx: float
     cy: float
     w: float
     h: float
-    t0: float                  # 出生时间
-    t_last: float              # 上次更新
+    t0: float                      # 出生时间
+    t_last: float                  # 上次成功定位
     n: int = 1
     conf: float = 0.0
-    hist: List[Tuple[float, float, float]] = None   # (t, cx, cy)，只留最近 REL_WIN
-    dq: List[Tuple[float, float]] = None            # 石盘坐标 (qx, qy)，与 hist 同步
-    seed_hit: bool = False                          # 被白光质心绑定过（第一关的种子）
-    vx: float = 0.0                                 # 速度，用于下一帧位置预测
-    vy: float = 0.0
+    qx: float = 0.0                # 石盘坐标（减掉累积背景位移）
+    qy: float = 0.0
+    qhist: List[Tuple[float, float, float]] = None   # (t, qx, qy)，只留最近 SPEED_WIN
+    patch: Optional[np.ndarray] = None               # 石盘坐标系里的模板（灰度）
+    seed_hit: bool = False                           # 被白光质心绑定过
+    miss: int = 0                                    # 连续 NCC 丢失帧数
+    vqx: float = 0.0                                 # 石盘坐标系速度（预测用）
+    vqy: float = 0.0
 
     def __post_init__(self):
-        if self.hist is None:
-            self.hist = [(self.t_last, self.cx, self.cy)]
-        if self.dq is None:
-            self.dq = []
+        if self.qhist is None:
+            self.qhist = []
 
 
-REL_WIN = 26            # 相对位置统计窗口（帧数）
-MATCH_GATE = 55.0       # 帧间匹配门限（px）。诱饵 1~4px/帧，真身 <=8px/帧
-REL_TOL = 5.0           # 相对位移 std 阈值（px），超过就不算刚体
-MATURE_SEC = 0.4        # 新框要稳定跟满这么久才算数（教程的防误杀）
-SHIFT_EMA = 0.35        # 背景位移低通（背景是 1rad/s 的慢摆，几帧滞后无损）
-MAX_MISS = 5            # 漏检宽限帧数。一帧没配上就杀轨迹的话，实测 mature 恒 <=1
+SEARCH_R = 26.0        # 预测位置 ±这个半径内找（真身 4px/帧，留 6 倍余量）
+NCC_MIN = 0.55         # 模板匹配得分下限，低于它算本帧丢失
+NCC_UPDATE = 0.75      # 得分高于它才允许换模板（防模板被底下的岩石纹理粘住）
+INIT_SEP = 55.0        # 新轨迹与已有轨迹的最小间距，小于它一律当重复框忽略
+MATURE_SEC = 0.4       # 跟满这么久才算数（教程的防误杀）
+MAX_MISS = 8           # NCC 连续丢失这么多帧才删（约 0.26s）
+SPEED_WIN = 12         # 测速窗口（帧）
+PATCH_MIN = 40
+PATCH_MAX = 168
+RESCUE_K = 1.8         # 用检测框救回 NCC 丢失轨迹时的门限倍率（×SEARCH_R）
 
 
-class RigidVote:
-    """刚体星座网：匈牙利跟踪 + 相对位移方差 + 最大刚体子集。
+def _gray(frame: np.ndarray) -> np.ndarray:
+    return frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+
+class DiscTracker:
+    """检测初始化 + 局部 NCC 重捕 + 石盘坐标测速。
 
     用法::
 
-        rv = RigidVote(dt_hint=0.032)
-        for t, cands in stream:
-            s = rv.update(t, cands)
-            s.group     # 诱饵群成员 tid（>=3 才算建成）
-            s.shift     # 诱饵群质心相对上一帧的位移 (dx,dy) = 背景 offset 增量
-            s.lone      # 不在群里、且已成熟（>=0.4s）的轨迹 = 真身候选
+        tr = DiscTracker(dt_hint=0.032)
+        for t, frame, cands in stream:          # cands 来自 YOLO，可为空
+            s = tr.update(t, frame, cands)
+            s["cands"]     # [(Track, 石盘速度px/s)]
+            s["ready"]     # 成熟轨迹 >= 3 且背景位移可信
+        got, scored = pick_true(s)
     """
 
-    def __init__(self, dt_hint: float = 0.032, gate: float = MATCH_GATE,
-                 rel_tol: float = REL_TOL, mature_sec: float = MATURE_SEC,
-                 min_group: int = 3):
+    def __init__(self, dt_hint: float = 0.032, search_r: float = SEARCH_R,
+                 ncc_min: float = NCC_MIN, mature_sec: float = MATURE_SEC,
+                 max_miss: int = MAX_MISS, init_sep: float = INIT_SEP):
         self.dt = float(dt_hint)
-        self.gate = float(gate)
-        self.rel_tol = float(rel_tol)
+        self.search_r = float(search_r)
+        self.ncc_min = float(ncc_min)
         self.mature_sec = float(mature_sec)
-        self.min_group = int(min_group)
+        self.max_miss = int(max_miss)
+        self.init_sep = float(init_sep)
+        self.st = ShiftTracker()
         self.tracks: List[Track] = []
-        self._next_id = 0
-        self.acc_x = 0.0        # 组质心累积位移（石盘坐标系原点用）
+        self.acc_x = 0.0
         self.acc_y = 0.0
-        self.sx = 0.0           # 低通后的单帧位移
-        self.sy = 0.0
+        self.resp = 1.0
+        self.shift_ok = True
+        self.stab: Optional[np.ndarray] = None      # 本帧的稳定帧（灰度，石盘坐标）
+        self._next_id = 0
+
+    # -------------------------------------------------- 坐标
+    def to_disc(self, x: float, y: float) -> Tuple[float, float]:
+        return (x - self.acc_x, y - self.acc_y)
+
+    def to_screen(self, qx: float, qy: float) -> Tuple[float, float]:
+        return (qx + self.acc_x, qy + self.acc_y)
 
     # -------------------------------------------------- 一帧
-    def update(self, t: float, cands: Sequence[Cand]) -> dict:
-        self._match(t, cands)
-        group, shift = self._vote(t)
-        # 检测框中心有 ±(数 px) 抖动，单帧位移直接积分会把噪声全灌进石盘坐标，
-        # 表现为诱饵「原地冻结」检验不过（自测里残速 44px/s）。低通一下。
-        self.sx = SHIFT_EMA * shift[0] + (1.0 - SHIFT_EMA) * self.sx
-        self.sy = SHIFT_EMA * shift[1] + (1.0 - SHIFT_EMA) * self.sy
-        self.acc_x += self.sx
-        self.acc_y += self.sy
-        # 剥离背景后，每条轨迹在石盘坐标系里的位置历史。
-        # 只给「本帧真的更新过」的轨迹追加 —— 漏检帧 hist 不增，dq 也不能增，
-        # 否则两者长度错位，speed 会用错位的点算出假的残余速度。
-        for tr in self.tracks:
-            if abs(tr.t_last - t) < 1e-9:
-                tr.dq.append((tr.cx - self.acc_x, tr.cy - self.acc_y))
-                if len(tr.dq) > REL_WIN:
-                    tr.dq.pop(0)
+    def update(self, t: float, frame: np.ndarray,
+               cands: Optional[Sequence[Cand]] = None) -> dict:
+        (dx, dy), resp, ok = self.st.update(frame)
+        self.resp, self.shift_ok = resp, ok
+        if ok:                      # 响应太低 = 背景被遮挡，这一帧不累加，免得把噪声积分进去
+            self.acc_x += dx
+            self.acc_y += dy
+        g = _gray(frame)
+        M = np.float32([[1, 0, -self.acc_x], [0, 1, -self.acc_y]])
+        self.stab = cv2.warpAffine(g, M, (g.shape[1], g.shape[0]),
+                                   flags=cv2.INTER_LINEAR,
+                                   borderMode=cv2.BORDER_REPLICATE)
+
+        self._ncc_step(t)
+        self._rescue_or_init(t, cands or [])
+        self._speed_step(t)
+
         mature = [tr for tr in self.tracks if t - tr.t0 >= self.mature_sec]
-        gset = set(group)
-        return dict(t=t, group=group, shift=shift,
+        scored = [(tr, track_disc_speed(tr)) for tr in mature]
+        return dict(t=t, shift=(dx, dy), resp=resp, shift_ok=ok,
                     offset=(self.acc_x, self.acc_y),
-                    mature=len(mature),
-                    lone=[tr for tr in mature if tr.tid not in gset],
-                    ready=len(group) >= self.min_group)
+                    tracks=self.tracks, mature=len(mature),
+                    cands=scored,
+                    lone=[tr for tr, s in scored if s >= TRUE_SPEED],
+                    ready=bool(ok and len(mature) >= 3))
 
-    def _match(self, t: float, cands: Sequence[Cand]):
-        """匈牙利把本帧候选指到已有轨迹上。
-
-        关键：**漏检不杀轨迹**。旧实现只保留「本帧匹配上」的，等于一次 YOLO 漏检
-        就断一条链 —— 实测 r3 上 mature 恒为 0~1（要求活 13 帧），星座网永远建不起来。
-        现在给 MAX_MISS 帧宽限，超时未更新才删。
-        """
-        live = [tr for tr in self.tracks if t - tr.t_last <= self.dt * (MAX_MISS + 1)]
-        if not cands:
-            self.tracks = live
-            return
-        if not live:
-            self.tracks = [self._new(t, c) for c in cands]
-            return
-        C = np.full((len(live), len(cands)), 1e6, dtype=np.float64)
-        for i, tr in enumerate(live):
-            # 用速度外推的预测位置做代价 —— 漏检重捕时旧位置可能已经差出几十 px，
-            # 直接拿旧位置匹配会让候选被「宽限期轨迹」抢走，实测 hist 中位只有 1~4。
-            gap = t - tr.t_last
-            px = tr.cx + tr.vx * gap
-            py = tr.cy + tr.vy * gap
-            for j, c in enumerate(cands):
-                d = math.hypot(c.cx - px, c.cy - py)
-                if d <= self.gate:
-                    # 尺寸差也进代价：同一条轨迹的框大小不该突变
-                    C[i, j] = d + 0.5 * abs(max(c.w, c.h) - max(tr.w, tr.h))
-        pairs = hungarian(C)
-        hit_j = set()
-        hit_i = set()
-        for i, j in pairs:
-            if C[i, j] >= 1e5:
+    # -------------------------------------------------- NCC
+    def _ncc_step(self, t: float):
+        """每条轨迹在自己的预测位置附近做模板匹配。位移来自像素，不来自检测器。"""
+        H, W = self.stab.shape[:2]
+        for tr in self.tracks:
+            if tr.patch is None:            # 理论上不会发生；真出现就当丢失
+                tr.miss += 1
                 continue
-            tr, c = live[i], cands[j]
-            gap = t - tr.t_last
-            if gap > 1e-6:
-                tr.vx = 0.6 * tr.vx + 0.4 * (c.cx - tr.cx) / gap
-                tr.vy = 0.6 * tr.vy + 0.4 * (c.cy - tr.cy) / gap
-            tr.cx, tr.cy, tr.w, tr.h = c.cx, c.cy, c.w, c.h
+            gap = max(t - tr.t_last, self.dt)
+            px = tr.qx + tr.vqx * gap
+            py = tr.qy + tr.vqy * gap
+            ph, pw = tr.patch.shape[:2]
+            r = int(self.search_r)
+            x0 = int(round(px - pw / 2)) - r
+            y0 = int(round(py - ph / 2)) - r
+            x1, y1 = x0 + pw + 2 * r, y0 + ph + 2 * r
+            # ROI 必须整块在图里，否则放弃该轨迹
+            if x0 < 0 or y0 < 0 or x1 > W or y1 > H:
+                tr.miss += 1
+                tr.qx, tr.qy = px, py        # 越界等于看不见，只能按预测滑行
+                continue
+            roi = self.stab[y0:y1, x0:x1]
+            res = cv2.matchTemplate(roi, tr.patch, cv2.TM_CCOEFF_NORMED)
+            _mn, mx, _ml, ml = cv2.minMaxLoc(res)
+            if mx >= self.ncc_min:
+                tr.qx = x0 + ml[0] + pw / 2.0
+                tr.qy = y0 + ml[1] + ph / 2.0
+                tr.miss = 0
+                tr.t_last = t
+                tr.n += 1
+                tr.cx, tr.cy = self.to_screen(tr.qx, tr.qy)
+                if mx >= NCC_UPDATE:        # 只在高分时换模板，避免被底下的岩石粘住
+                    nx0 = int(round(tr.qx - pw / 2))
+                    ny0 = int(round(tr.qy - ph / 2))
+                    if (nx0 >= 0 and ny0 >= 0 and nx0 + pw <= W and ny0 + ph <= H):
+                        tr.patch = self.stab[ny0:ny0 + ph, nx0:nx0 + pw].copy()
+                tr.qhist.append((t, tr.qx, tr.qy))
+                if len(tr.qhist) > SPEED_WIN:
+                    tr.qhist.pop(0)
+            else:
+                # 丢掉这一帧的观测：位置按预测滑行（COAST），速度不清零
+                tr.miss += 1
+                tr.qx, tr.qy = px, py
+                tr.t_last = t
+                tr.cx, tr.cy = self.to_screen(px, py)
+        self.tracks = [tr for tr in self.tracks if tr.miss <= self.max_miss]
+
+    # -------------------------------------------------- 检测：救回 / 开新
+    def _rescue_or_init(self, t: float, cands: Sequence[Cand]):
+        """YOLO 框只做两件事：救回 NCC 丢了的轨迹、开新轨迹。
+
+        与任何已有轨迹中心距离 <INIT_SEP 的框一律忽略 —— 这是把 591 条轨迹
+        压回 6 条的关键：检测器在同一目标上抖出十来个重复框时不再各开一条。
+        """
+        H, W = self.stab.shape[:2]
+        used = set()
+        # 1) 救回
+        for tr in self.tracks:
+            if tr.miss == 0:
+                continue
+            gate = self.search_r * RESCUE_K
+            bd, bj = 1e9, None
+            for j, c in enumerate(cands):
+                if j in used:
+                    continue
+                qx, qy = self.to_disc(c.cx, c.cy)
+                d = math.hypot(qx - tr.qx, qy - tr.qy)
+                if d < bd and d <= gate:
+                    bd, bj = d, j
+            if bj is None:
+                continue
+            c = cands[bj]
+            used.add(bj)
+            qx, qy = self.to_disc(c.cx, c.cy)
+            # 救回也得先看一眼模板对不对得上：否则每帧两个随机假框就能把轨迹拖走
+            sc = self._ncc_at(qx, qy, tr.patch)
+            if sc < self.ncc_min:
+                used.discard(bj)
+                continue
+            tr.qx, tr.qy = qx, qy
+            tr.cx, tr.cy = c.cx, c.cy
+            tr.w, tr.h = c.w, c.h
             tr.t_last = t
+            tr.miss = 0
             tr.n += 1
             tr.conf = 0.7 * tr.conf + 0.3 * c.conf if tr.conf else c.conf
-            tr.hist.append((t, c.cx, c.cy))
-            if len(tr.hist) > REL_WIN:
-                tr.hist.pop(0)
-            hit_i.add(i)
-            hit_j.add(j)
-        # 匹配上的已就地更新；没匹配上的原样保留，等最多 MAX_MISS 帧重捕
-        keep = list(live)
+            p = self._patch_at(tr.qx, tr.qy, c.w, c.h)
+            if p is not None:            # 越界的救回没有模板，沿用旧的
+                tr.patch = p
+            tr.qhist.append((t, tr.qx, tr.qy))
+            if len(tr.qhist) > SPEED_WIN:
+                tr.qhist.pop(0)
+        # 2) 开新
         for j, c in enumerate(cands):
-            if j not in hit_j:
-                keep.append(self._new(t, c))
-        self.tracks = keep
+            if j in used:
+                continue
+            qx, qy = self.to_disc(c.cx, c.cy)
+            if any(math.hypot(qx - tr.qx, qy - tr.qy) < self.init_sep
+                   for tr in self.tracks):
+                continue
+            p = self._patch_at(qx, qy, c.w, c.h)
+            if p is None:
+                continue
+            tr = Track(self._next_id, c.cx, c.cy, c.w, c.h, t, t, 1, c.conf,
+                       qx, qy, [(t, qx, qy)], p)
+            self._next_id += 1
+            self.tracks.append(tr)
 
-    def _new(self, t: float, c: Cand) -> Track:
-        tr = Track(self._next_id, c.cx, c.cy, c.w, c.h, t, t, 1, c.conf)
-        self._next_id += 1
-        return tr
+    def _ncc_at(self, qx: float, qy: float, patch: np.ndarray) -> float:
+        """在石盘坐标 (qx,qy) 附近 ±SEARCH_R 里找 patch，返回最高分。"""
+        if self.stab is None or patch is None:
+            return -1.0
+        H, W = self.stab.shape[:2]
+        ph, pw = patch.shape[:2]
+        r = int(self.search_r)
+        x0 = int(round(qx - pw / 2)) - r
+        y0 = int(round(qy - ph / 2)) - r
+        x1, y1 = x0 + pw + 2 * r, y0 + ph + 2 * r
+        if x0 < 0 or y0 < 0 or x1 > W or y1 > H:
+            return -1.0
+        res = cv2.matchTemplate(self.stab[y0:y1, x0:x1], patch, cv2.TM_CCOEFF_NORMED)
+        return float(res.max())
 
-    def _vote(self, t: float):
-        """找最大刚体子集并算质心位移。"""
-        cand = [tr for tr in self.tracks
-                if t - tr.t0 >= self.mature_sec and len(tr.hist) >= 8]
-        if len(cand) < self.min_group:
-            return [], (0.0, 0.0)
-
-        # 两两相对位移 std（用共同时间窗内的样本）
-        n = len(cand)
-        ok = np.zeros((n, n), dtype=bool)
-        for i in range(n):
-            for j in range(i + 1, n):
-                a = {round(h[0], 4): (h[1], h[2]) for h in cand[i].hist}
-                b = {round(h[0], 4): (h[1], h[2]) for h in cand[j].hist}
-                common = sorted(set(a) & set(b))
-                if len(common) < 6:
-                    continue
-                rel = np.array([[a[k][0] - b[k][0], a[k][1] - b[k][1]] for k in common])
-                sd = float(np.hypot(rel[:, 0].std(), rel[:, 1].std()))
-                ok[i, j] = ok[j, i] = sd <= self.rel_tol
-
-        # 贪心最大团（轨迹数 <20，够用）：度数大的先来，逐个检查与现有成员全连
-        deg = ok.sum(axis=1)
-        order = list(np.argsort(-deg))
-        best: List[int] = []
-        for i in order:
-            if deg[i] + 1 <= len(best):
-                break
-            grp = [i]
-            for j in order:
-                if j == i:
-                    continue
-                if all(ok[j, k] for k in grp):
-                    grp.append(j)
-            if len(grp) > len(best):
-                best = grp
-        if len(best) < self.min_group:
-            return [], (0.0, 0.0)
-
-        # 质心：用成员上一帧/本帧位置差
-        dx = dy = 0.0
-        cnt = 0
-        for i in best:
-            h = cand[i].hist
-            if len(h) >= 2:
-                dx += h[-1][1] - h[-2][1]
-                dy += h[-1][2] - h[-2][2]
-                cnt += 1
-        if cnt == 0:
-            return [cand[i].tid for i in best], (0.0, 0.0)
-        return [cand[i].tid for i in best], (dx / cnt, dy / cnt)
-
-    # -------------------------------------------------- 辅助
-    def to_disc(self, box: Sequence[float]) -> Tuple[float, float, float, float]:
-        """屏幕 -> 石盘坐标（用累积背景位移）。"""
-        return (box[0] - self.acc_x, box[1] - self.acc_y, box[2], box[3])
-
-    def group_center(self) -> Optional[Tuple[float, float]]:
-        g = [tr for tr in self.tracks]
-        if not g:
+    def _patch_at(self, qx: float, qy: float, w: float, h: float) -> Optional[np.ndarray]:
+        if self.stab is None:
             return None
-        return (float(np.mean([tr.cx for tr in g])),
-                float(np.mean([tr.cy for tr in g])))
+        H, W = self.stab.shape[:2]
+        pw = int(max(PATCH_MIN, min(PATCH_MAX, round(w))))
+        ph = int(max(PATCH_MIN, min(PATCH_MAX, round(h))))
+        x0 = int(round(qx - pw / 2))
+        y0 = int(round(qy - ph / 2))
+        if x0 < 0 or y0 < 0 or x0 + pw > W or y0 + ph > H:
+            return None
+        return self.stab[y0:y0 + ph, x0:x0 + pw].copy()
 
+    # -------------------------------------------------- 测速
+    def _speed_step(self, t: float):
+        for tr in self.tracks:
+            h = tr.qhist
+            if len(h) < 3:
+                continue
+            dt = h[-1][0] - h[0][0]
+            if dt <= 1e-6:
+                continue
+            tr.vqx = (h[-1][1] - h[0][1]) / dt
+            tr.vqy = (h[-1][2] - h[0][2]) / dt
 
 
 # ================================================================ 判真（第二关出口）
-def track_disc_speed(tr: Track, win: int = 10) -> float:
+def track_disc_speed(tr: Track, win: int = SPEED_WIN) -> float:
     """轨迹在**石盘坐标系**里的平均速度（px/s）。诱饵≈0，真身 125~220。
 
-    必须用「首末净位移 / 总时长」，不能逐步取模再平均：检测框中心抖动是零均值
-    噪声，逐步取模后恒为正、平均不抵消，会把静止的诱饵算出 ~49px/s 的假速度
-    （win=10、±2px 抖动实测就是这个量级）。
+    必须用「首末净位移 / 总时长」：逐步取模再平均会被零均值抖动抬高成假速度。
     """
-    q = tr.dq[-win:] if tr.dq else []
-    h = tr.hist[-win:]
-    if len(q) < 3 or len(h) < 3:
+    h = tr.qhist[-win:] if tr.qhist else []
+    if len(h) < 3:
         return -1.0
     dt = h[-1][0] - h[0][0]
     if dt <= 1e-6:
         return -1.0
-    return math.hypot(q[-1][0] - q[0][0], q[-1][1] - q[0][1]) / dt
+    return math.hypot(h[-1][1] - h[0][1], h[-1][2] - h[0][2]) / dt
 
 
-def bind_seed(rv: "RigidVote", point, radius: float = 90.0) -> Optional[Track]:
+def bind_seed(tr: "DiscTracker", point, radius: float = 90.0) -> Optional[Track]:
     """把第一关的白光质心绑到最近的轨迹上，标记为真身种子。
 
     倒计时结束那一刻真身就在白光位置，之后的轨迹是它的延续。绑不上返回 None
     （比如 YOLO 那帧漏检了）—— 不影响后续用速度判据兜底。
     """
     best, bd = None, 1e9
-    for tr in rv.tracks:
-        d = math.hypot(tr.cx - point[0], tr.cy - point[1])
+    for tk in tr.tracks:
+        d = math.hypot(tk.cx - point[0], tk.cy - point[1])
         if d < bd and d <= radius:
-            best, bd = tr, d
+            best, bd = tk, d
     if best is not None:
         best.seed_hit = True
     return best
 
 
 def pick_true(state: dict) -> Tuple[Optional[Track], List[Tuple[Track, float]]]:
-    """从刚体网输出里挑真身。
+    """从轨迹集合里挑真身。
 
-    条件三条：已成熟（>=MATURE_SEC）、不在刚体群里、剥离背景后速度 >= TRUE_SPEED。
-    命中多条时按「速度 + 轨迹长度 + 是否被白光种子绑定」综合排序 —— 单帧噪点
-    偶尔会算出很大的瞬时速度，光看速度会选错。
+    条件：已成熟、石盘速度 >= TRUE_SPEED。命中多条时按
+    「速度是否落在 spec 窗口内 + 轨迹长度 + 是否被白光种子绑定」排序 ——
+    单帧噪点偶尔会算出很大的瞬时速度，光看速度会选错。
     """
     scored = []
-    for tr in state.get("lone", []):
-        s = track_disc_speed(tr)
+    for tr, s in state.get("cands", []):
         if s >= TRUE_SPEED:
             scored.append((tr, s))
     if not scored:
         return None, []
-    scored.sort(key=lambda ts: (ts[1] + 40.0 * min(ts[0].n, 15) / 15.0
-                                + (25.0 if ts[0].seed_hit else 0.0)), reverse=True)
+    mid = 0.5 * (V_MIN + V_MAX)
+
+    def rank(ts):
+        tr, s = ts
+        inwin = 30.0 if V_MIN <= s <= V_MAX else 0.0
+        return (inwin + 40.0 * min(tr.n, 15) / 15.0
+                + (25.0 if tr.seed_hit else 0.0)
+                - abs(s - mid) / 50.0)
+
+    scored.sort(key=rank, reverse=True)
     return scored[0][0], scored
