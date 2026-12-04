@@ -497,8 +497,11 @@ def main(argv=None) -> int:
     ap.add_argument("--settle", type=float, default=4.0, help="进 DONE 后再等几秒收尾")
     ap.add_argument("--alpha", type=float, default=1.0)
     ap.add_argument("--max-step", type=int, default=40)
-    ap.add_argument("--period-sec", type=float, default=6.277,
-                    help="整周期物理时长（秒），376 帧 @59.9fps。按时间戳取参考帧")
+    ap.add_argument("--period-sec", type=float, default=6.2667,
+                    help="整周期物理时长（秒）= 376 帧 @60fps。按时间戳取参考帧。"
+                         "别用 6.277（=376/59.9）：实测 376 帧跨度 6.2673s，"
+                         "取帧判据边界在 6.2757，超 1.3ms 就有 67%% 的帧取早一帧，"
+                         "P..2P 从 75.3%% 掉到 18.9%%")
     ap.add_argument("--resp-min", type=float, default=0.5,
                     help="跨周期对齐响应门限。实机按时间戳取到正确参考帧后 "
                          "phaseCorrelate 实测 p50 0.88（原先 0.07 是参考帧错位造成的）")
