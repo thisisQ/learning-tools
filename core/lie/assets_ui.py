@@ -1,5 +1,21 @@
 """原版 UI 素材加载 + 带 Alpha 掩膜的特效匹配。
 
+本地目录（素材不进仓库）
+----------------------
+`assets/lie_ui/` 被 `.gitignore` 挡在仓库外（原版客户端解包切图，公开仓不放行）。
+新机器 clone 下来要自己补这 19 个 PNG，缺哪个 `usable` 就少一路判据：
+
+    chrome_dialog.png                     石盘外框（`ArenaLocator` 用，768x600）
+    pre_notice_1~3.png                    开局预警
+    cd_1~5.png  cd_start.png              倒计时 3/2/1 与"开始"
+    res_pass.png  res_fail.png            结算大字
+    confirm_pass.png  confirm_fail.png    确认弹窗
+    btn_confirm_normal|hover|pressed.png  确认按钮三态
+    crosshair.png  glove.png              准心 / 白手套
+
+来源 `D:/BeiDou_Shapes_v4_Release/shapes_sim_assets/`（`effects/` 子目录里有 `cd_*`），
+统一改成本文件名放进 `assets/lie_ui/`。默认目录常量见各工具的 `--asset-dir`。
+
 为什么是 alpha 掩膜 + `TM_CCOEFF_NORMED`（2026-12-04 实测改口）
 -------------------------------------------------------------
 原计划用 `TM_CCORR_NORMED` + alpha 掩膜，实测**不可用**：在 60fps 录屏上
