@@ -194,7 +194,7 @@ class _FullRunner:
 
 def make_runner(cfg, base, lo_seg, hi_seg):
     b = dict(base)
-    for key in ("cursor_r", "blank_r", "white_blank", "white_thr",
+    for key in ("cursor_r", "blank_r", "nms_r", "white_thr",
                 "white_dilate", "prev_white_fill"):
         if key in cfg:
             b[key] = cfg[key]
@@ -267,6 +267,14 @@ def sweep_configs(kind: str):
             d["name"] = (("orc " if kind == "wborc" else "") + nm)
             out.append(d)
         return out
+    if kind in ("br", "brn"):
+        # 抹鬼影半径 × NMS 半径锁甜蜜点。盲区从 31.6 提到 42.6 后 hist 位置更准，
+        # 110 这个半径是按「boxFilter=111 把强残差晕染到 110px」定的，可能要跟着松。
+        # 只跑现役 full 栈（判据看 full 能否越过 54.7%），分两批跑避免 OOM。
+        nms = 120 if kind == "br" else 100
+        return [{"name": "br%d n%d" % (br, nms), "bypass": False, "cursor_r": 0,
+                 "blank_r": br, "nms_r": nms, "prev_white_fill": True}
+                for br in (90, 100, 110, 130)]
     # main：走不走 [03][04] × 挖不挖 cursor
     return [
         {"name": "bypass c0", "bypass": True, "cursor_r": 0, "oracle": False},
@@ -318,24 +326,24 @@ def selftest() -> int:
     show("[3] blank_r=0 仍记 n_hist_use", d_off.n_hist_use > 0,
          "use=%d" % d_off.n_hist_use)
 
-    # ④ white_blank 必须在过亮区把响应清成 0：真身不发光就不受影响的语义前提
-    def run_wb(on):
+    # ④ prev_white_fill：COUNT 帧的过亮区必须被填掉（残差归零），而不是挖洞
+    def run_fill(on):
         d = DiscMatchDetector(period=1, ksize=5, blank_r=0, cursor_r=0,
-                              top_exclude=0, white_blank=on, white_thr=210,
-                              white_dilate=0)
-        d.observe_count(fr(0), 0.0, (50.0, 35.0))
-        g = fr(1).copy()
-        g[28:44, 66:82] = 255                # 小块过亮（白光余晖，不破坏对齐）
-        d.detect(g, 1.0 / 60.0)
+                              top_exclude=0, prev_white_fill=on, resp_min=0.2,
+                              white_thr=210, white_dilate=0)
+        g0 = fr(0).copy()
+        g0[28:44, 66:82] = 255               # 参考帧那块过亮（倒计时数字）
+        d.observe_count(g0, 0.0, (50.0, 35.0))
+        d.detect(fr(1), 1.0 / 60.0)          # 当前帧没有这块 → 不填就是一个大残差
         return d.last_resp
 
-    r_off, r_on = run_wb(False), run_wb(True)
-    # 判据用「相对下降」而不是绝对值：合成纹理本身有 20~40 的高频残差，
-    # 掩膜后该块应落回背景量级（<40% 原始值）。
+    r_off, r_on = run_fill(False), run_fill(True)
+    # 判据用「相对下降」：合成纹理本身有 20~40 的高频残差，
+    # 填掉之后该块应落回背景量级（<40% 未填时的值）。
     ok_wb = (r_off is not None and r_on is not None
              and r_off[28:44, 66:82].max() > 5.0
              and r_on[28:44, 66:82].max() < 0.4 * r_off[28:44, 66:82].max())
-    show("[4] white_blank 清掉过亮区响应", ok_wb,
+    show("[4] prev_white_fill 清掉过亮区响应", ok_wb,
          "off=%.1f on=%.3f" % (0.0 if r_off is None else r_off[28:44, 66:82].max(),
                                0.0 if r_on is None else r_on[28:44, 66:82].max()))
     print("\nselftest %s" % ("全过" if ok else "有 FAIL"))
@@ -354,18 +362,16 @@ def main() -> int:
     ap.add_argument("--bypass-tracker", action="store_true",
                     help="直接吃 [01] top-1，绕过 [03][04]")
     ap.add_argument("--sweep", nargs="?", const="main", default="",
-                    choices=["main", "diag", "diag2", "wb", "wborc"],
+                    choices=["main", "diag", "diag2", "wb", "wborc", "br", "brn"],
                     help="一次解码跑多套配置：main=bypass/full × 挖/不挖 cursor；"
                          "diag=天花板/闭环 × 挖/不挖 cursor 四格；"
                          "diag2=不抹/seedonly/闭环/full/天花板五格（回归基线）；"
-                         "wb=白光残留判决（闭环）；wborc=同一批配置配 oracle hist"
-                         "（两次跑，12 套同时开会 OOM）")
+                         "wb=白光残留判决（闭环）；wborc=同一批配置配 oracle hist；"
+                         "br/brn=full 栈扫 blank_r × nms_r(120/100)，分两批避免 OOM")
     ap.add_argument("--bgr", action="store_true",
                     help="三通道残差（和探针严格同源，但要多 280MB 内存）")
     ap.add_argument("--cursor-r", type=int, default=0,
                     help="挖绿准心半径，默认 0=不挖（实测挖 26 反而削真身）")
-    ap.add_argument("--white-blank", action="store_true",
-                    help="把当前帧灰度 >white_thr 的过亮区踢出 valid（治白光余晖）")
     ap.add_argument("--white-thr", type=int, default=0,
                     help="过亮门限，0=沿用 white_on(210)")
     ap.add_argument("--white-dilate", type=int, default=24,
@@ -416,8 +422,8 @@ def main() -> int:
 
     seed = truths.get(lo_seg - 1) or (376.0, 253.0)
     base = dict(period=a.period, blank_r=a.blank_r, cursor_r=a.cursor_r,
-                store_bgr=a.bgr, white_blank=a.white_blank,
-                white_thr=a.white_thr, white_dilate=a.white_dilate)
+                store_bgr=a.bgr, white_thr=a.white_thr,
+                white_dilate=a.white_dilate)
     if a.prev_white_fill is not None:          # None = 用 detector 自己的默认
         base["prev_white_fill"] = a.prev_white_fill
 
