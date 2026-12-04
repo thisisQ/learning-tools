@@ -51,9 +51,39 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 import cv2
 import numpy as np
 
-from core.lie.servo import detect_crosshair_or_glove
-
 HALF = 60                 # 平均图半径（环带外径 60）
+GREEN_MIN = 170
+GREEN_DOM = 30
+GREEN_PX_MIN = 12         # 准心是个几十像素的小十字
+GREEN_PX_MAX = 400
+GREEN_BOX_MAX = 40        # 十字外接框不会超过 40px
+
+
+def find_crosshair(bgr):
+    """严格版绿准心：只认小、紧、孤立的绿色连通域。
+
+    为什么不用 `servo.detect_crosshair_or_glove`：它取**全部**绿像素的中位数，
+    而倒计时/白场切换会把整屏染绿（实测盘内 1.6~2.5 万绿像素铺满 x[0,749]
+    y[0,485]），中位数落在画面中间，根本不是准心。这里按「像素数 + 外接框」卡死。
+    """
+    b, g, r = cv2.split(bgr)
+    g16 = g.astype(np.int16)
+    m = ((g16 > GREEN_MIN) & (g16 - r.astype(np.int16) > GREEN_DOM)
+         & (g16 - b.astype(np.int16) > GREEN_DOM)).astype(np.uint8)
+    n = int(m.sum())
+    if n < GREEN_PX_MIN:
+        return None, "none"
+    if n > GREEN_PX_MAX:
+        return None, "大片绿色"
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE,
+                         cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    nn, _, st, cen = cv2.connectedComponentsWithStats(m)
+    if nn <= 1:
+        return None, "none"
+    j = 1 + int(np.argmax(st[1:, 4]))
+    if st[j, 2] > GREEN_BOX_MAX or st[j, 3] > GREEN_BOX_MAX:
+        return None, "连通域过大(%dx%d)" % (st[j, 2], st[j, 3])
+    return (float(cen[j][0]), float(cen[j][1])), "ok"
 
 
 # ---------------------------------------------------------------- 数据载入
@@ -69,7 +99,7 @@ def load_segment(src, ax, ay, aw, ah, lo, hi, cg, cc):
     cap = cv2.VideoCapture(src)
     if not cap.isOpened():
         raise SystemExit("打不开 %s" % src)
-    gs, cs = [], []
+    gs, cs, why = [], [], {}
     i = 0
     while i <= hi:
         ok, f = cap.read()
@@ -78,20 +108,58 @@ def load_segment(src, ax, ay, aw, ah, lo, hi, cg, cc):
         if i >= lo:
             sub = f[ay:ay + ah, ax:ax + aw]
             gs.append(cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY))
-            st, gx, gy = detect_crosshair_or_glove(sub, None)
-            cs.append((1.0 if st == "GREEN" else 0.0, gx, gy))
+            pos, reason = find_crosshair(sub)
+            why[reason] = why.get(reason, 0) + 1
+            cs.append((1.0 if pos else 0.0,
+                       pos[0] if pos else 0.0, pos[1] if pos else 0.0))
         i += 1
     cap.release()
     g = np.stack(gs)
     c = np.array(cs, dtype=np.float32)
-    print("解码 %d 帧 %s  绿准心命中 %d (%.0f%%)"
+    print("解码 %d 帧 %s  绿准心命中 %d (%.0f%%)  拒因 %s"
           % (g.shape[0], g.shape[1:], int(c[:, 0].sum()),
-             100.0 * c[:, 0].mean()))
+             100.0 * c[:, 0].mean(), why))
     if cg:
         np.save(cg, g)
     if cc:
         np.save(cc, c)
     return g, c
+
+
+def auto_seg(src, ax, ay, aw, ah, thr=210, low=3, step=4):
+    """粗扫盘内亮像素，返回最长「亮像素 <= low」区间（绝对帧号）。
+
+    测谎追踪段全程没有白光，盘内亮像素恒 ~0；倒计时/结算则上万。用 grab() 跳帧
+    采样（不 retrieve）约 3ms/帧，8200 帧 ~25s，只解码采样帧，比全解码省一个量级。
+    """
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        return None
+    vals, i = [], 0
+    while True:
+        if not cap.grab():
+            break
+        if i % step == 0:
+            ok, f = cap.retrieve()
+            vals.append((i, 10 ** 9 if not ok else
+                         int((cv2.cvtColor(f[ay:ay + ah, ax:ax + aw],
+                                           cv2.COLOR_BGR2GRAY) > thr).sum())))
+        i += 1
+    cap.release()
+    run, best = None, (0, 0)
+    for idx, b in vals:
+        if b <= low:
+            run = [idx, idx] if run is None else [run[0], idx]
+        else:
+            if run and run[1] - run[0] > best[1] - best[0]:
+                best = tuple(run)
+            run = None
+    if run and run[1] - run[0] > best[1] - best[0]:
+        best = tuple(run)
+    if best[1] <= best[0]:
+        return None
+    # 采样边界往回/往外各让一格，靠后面 phaseCorrelate 的 resp 兜住
+    return (max(0, best[0] - step), min(i - 1, best[1] + step))
 
 
 def load_ts(path):
@@ -180,6 +248,13 @@ def main() -> int:
     print("录像 %dx%d %d 帧  石盘在帧内 (%d,%d,%d,%d)" % (fw, fh, nf, ax, ay, aw, ah))
 
     lo_seg, hi_seg = (0, nf - 1) if not a.seg else (int(v) for v in a.seg.split(","))
+    if not a.seg:
+        auto = auto_seg(a.src, ax, ay, aw, ah)
+        if auto is None:
+            print("自动找不到追踪段（盘内亮像素恒低的长区间），请用 --seg lo,hi 指定")
+            return 1
+        lo_seg, hi_seg = auto
+        print("自动追踪段 %d..%d  %.2fs" % (lo_seg, hi_seg, (hi_seg - lo_seg) / 60.0))
     P = a.period
     lo = max(0, lo_seg - P)
     # 缓存名带区间：不同 segment 绝不能命中同一份缓存（起点不同会让下标全错）
