@@ -90,13 +90,18 @@ class LiePipeline:
         tracks = self.tracker.update(t, out.arena_bgr, cands, self.stab)
         best: Optional[TrackState] = self.scorer(tracks)
         lock = self.beam.update(t, best, self.stab) if self.beam is not None else None
-        # 闭环回传：[04] 的输出就是「P 帧后该抹掉的鬼影位置」，没有它破不了对称性。
-        if lock is not None and lock.mode != "LOST":
+        # [05] 先跑：跳变门在 servo 里，它判为毛刺的 lock 不能回灌 hist
+        jumped = False
+        if lock is not None and self.servo is not None:
+            self.servo.step(out.arena_xy, out.arena_bgr, lock, t)
+            jumped = bool(getattr(self.servo, "last_jump", False))
+        # 闭环回传：[04] 的输出就是「P 秒后该抹掉的鬼影位置」，没有它破不了对称性。
+        # 但错锁写进 hist = 下一周期抹错洞，鬼影残留成最强峰 → 自引用连锁。
+        # `servo is None`（离线回归不带控鼠）时 jumped 恒 False，行为不变。
+        if lock is not None and lock.mode != "LOST" and not jumped:
             feed = getattr(self.det, "feed_lock", None)
             if feed is not None:
                 feed((lock.x, lock.y))
-        if lock is not None and self.servo is not None:
-            self.servo.step(out.arena_xy, out.arena_bgr, lock)
         self.last_lock = lock
         return lock
 

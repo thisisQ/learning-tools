@@ -108,10 +108,15 @@ class _LagServo:
         self._q.clear()
         self.inner.reset()
 
-    def step(self, arena_xy, arena_bgr, lock) -> None:
-        self._q.append(lock)
+    def step(self, arena_xy, arena_bgr, lock, t: float = 0.0) -> None:
+        self._q.append((lock, float(t)))
         if len(self._q) > self.delay:
-            self.inner.step(arena_xy, arena_bgr, self._q.popleft())
+            lk, tt = self._q.popleft()
+            self.inner.step(arena_xy, arena_bgr, lk, tt)
+
+    @property
+    def last_jump(self) -> bool:
+        return bool(getattr(self.inner, "last_jump", False))
 
     def click_at(self, xy) -> None:
         self.inner.click_at(xy)
@@ -123,7 +128,8 @@ def _patch_crosshair() -> None:
         lambda *a, **k: ("UNKNOWN", 0.0, 0.0))
 
 
-def run_one(src, lo, hi, truths, ts, alpha, lag, max_step, vmax, init):
+def run_one(src, lo, hi, truths, ts, alpha, lag, max_step, vmax, init,
+            jump_gate=True):
     """跑一遍完整链路，返回 (逐帧 (帧号, 鼠标误差, 锁点误差), 发包次数)。"""
     det = DiscMatchDetector(period=376, blank_r=110, cursor_r=0,
                             prev_white_fill=True)
@@ -136,7 +142,8 @@ def run_one(src, lo, hi, truths, ts, alpha, lag, max_step, vmax, init):
         sx, sy = float(init), float(init)
     drv = SimDriver(sx, sy, vmax=vmax)
     srv = _LagServo(servo_mod.MouseServo(drv, alpha=alpha, max_step=max_step,
-                                         glove_tpl=None, origin=(0, 0)), lag)
+                                         glove_tpl=None, origin=(0, 0),
+                                         jump_gate=jump_gate), lag)
     pipe = LiePipeline(stage, det, DiscTracker2(), Stabilizer(),
                        beam=BeamFilter(), servo=srv)
 
@@ -177,6 +184,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default="logs/rec_success")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--jump-gate", type=int, default=1, choices=(0, 1),
+                    help="[05] 跳变门开关，对照用")
     a = ap.parse_args()
 
     if a.selftest:
@@ -205,7 +214,8 @@ def main() -> int:
     ]
 
     hits = (40.0, 50.0, 55.0)
-    print("\n=== 鼠标落点（判据 = 鼠标 vs 真值；55px 对齐目标盘直径 110 的一半）===")
+    print("\n=== 鼠标落点（判据 = 鼠标 vs 真值；55px 对齐目标盘直径 110 的一半）"
+          "  jump_gate=%s ===" % ("on" if a.jump_gate else "off"))
     print("  %-14s %7s %7s %7s | %7s %7s %7s | %7s %7s %6s"
           % ("配置", "全@40", "全@50", "全@55",
              "盲@55", "P2P@55", "2P@55", "err50", "锁err50", "移动"))
@@ -216,7 +226,7 @@ def main() -> int:
     ]
     for name, alpha, lag, ms, vmax in cfgs:
         rows, nmove = run_one(src, lo, hi, truths, ts, alpha, lag, ms,
-                              vmax, "truth")
+                              vmax, "truth", jump_gate=bool(a.jump_gate))
         allc = [c for (_k, c, _l) in rows]
         cells = [_stat(allc, h) for h in hits]
         seg_cells = [_stat([c for (k, c, _l) in rows if fn(k)], 55.0)
@@ -257,7 +267,7 @@ def selftest() -> int:
         def reset(self):
             self.got.clear()
 
-        def step(self, _xy, _f, lock):
+        def step(self, _xy, _f, lock, t=0.0):
             self.got.append(lock)
 
         def click_at(self, xy):
