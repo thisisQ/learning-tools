@@ -15,14 +15,11 @@
 两者几何完全一致，所以框是真值，不是猜的。
 外扩 1.05 倍：真机追踪段视觉轮廓 138×132、白光剪影 131×131（实测比值 1.05）。
 
-真机帧混入（`--real`，2026-12-03 补）
------------------------------------
-v1 模型在真实**倒计时**帧上会把**倒计时数字**框成目标（"2"/"开始"，浅蓝发光，
-49x78 @ (348,81)，纯白核心面积 1088）—— 训练集里从没见过这东西。
-数字不需要外部素材：真机帧里本来就有，而且这几帧的白光剪影自带真值。
-做法：扫 `分类/photo1` 的 idx 1~3（倒计时 3/2/1 + 开始），阈值 240 取最大连通域
-当 bbox（实测 9/9 帧干净；阈值 200 会把数字也抓进来 2291px，于是提到 240）。
-真机帧全部进 train，val 保持纯合成 —— 这样 mAP 曲线跨版本可比，真实域另有回测。
+真机帧混入已删除（2026-12-04）
+--------------------------
+`--real` 曾把真机倒计时白光帧混进训练集，想压掉倒计时数字误检。实测两次都失败：
+v2 混了 26% 之后，模型学成「找亮块」，追踪段召回从 89.3% 跌到 33.3%。
+倒计时段本来就不用 YOLO（阈值 240 连通域 44/44 全中），这个入口纯属自伤，已删。
 
 多诱饵（`--decoys N`，2026-12-04 补）
 -------------------------------------
@@ -56,8 +53,7 @@ shader 的 `cb0[130]` 只有一个目标中心，渲不出多目标。所以用*
 用法
 ----
   python tools/lie_gen_dataset.py --n 600 --out logs/lie_synth
-  python tools/lie_gen_dataset.py --n 3000 --seed 1 --out logs/lie_synth_v2 \
-      --real "C:/Users/43432/Desktop/冒险岛资源/分类/photo1"
+  python tools/lie_gen_dataset.py --n 3000 --seed 1 --out logs/lie_synth_v3 --decoys 5
 """
 from __future__ import annotations
 
@@ -88,13 +84,6 @@ WHITE_TH = 200          # 白光阈值（与 eval 口径一致）
 MIN_WHITE_AREA = 1500   # 白块面积下限，太小说明没渲出形状
 EDGE_MARGIN = 8         # 目标贴边余量，bbox 必须在画面内留这么多
 
-# --- 真机倒计时帧（--real）---
-REAL_IDXS = (1, 2, 3)   # 倒计时 3/2/1 + 「开始」；idx>=4 白形已淡出，无边可测
-REAL_WHITE_TH = 240     # 200 会把数字「2」一起抓进来（2291px），240 只剩形状
-REAL_MIN_AREA = 3000    # 实测形状 9000~11800，数字 1088~1544
-REAL_SIZE_RANGE = (90, 210)   # 边长合理区间，超出说明串到别的东西上了
-
-
 def white_bbox(img: np.ndarray, th: int = WHITE_TH, min_area: int = MIN_WHITE_AREA):
     """最大白色连通域 (x,y,w,h,area)，没有返回 None。"""
     g = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
@@ -107,56 +96,6 @@ def white_bbox(img: np.ndarray, th: int = WHITE_TH, min_area: int = MIN_WHITE_AR
     if area < min_area:
         return None
     return (x, y, w, h, area)
-
-
-# ---------------------------------------------------------------- 真机帧
-def load_bmp(path: str):
-    """中文路径的 BMP —— cv2.imread 读不了，必须 fromfile + imdecode。"""
-    try:
-        return cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
-    except Exception:
-        return None
-
-
-def real_candidates(root: str, idxs=REAL_IDXS):
-    """扫真机目录，返回倒计时帧路径（每个 cycle 的每个时刻只取第一张）。"""
-    out = []
-    if not os.path.isdir(root):
-        return out
-    for cyc in sorted(os.listdir(root)):
-        g = os.path.join(root, cyc)
-        if not os.path.isdir(g):
-            continue
-        seen = set()
-        for f in sorted(os.listdir(g)):
-            if not f.lower().endswith(".bmp"):
-                continue
-            parts = f.split("_")
-            if len(parts) < 3:
-                continue
-            try:
-                idx = int(parts[2])
-            except ValueError:
-                continue
-            if idx not in idxs or idx in seen:
-                continue
-            seen.add(idx)
-            out.append(os.path.join(g, f))
-    return out
-
-
-def real_one(path: str):
-    """读一张真机倒计时帧 -> (rgb, box) 或 None。box 是白光剪影 bbox。"""
-    bgr = load_bmp(path)
-    if bgr is None or bgr.shape[:2] != (LR.CANVAS[1], LR.CANVAS[0]):
-        return None
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    box = white_bbox(rgb, REAL_WHITE_TH, REAL_MIN_AREA)
-    if box is None:
-        return None
-    if not (REAL_SIZE_RANGE[0] <= max(box[2], box[3]) <= REAL_SIZE_RANGE[1]):
-        return None
-    return rgb, box
 
 
 def box_to_line(cx: float, cy: float, bw: float, bh: float) -> str:
@@ -288,12 +227,6 @@ def main(argv=None) -> int:
     ap.add_argument("--neg", type=float, default=0.15, help="负样本比例（无目标纯背景）")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--jpg", type=int, default=92, help="JPEG 质量")
-    ap.add_argument("--real", default="",
-                    help="真机帧目录（分类/photo1）：倒计时帧按白光剪影自动出框，"
-                         "白字数字的干扰天然带进来。**慎用**：实测占比 26%% 会把"
-                         "追踪段召回从 89%% 打到 33%%（lie_synth_v2_findings），"
-                         "合计占比必须 <=15%%，用 --real-max 卡数量")
-    ap.add_argument("--real-max", type=int, default=0, help="真机帧上限，0=全用")
     ap.add_argument("--decoys", type=int, default=0,
                     help="每张图额外渲 1~N 个假诱饵（纯折射、随机位置/形状）。"
                          "0=旧行为（单目标）。设 4~6 让 YOLO 学会「每个像目标的都要框」，"
@@ -407,38 +340,6 @@ def main(argv=None) -> int:
     finally:
         r.close()
 
-    # ------------------------------------------------ 真机倒计时帧（天然带数字干扰）
-    # 这几帧的倒计时数字（浅蓝发光 "2"/"开始"）就是 v1 在真实 COUNT 段误检的元凶。
-    # 标签取白光剪影（th=240 实测干净），全部进 train，val 保持纯合成以保 mAP 可比。
-    real_made = real_bad = 0
-    if a.real:
-        paths = real_candidates(a.real)
-        if a.real_max > 0:
-            paths = paths[:a.real_max]
-        print("\n真机候选 %d 张，按白光剪影自动出框…" % len(paths), flush=True)
-        for k, pth in enumerate(paths):
-            got = real_one(pth)
-            if got is None:
-                real_bad += 1
-                continue
-            rgb, bx = got
-            bw, bh = bx[2] * LABEL_PAD, bx[3] * LABEL_PAD
-            cx, cy = bx[0] + bx[2] / 2.0, bx[1] + bx[3] / 2.0
-            name = "r%05d" % k
-            ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
-                                   [int(cv2.IMWRITE_JPEG_QUALITY), a.jpg])
-            if not ok:
-                real_bad += 1
-                continue
-            buf.tofile(os.path.join(a.out, "images", "train", name + ".jpg"))
-            with open(os.path.join(a.out, "labels", "train", name + ".txt"), "w",
-                      encoding="utf-8") as f:
-                f.write(box_to_line(cx, cy, bw, bh))
-            real_made += 1
-            stats["box_w"].append(bw)
-            stats["box_h"].append(bh)
-        print("真机入集 %d 张（跳过 %d）" % (real_made, real_bad))
-
     yaml_p = os.path.join(a.out, "data.yaml")
     with open(yaml_p, "w", encoding="utf-8") as f:
         f.write("path: %s\ntrain: images/train\nval: images/val\nnc: 1\nnames: ['target']\n"
@@ -449,9 +350,6 @@ def main(argv=None) -> int:
                 decoys_max=a.decoys,
                 decoy_per_img_mean=round(float(np.mean(stats["decoy_n"])), 2)
                 if stats["decoy_n"] else 0,
-                n_real=real_made, n_real_bad=real_bad,
-                real_src=a.real or None,
-                real_ratio=round(real_made / max(made + real_made, 1), 3),
                 box_w_median=float(np.median(stats["box_w"])) if stats["box_w"] else 0,
                 box_h_median=float(np.median(stats["box_h"])) if stats["box_h"] else 0,
                 opacity_zero_ratio=float(np.mean(np.array(stats["opacity"]) == 0))
@@ -472,9 +370,6 @@ def main(argv=None) -> int:
                     [int(cv2.IMWRITE_JPEG_QUALITY), 90])
 
     print("\n出图 %d 张（跳过 %d），耗时 %.1fs" % (made, skipped, time.time() - t0))
-    if real_made:
-        print("真机帧 %d 张已混入 train（占 %.0f%%）"
-              % (real_made, 100.0 * real_made / max(made + real_made, 1)))
     print("负样本 %d  覆盖形状 %d/20  框宽中位 %.0f 框高中位 %.0f"
           % (stats["neg"], len(stats["shape"]), meta["box_w_median"], meta["box_h_median"]))
     if a.decoys > 0:

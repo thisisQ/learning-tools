@@ -1,11 +1,13 @@
-"""验证：多诱饵检测器 + 刚体星座网，跑真实抓帧。
+"""验证：DiscTracker（检测初始化 + 局部 NCC 重捕）在真实抓帧上的四项指标。
 
-判据（按优先级）
-----------------
-1. **候选数**：每帧 YOLO 框数中位 >= 5（单目标模型是 2.4，凑不出刚体群）
-2. **星座网建成率**：RigidVote group >= 3 的帧占比，开局 0.4s 后应该接近 100%
-3. **真身输出**：pick_true 挑到轨迹的帧占比 + 石盘速度分布（应落 125~220）
-4. **诱饵群残余速度**：应 <DECOY_SPEED(30)，用来确认剥离是真的在剥
+判据（四项全过才算通过 —— 2026-12-04 修：旧版 ok 只看了 ①③，group 恒空也印"通过"）
+----
+1. **候选数**：YOLO 每帧框数中位 >= 5（检测器还看得见 5 个诱饵；不达标说明域差太大）
+2. **唯一的真身**：每帧成熟轨迹中位 >= 5（凑得够），且速度 >TRUE_SPEED 的成熟轨迹
+   数中位 **恰好 1**（0=真身丢了，>1=背景纹理或假框造出了假动）。
+   旧方案 708 帧建 591 条轨迹、成熟中位 2，这项会当场判死
+3. **真身输出**：pick_true 命中率 >= 80%，且命中的石盘速度落在 125~220 的比例 >= 70%
+4. **诱饵残余速度**：未选中轨迹的石盘速度中位 < 30px/s（确认剥离真的在剥）
 
 用法
 ----
@@ -16,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import glob
-import math
 import os
 import sys
 
@@ -24,8 +25,8 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from core.lie_track import (MATURE_SEC, Cand, RigidVote, pick_true,
-                            track_disc_speed)
+from core.lie_track import (DECOY_SPEED, MATURE_SEC, TRUE_SPEED, V_MAX, V_MIN,
+                            Cand, DiscTracker, pick_true, track_disc_speed)
 
 
 def load_any(p: str):
@@ -39,8 +40,9 @@ def main(argv=None) -> int:
     ap.add_argument("--ext", default=".bmp")
     ap.add_argument("--dt", type=float, default=0.032, help="帧间隔秒；r3 实测 0.032，r2 0.062")
     ap.add_argument("--conf", type=float, default=0.08)
-    ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--imgsz", type=int, default=576)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--targets", type=int, default=6, help="本局目标数（1 真身 + 5 诱饵）")
     a = ap.parse_args(argv)
 
     from ultralytics import YOLO
@@ -51,8 +53,11 @@ def main(argv=None) -> int:
     if not files:
         raise SystemExit("没有图：%s/*%s" % (a.src, a.ext))
 
-    rv = RigidVote(dt_hint=a.dt)
-    nbox, ready, got, spd, gspd = [], [], 0, [], []
+    tr = DiscTracker(dt_hint=a.dt)
+    nbox, mature, shift_ok, nfast = [], [], [], []
+    got = 0
+    spd_hit, spd_other = [], []
+
     for i, p in enumerate(files):
         t = i * a.dt
         frame = load_any(p)
@@ -63,41 +68,53 @@ def main(argv=None) -> int:
                 cands.append(Cand((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2,
                                   bb[2] - bb[0], bb[3] - bb[1], float(cf), t))
         nbox.append(len(cands))
-        s = rv.update(t, cands)
-        ready.append(s["ready"])
-        tr, _scored = pick_true(s)
-        if tr is not None:
+        s = tr.update(t, frame, cands)
+        shift_ok.append(1 if s["shift_ok"] else 0)
+        mature.append(s["mature"])
+        nfast.append(sum(1 for _tk, v in s["cands"] if v >= TRUE_SPEED))
+        hit, scored = pick_true(s)
+        hit_tid = hit.tid if hit is not None else None
+        if hit is not None:
             got += 1
-            spd.append(track_disc_speed(tr))
-        for tr in rv.tracks:
-            if tr.tid in set(s["group"]) and tr.n >= 8:
-                v = track_disc_speed(tr)
-                if v >= 0:
-                    gspd.append(v)
+            spd_hit.append(track_disc_speed(hit))
+        for tk, v in scored:
+            if tk.tid != hit_tid and v >= 0:
+                spd_other.append(v)
         if (i + 1) % 100 == 0:
-            print("  %4d/%d  框均 %.1f  当前 group %d"
-                  % (i + 1, len(files), float(np.mean(nbox)), len(s["group"])),
-                  flush=True)
+            print("  %4d/%d  框均 %.1f  轨迹 %d  成熟 %d  真身 %s"
+                  % (i + 1, len(files), float(np.mean(nbox)), len(tr.tracks),
+                     s["mature"], "-" if hit is None else "tid%d" % hit.tid), flush=True)
 
     nbox = np.array(nbox)
-    warm = int(MATURE_SEC / a.dt) + 2        # 成熟期过后才算数
+    warm = int(MATURE_SEC / a.dt) + 2
+    made = tr._next_id
+    r1 = float(np.median(nbox)) >= 5
+    nf = float(np.median(nfast[warm:])) if len(nfast) > warm else 0
+    r2 = float(np.median(mature[warm:])) >= 5 and nf == 1.0
+    hit_rate = got / len(files)
+    inwin = float(np.mean([V_MIN <= v <= V_MAX for v in spd_hit])) if spd_hit else 0.0
+    r3 = hit_rate >= 0.80 and inwin >= 0.70
+    r4 = bool(spd_other) and float(np.median(spd_other)) < DECOY_SPEED
+
     print()
-    print("帧数 %d（前 %d 帧为成熟期，不计入比例）" % (len(files), warm))
-    print("① 每帧候选数：中位 %.1f  均值 %.2f  >=5 的帧占 %.0f%%"
-          % (np.median(nbox), nbox.mean(), 100 * np.mean(nbox >= 5)))
-    print("② 星座网建成（group>=3）：%.0f%%"
-          % (100 * float(np.mean(ready[warm:])) if len(ready) > warm else 0))
-    print("③ 真身输出：%d/%d 帧（%.0f%%），石盘速度 中位 %.1f  p10 %.1f  p90 %.1f"
-          % (got, len(files), 100.0 * got / len(files),
-             np.median(spd) if spd else -1,
-             np.percentile(spd, 10) if spd else -1,
-             np.percentile(spd, 90) if spd else -1))
-    if gspd:
-        print("④ 诱饵群残余速度：中位 %.1f  p90 %.1f（应 <30）"
-              % (np.median(gspd), np.percentile(gspd, 90)))
+    print("帧数 %d（前 %d 帧为成熟期，不计入比例）  背景位移可信 %.0f%%"
+          % (len(files), warm, 100.0 * np.mean(shift_ok)))
+    print("① 候选数：中位 %.1f  均值 %.2f  >=5 的帧占 %.0f%%   %s"
+          % (np.median(nbox), nbox.mean(), 100 * np.mean(nbox >= 5),
+             "通过" if r1 else "不过"))
+    print("② 唯一真身：每帧成熟 中位 %.0f（门槛 >=5）  速度>%.0f 的轨迹数 中位 %.0f"
+          "（门槛 恰好 1）  建过 %d 条  %s"
+          % (float(np.median(mature[warm:])) if len(mature) > warm else 0,
+             TRUE_SPEED, nf, made, "通过" if r2 else "不过"))
+    print("③ 真身输出：%d/%d 帧（%.0f%%，门槛 80%%）  落在 125~220 占 %.0f%%（门槛 70%%）   %s"
+          % (got, len(files), 100 * hit_rate, 100 * inwin, "通过" if r3 else "不过"))
+    print("④ 诱饵残余速度：%d 个样本  中位 %s（门槛 <%.0f）   %s"
+          % (len(spd_other),
+             "%.1f" % float(np.median(spd_other)) if spd_other else "无",
+             DECOY_SPEED, "通过" if r4 else "不过"))
     print()
-    ok = (np.median(nbox) >= 5 and (not spd or 80 <= np.median(spd) <= 260))
-    print("结论：%s" % ("通过" if ok else "未达标，见上面四项"))
+    ok = r1 and r2 and r3 and r4
+    print("结论：%s" % ("通过" if ok else "未达标（红项见上）"))
     return 0 if ok else 1
 
 
