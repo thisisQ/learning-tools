@@ -385,6 +385,11 @@ def main() -> int:
     t_cost = []
     vis = []
     rng = np.random.default_rng(0)
+    # F：hist 带误差的衰减。① 独立加噪 σ（单帧偏差、不连锁＝乐观上界）
+    # ② 自输出闭环：hist 取自己上一帧的 top-1，错一次会连锁（悲观，但这是实机口径）
+    hist_noise = {}                                     # σ -> {"e": [], "seg": []}
+    closed = {"e": [], "seg": [], "n_fallback": 0}
+    self_out = {}                                       # idx -> 闭环本帧输出的 top-1
 
     recs_d = []      # tier2：t-P 落在 COUNT 段的帧 (idx, pc, truth, ghost, pk_raw, pk_抹)
     for idx in range(idx_lo, idx_hi + 1):
@@ -527,6 +532,37 @@ def main() -> int:
             res["rand"]["h1"].append(float(np.mean(h1s)))
             res["rand"]["h3"].append(float(np.mean(h3s)))
             res["rand"]["e"].append(float(np.mean(es)))
+
+        # ---- F：hist 带误差的衰减（决定闭环能不能成立）
+        # 现有 78.3% 的 hist 全是绿准心真值 = 天花板。实机 hist 是 [04] 的输出。
+        # ① 独立加噪：每一帧单独偏，误差不累积 → 乐观上界
+        # ② 自输出闭环：hist 用自己上一帧的 top-1 → 错一次连锁抹偏 → 悲观但真实
+        if ghost is not None:
+            for sig in (0, 10, 20, 30, 45):
+                gxy = ghost if sig == 0 else (
+                    ghost[0] + float(rng.normal(0, sig)),
+                    ghost[1] + float(rng.normal(0, sig)))
+                pk_s = extract_topk_peaks(
+                    suppress_ghost_peak(resp1, gxy, a.blank_r), 1, a.nms)
+                d_s = hist_noise.setdefault(sig, {"e": [], "seg": []})
+                d_s["e"].append(
+                    math.hypot(pk_s[0][0] - truth[0], pk_s[0][1] - truth[1])
+                    if pk_s else 999.0)
+                d_s["seg"].append(seg_k)
+
+        g_cl = self_out.get(idx - P)
+        if g_cl is None and ghost is not None:
+            g_cl = ghost            # 盲区：t-P 落在 COUNT，真值兜底并单独计数
+            closed["n_fallback"] += 1
+        if g_cl is not None:
+            pk_c = extract_topk_peaks(
+                suppress_ghost_peak(resp1, g_cl, a.blank_r), max(a.topk, 6), a.nms)
+            closed["e"].append(
+                math.hypot(pk_c[0][0] - truth[0], pk_c[0][1] - truth[1])
+                if pk_c else 999.0)
+            closed["seg"].append(seg_k)
+            if pk_c:                # 本帧输出就是下一轮（+P 帧）的 hist 来源
+                self_out[idx] = (float(pk_c[0][0]), float(pk_c[0][1]))
 
         # C：双周期交叉。**只在 t-2P 仍落在追踪段内时可用**——t-2P 落在 COUNT 段
         # 时那一帧被白光遮掉大半有效区，实测那条只能到 22%，硬扩反而把 82.9% 稀释
@@ -722,6 +758,43 @@ def main() -> int:
             if m.any():
                 print("    %-16s n=%3d  top-1 %.1f%%"
                       % (names[k], int(m.sum()), 100.0 * h1m[m].mean()))
+
+    # ------------------------------------------------ F：hist 带误差
+    print("\n=== F. hist 带误差的衰减（决定能不能闭环）===")
+    print("  ① 独立加噪（每帧单独偏、不累积，乐观上界）")
+    print("  %-8s %8s %8s %8s %8s" % ("σ(px)", "全段top-1", "P..2P", "t>=2P", "err_p50"))
+    for sig in (0, 10, 20, 30, 45):
+        d_f = hist_noise.get(sig)
+        if not d_f or not d_f["e"]:
+            continue
+        v = np.array(d_f["e"])
+        s = np.array(d_f["seg"])
+        m1, m2 = s == 1, s == 2
+        r1 = 100.0 * (v[m1] <= a.hit).mean() if m1.any() else float("nan")
+        r2 = 100.0 * (v[m2] <= a.hit).mean() if m2.any() else float("nan")
+        print("  %-8d %7.1f%% %7.1f%% %7.1f%% %8.1f"
+              % (sig, 100.0 * (v <= a.hit).mean(), r1, r2,
+                 float(np.median(v))))
+    if closed["e"]:
+        v = np.array(closed["e"])
+        s = np.array(closed["seg"])
+        print("  ② 自输出闭环（hist = 自己上一帧的 top-1，错一次连锁；"
+              "真值兜底 %d/%d 帧）" % (closed["n_fallback"], len(v)))
+        print("     全段   top-1 %6.1f%%   err p50 %5.1f"
+              % (100.0 * (v <= a.hit).mean(), float(np.median(v))))
+        for k, nm in ((1, "P..2P"), (2, "t>=2P")):
+            m = s == k
+            if m.any():
+                print("     %-6s top-1 %6.1f%%   err p50 %5.1f   n=%d"
+                      % (nm, 100.0 * (v[m] <= a.hit).mean(),
+                         float(np.median(v[m])), int(m.sum())))
+    n20 = hist_noise.get(20, {}).get("e")
+    if n20:
+        r20 = 100.0 * (np.array(n20) <= a.hit).mean()
+        print("  判据：σ=20 独立加噪 %.1f%% → %s"
+              % (r20, "闭环可行，按精简方案改 core"
+                 if r20 >= 68.0 else
+                 "先解决 hist 来源（用 [04] 的 LOCK/COAST 反灌）再改 core"))
 
     # ------------------------------------------------ D：COUNT 段（t-P 在倒计时）
     print("\n=== D. t-P 落在 COUNT 段（盲区 %d 帧）===" % a.period)
