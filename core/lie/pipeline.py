@@ -91,11 +91,10 @@ class LiePipeline:
         best: Optional[TrackState] = self.scorer(tracks)
         lock = self.beam.update(t, best, self.stab) if self.beam is not None else None
         # 闭环回传：[04] 的输出就是「P 帧后该抹掉的鬼影位置」，没有它破不了对称性。
-        # 带上 `mode == LOCK`：COAST 是滑行外推的点，`hist_win > 0` 时不当圆心用。
         if lock is not None and lock.mode != "LOST":
             feed = getattr(self.det, "feed_lock", None)
             if feed is not None:
-                feed((lock.x, lock.y), lock.mode == "LOCK")
+                feed((lock.x, lock.y))
         if lock is not None and self.servo is not None:
             self.servo.step(out.arena_xy, out.arena_bgr, lock)
         self.last_lock = lock
