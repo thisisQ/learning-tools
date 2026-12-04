@@ -66,9 +66,17 @@ def detect_crosshair_or_glove(
 
 
 class MouseServo:
-    """[05] 绿准心视觉闭环 + 指数平滑 + Pico move_by 控鼠。"""
+    """[05] 绿准心视觉闭环 + 指数平滑 + Pico move_by 控鼠。
 
-    def __init__(self, driver, alpha: float = 0.45, max_step: int = 40,
+    `alpha` 默认 1.0（直追准心，不做平滑）
+    ------------------------------------
+    `tools/lie/probe_servo_sim.py` 离线验收（同一批 1085 帧）：`alpha=0.45` 在
+    `lag0/lag1` 只有 59.0%/58.5%，**掉在 passRatio 60% 线下面**；`alpha=1.0` 是
+    63.0%/62.4%，`t>=2P` 段直接从 63.9% 抬到 79.0%。指数平滑在这里纯属白送滞后
+    （锁点本身已经是 [01] 的低频输出，再平滑一次只是把误差积分进下一帧）。
+    """
+
+    def __init__(self, driver, alpha: float = 1.0, max_step: int = 40,
                  glove_tpl: Optional[np.ndarray] = None,
                  origin: Tuple[int, int] = (0, 0)) -> None:
         self.driver = driver          # core.input_driver.InputDriver 实例
