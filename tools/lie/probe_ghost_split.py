@@ -278,6 +278,10 @@ def main() -> int:
     ap.add_argument("--resp-min", type=float, default=0.5)
     ap.add_argument("--dilate", type=int, default=20)
     ap.add_argument("--seeds", type=int, default=3, help="随机挖洞对照的种子数")
+    ap.add_argument("--blank-r", type=int, default=110,
+                    help="抹鬼影半径。110 是实测最优：boxFilter ksize=111 把强残差块"
+                         "晕染到 ~110px，只抹 65 会在 65~110px 留一圈亮环压过真身"
+                         "（P..2P 段 43.1%% -> 67.3%%）")
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--vis", default="logs/ghost_split_vis.png")
     a = ap.parse_args()
@@ -373,8 +377,9 @@ def main() -> int:
     pc_seg = {1: [], 2: []}
     amp = {1: {"truth": [], "ghost": [], "max": []},
            2: {"truth": [], "ghost": [], "max": []}}
+    abl = {}         # P..2P 段抑制策略消融
     res = {k: {"h1": [], "h3": [], "e": []}
-           for k in ("none", "ghost", "rand", "min2", "ghost2p", "mix")}
+           for k in ("none", "ghost", "ghost110", "rand", "min2", "ghost2p", "mix")}
     res["mix"]["seg"] = []      # 0=COUNT 段 1=抹鬼影 2=双周期
     n_pc_bad = n_badgreen = 0
     t_cost = []
@@ -414,9 +419,9 @@ def main() -> int:
 
         # ---- tier2：t-P 在 COUNT 段。真身那时静止在 seed，鬼影位置已知 → 白捡覆盖
         if is_tier2:
-            pk_g = (extract_topk_peaks(suppress_ghost_peak(resp1, ghost),
-                                       max(a.topk, 6), a.nms)
-                    if ghost is not None else pk_raw)
+            pk_g = (extract_topk_peaks(
+                suppress_ghost_peak(resp1, ghost, a.blank_r),
+                max(a.topk, 6), a.nms) if ghost is not None else pk_raw)
             recs_d.append((idx, pc1, truth, ghost, pk_raw, pk_g))
             # 组合策略：这一段没有 2P 可用（t<2P），只能抹已知的 seed 鬼影
             e = math.hypot(pk_g[0][0] - truth[0], pk_g[0][1] - truth[1]) \
@@ -463,13 +468,44 @@ def main() -> int:
             res[tag]["e"].append(e)
 
         record("none", pk_raw[:a.topk])
+        # ---- E：P..2P 段三种抑制策略并排（一次遍历跑完，省一次 90s 重测）
+        # 动机：hist[t-P] 处鬼影 41.7 > 真身 25.8，但抹 r=65 只到 43.1%。
+        # 两个候选解释 —— ① boxFilter 111 窗口把强块晕染到 ~110px，r=65 抹不干净；
+        # ② 前几秒白光淡出的余晖贴在石盘中心，抹 hist[t-P] 根本抹偏了。
+        # 这三种策略分别对应：只信② / 只信① / 两个都抹。
+        if seg_k == 1:
+            ctr = (aw / 2.0, ah / 2.0)
+            for nm, m in (
+                ("center120", suppress_ghost_peak(resp1, ctr, 120)),
+                ("hist110", suppress_ghost_peak(resp1, ghost, 110)
+                 if ghost is not None else resp1),
+                ("both", suppress_ghost_peak(
+                    suppress_ghost_peak(resp1, ctr, 120), ghost, 85)
+                 if ghost is not None else suppress_ghost_peak(resp1, ctr, 120)),
+            ):
+                pk_a = extract_topk_peaks(m, 1, a.nms)
+                if not pk_a:
+                    continue
+                e_a = math.hypot(pk_a[0][0] - truth[0], pk_a[0][1] - truth[1])
+                abl.setdefault(nm, []).append(e_a)
+                # 错峰落点：假峰到底是贴着中心余晖，还是贴着 hist 鬼影
+                if nm == "center120" and e_a > a.hit and ghost is not None:
+                    abl.setdefault("fail_dc", []).append(
+                        math.hypot(pk_a[0][0] - ctr[0], pk_a[0][1] - ctr[1]))
+                    abl.setdefault("fail_dh", []).append(
+                        math.hypot(pk_a[0][0] - ghost[0], pk_a[0][1] - ghost[1]))
         pk_gh = None
         if ghost is not None:
             pk_gh = extract_topk_peaks(
                 suppress_ghost_peak(resp1, ghost), max(a.topk, 6), a.nms)
             record("ghost", pk_gh)
-            res["ghost"].setdefault("seg", []).append(
-                1 if idx < lo_seg + 2 * P else 2)
+            res["ghost"].setdefault("seg", []).append(seg_k)
+            pk_gh2 = extract_topk_peaks(
+                suppress_ghost_peak(resp1, ghost, 110), max(a.topk, 6), a.nms)
+            record("ghost110", pk_gh2)
+            res["ghost110"].setdefault("seg", []).append(seg_k)
+            if pk_gh2:
+                pk_gh = pk_gh2
             # 对照：同半径挖随机位置（多次取平均，避免单次运气）
             h1s, h3s, es = [], [], []
             for s in range(a.seeds):
@@ -621,7 +657,8 @@ def main() -> int:
     print("  %-24s %8s %8s %8s %8s" % ("策略", "top-1", "top-%d" % a.topk,
                                         "err_p50", "n"))
     for tag, name in (("none", "不抹（基线）"),
-                      ("ghost", "抹 hist[t-P]"),
+                      ("ghost", "抹 hist[t-P] r=65"),
+                      ("ghost110", "抹 hist[t-P] r=110"),
                       ("rand", "抹随机位置（对照）"),
                       ("min2", "min(1P, 2P) 双周期"),
                       ("ghost2p", "t>=2P 抹鬼影（同段对照）"),
@@ -636,17 +673,45 @@ def main() -> int:
                  float(np.median(d["e"])), len(d["h1"])))
     print("  （rand 为 %d 个随机位置的均值；ghost 组若低于 rand，说明抹鬼影在误伤真身）"
           % a.seeds)
-    if "seg" in res["ghost"]:
-        gs = np.array(res["ghost"]["seg"])
-        ge = np.array(res["ghost"]["e"])
-        gh1 = np.array(res["ghost"]["h1"])
+    for gkey, gtag in (("ghost", "r=65"), ("ghost110", "r=110")):
+      if "seg" in res[gkey]:
+        gs = np.array(res[gkey]["seg"])
+        ge = np.array(res[gkey]["e"])
+        gh1 = np.array(res[gkey]["h1"])
         for k, nm in ((1, "P..2P"), (2, "t>=2P")):
             m = gs == k
             if m.any():
-                print("    抹鬼影 %-6s n=%3d  top-1 %.1f%%  err p50 %.0f  p90 %.0f"
-                      % (nm, int(m.sum()), 100.0 * gh1[m].mean(),
+                print("    抹鬼影 %-6s %-6s n=%3d  top-1 %.1f%%  err p50 %.0f  p90 %.0f"
+                      % (gtag, nm, int(m.sum()), 100.0 * gh1[m].mean(),
                          float(np.median(ge[m])),
                          float(np.percentile(ge[m], 90))))
+    if abl:
+        print("\n=== E. P..2P 段抑制消融（同一批帧，三种策略并排）===")
+        for nm, label in (("center120", "只抹中心 r=120"),
+                          ("hist110", "只抹 hist[t-P] r=110"),
+                          ("both", "中心120 + hist85")):
+            arr = abl.get(nm)
+            if arr:
+                v = np.array(arr)
+                print("  %-20s top-1 %.1f%%   err p50 %3.0f  p90 %3.0f   n=%d"
+                      % (label, 100.0 * (v <= a.hit).mean(),
+                         float(np.median(v)), float(np.percentile(v, 90)), len(v)))
+        print("  对照：抹 hist[t-P] r=65 = 43.1%%（上面 ghost 段），不抹 = 37.4%%")
+        if abl.get("fail_dc"):
+            dc = np.array(abl["fail_dc"])
+            dh = np.array(abl["fail_dh"])
+            print("  只抹中心仍失败的帧（n=%d）假峰落点：" % len(dc))
+            print("    距石盘中心   p10 %3.0f  p50 %3.0f  p90 %3.0f px"
+                  % tuple(np.percentile(dc, [10, 50, 90])))
+            print("    距 hist[t-P] p10 %3.0f  p50 %3.0f  p90 %3.0f px"
+                  % tuple(np.percentile(dh, [10, 50, 90])))
+            if np.median(dc) < 60:
+                print("    → 假峰仍咬在中心：白光余晖假说成立，且 r=120 不够")
+            elif np.median(dh) < 60:
+                print("    → 假峰仍咬在 hist[t-P]：鬼影晕染没抹干净，半径要加到 ~110")
+            else:
+                print("    → 假峰两头都不沾：第三方源（不是余晖也不是鬼影）")
+
     if res["mix"]["seg"]:
         seg = np.array(res["mix"]["seg"])
         h1m = np.array(res["mix"]["h1"])
