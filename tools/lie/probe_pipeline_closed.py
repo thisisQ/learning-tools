@@ -360,6 +360,11 @@ def main() -> int:
     ap.add_argument("--hit", type=float, default=40.0)
     ap.add_argument("--blank-r", type=int, default=110)
     ap.add_argument("--gate", type=float, default=0.0, help="[03] 的 gate，0=默认")
+    ap.add_argument("--stride", type=int, default=1,
+                    help="隔几帧取一帧（1=原帧率）。用来量帧率本身值多少分："
+                         "录像 59.9fps，实机抓屏只有 20fps，先在这条有真值的链上复现")
+    ap.add_argument("--period-sec", type=float, default=0.0,
+                    help="整周期秒数，>0 时 [01] 按时间戳取参考帧（stride>1 必须给）")
     ap.add_argument("--bypass-tracker", action="store_true",
                     help="直接吃 [01] top-1，绕过 [03][04]")
     ap.add_argument("--sweep", nargs="?", const="main", default="",
@@ -425,6 +430,9 @@ def main() -> int:
     base = dict(period=a.period, blank_r=a.blank_r, cursor_r=a.cursor_r,
                 store_bgr=a.bgr, white_thr=a.white_thr,
                 white_dilate=a.white_dilate)
+    if a.period_sec > 0:
+        # 抽帧后帧号不再是时间的代理，必须让 [01] 按时间戳找 t-P 那一帧
+        base["period_sec"] = a.period_sec
     if a.prev_white_fill is not None:          # None = 用 detector 自己的默认
         base["prev_white_fill"] = a.prev_white_fill
 
@@ -465,6 +473,9 @@ def main() -> int:
             break
         if i > hi_seg + 60:            # 结算后再跑 1s 只为验证 DONE 复位
             break
+        if a.stride > 1 and i % a.stride:   # 抽帧：帧号仍是原录像帧号，t 仍是真实时刻
+            i += 1
+            continue
         t = ts[i] if i < len(ts) else i / 60.0
         cur = curb.get(i)
         is_count = i < lo_seg
