@@ -19,10 +19,9 @@
 `blank_r` 必须到 110：`boxFilter(ksize=111)` 把强残差块晕染到 ~110px，
 只抹 65 会在 65~110px 留一圈亮环，正好压过真身。
 
-但**抹的前提是 hist 自己没错**。闭环里 `hist` 来自 `[04]` 的输出，`[03]` 判真
-≈抛硬币，近 1/4 的 hist 是错的；抹错比不抹更差。所以抹之前做**自洽校验**
-（`hist_gate`）：取 `hist` 周围 `hist_local_r` 的局部最大，除以全图最大，
-低于门限就说明那里根本没有峰 → 放弃抹（退回不抹基线）。
+抹之前**不做**自洽校验：曾经加过一道 `hist_gate`（先看 hist 附近有没有峰，
+没有就跳过这次抹洞），实测**零效果** —— hist 错的位置本来就没有峰，跳过那次
+抹洞是空操作：抹洞次数 741→349，命中率一字节没变。所以这里直接抹。
 
 三个实现
 --------
@@ -122,9 +121,8 @@ class DiscMatchDetector:
     def __init__(self, period: int = 376, ksize: int = 111, blank_r: int = 110,
                  nms_r: int = 120, topk: int = 3, min_valid: float = 0.35,
                  resp_min: float = 0.5, box: float = DISC_BOX,
-                 cursor_r: int = 26, top_exclude: int = 156,
+                 cursor_r: int = 0, top_exclude: int = 156,
                  white_on: int = 210, count_dilate: int = 24,
-                 hist_gate: float = 0.0, hist_local_r: int = 35,
                  store_bgr: bool = False) -> None:
         self.period = int(period)
         self.ksize = int(ksize)
@@ -138,8 +136,6 @@ class DiscMatchDetector:
         self.top_exclude = int(top_exclude)
         self.white_on = int(white_on)
         self.count_dilate = int(count_dilate)
-        self.hist_gate = float(hist_gate)
-        self.hist_local_r = int(hist_local_r)
         self.store_bgr = bool(store_bgr)
 
         self._frames: Deque[np.ndarray] = deque(maxlen=self.period + 1)
@@ -150,8 +146,7 @@ class DiscMatchDetector:
         self.last_resp: Optional[np.ndarray] = None   # 调试/可视化用
         self.last_peaks: list = []                    # 本帧 Top-k [(x, y, score)]
         self.last_pc = 0.0
-        self.n_hist_use = 0                # 抹了鬼影的帧数（有 hist 且通过自洽校验）
-        self.n_hist_skip = 0               # 有 hist 但校验不过 → 放弃抹（退回不抹基线）
+        self.n_hist_use = 0                # 抹了鬼影的帧数（有 hist 就抹）
         self.n_hist_none = 0               # 这一帧根本没有 hist（盲区/上一周期丢帧）
 
     # ------------------------------------------------------------ 状态
@@ -164,7 +159,7 @@ class DiscMatchDetector:
         self.last_resp = None
         self.last_peaks = []
         self.last_pc = 0.0
-        self.n_hist_use = self.n_hist_skip = self.n_hist_none = 0
+        self.n_hist_use = self.n_hist_none = 0
 
     def set_cursor(self, xy: Optional[Tuple[float, float]]) -> None:
         """告诉检测器绿准心在盘内的位置（实机由 [05] 提供，比模板找快 6.8ms）。"""
@@ -231,13 +226,12 @@ class DiscMatchDetector:
         ghost = self._hist.get(self._n - self.period)
         if ghost is None:
             self.n_hist_none += 1
-        elif self._ghost_ok(resp, ghost):
-            self.n_hist_use += 1
-            cv2.circle(resp, (int(round(ghost[0])), int(round(ghost[1]))),
-                       self.blank_r, 0.0, -1)
         else:
-            self.n_hist_skip += 1
-            # 校验不过 → 不抹。抹错比不抹更差（实测 51.7% vs 37.4% 基线）
+            self.n_hist_use += 1
+            # `blank_r=0` = 不抹（"不抹鬼影"基线对照用）
+            if self.blank_r > 0:
+                cv2.circle(resp, (int(round(ghost[0])), int(round(ghost[1]))),
+                           self.blank_r, 0.0, -1)
 
         self.last_resp = resp
         self.last_peaks = self._peaks(resp)
@@ -308,6 +302,10 @@ class DiscMatchDetector:
         h, w = cur.shape[:2]
         bad = np.zeros((h, w), np.uint8)
         if self._cursor is not None:
+            # `cursor_r=0` = 完全不挖。实测挖 r=26 是有害的：鼠标本来就在追真身，
+            # 挖圆等于把真身那一块残差一起削掉（闭环 39.6%→45.9%，t>=2P 60.7%→73.3%）。
+            if self.cursor_r <= 0:
+                return bad > 0
             cx, cy = self._cursor
             cv2.circle(bad, (int(round(cx)), int(round(cy))),
                        self.cursor_r, 1, -1)
@@ -328,31 +326,6 @@ class DiscMatchDetector:
             return np.zeros(img.shape[:2], bool)
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41))
         return cv2.dilate(m.astype(np.uint8) * 255, k) > 127
-
-    def _ghost_ok(self, resp: np.ndarray, ghost: Tuple[float, float]) -> bool:
-        """自洽校验：`hist` 位置上到底有没有鬼影峰？
-
-        鬼影的定义就是「P 帧前真身所在的位置」，那里**必然**有一个峰。响应弱
-        说明 `hist` 自己错了（上一周期锁偏了），这时抹掉的就不是鬼影而是随心
-        所欲挖一个洞 —— 实测抹错比不抹更差。
-
-        取 `hist` 周围 `hist_local_r` 的**局部最大**，而不是单点：闭环误差本来
-        就有 ~21px 抖动，单点会掉到峰腰上，门限会把能抹的也拦掉。
-        """
-        if self.hist_gate <= 0.0:
-            return True                    # 关闭校验：老行为（有 hist 就抹）
-        h, w = resp.shape[:2]
-        gx, gy = int(round(ghost[0])), int(round(ghost[1]))
-        r = self.hist_local_r
-        x0, x1 = max(0, gx - r), min(w, gx + r + 1)
-        y0, y1 = max(0, gy - r), min(h, gy + r + 1)
-        if x1 <= x0 or y1 <= y0:
-            return False
-        local = float(resp[y0:y1, x0:x1].max())
-        gmax = float(resp.max())
-        if gmax <= 0.0:
-            return False
-        return local / gmax >= self.hist_gate
 
     def _peaks(self, resp: np.ndarray) -> list:
         work = resp.copy()

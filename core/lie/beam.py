@@ -1,15 +1,32 @@
-"""[04] 单真身波束滤波：防跳变双门限 + 丢帧 COAST 惯性滑行。
+"""[04] 单真身锁定：有观测就锁，丢帧 COAST 惯性滑行。
 
-为什么不是"多目标波束"
---------------------
-真身全局只有一个，诱饵随背景刚体运动、在石盘坐标里是死的，所以到这一层
-候选已经被 [03] 的分数压缩成"一条"。这里只负责三件事：
-  1. 已锁定时不轻易换轨（换轨要过 `jump_gate` 距离 + 高分双门限）；
-  2. 丢帧时按石盘速度惯性滑行，最多 `max_coast_sec`（0.35s）；
-  3. 输出 `TargetLock`，模式 `LOCK / COAST / LOST`。
+为什么不做「防跳变双门限」
+-----------------------
+曾经有 `jump_gate`（距离）+ `switch_score`（分数）两道门，思路是「已锁定时不
+轻易换轨」。但 `[03]` 的 score 是 0~100 量纲，新起的轨第一帧只有 4.4 分
+（速度 0 + 轨长 1/8），把 `switch_score` 从 70 一路降到 0 之后，这道门
+`d > jump_gate and score < switch_score` 永远不成立 —— 变成死代码。
+
+本轮又把 0/40/55/70 完整扫了一遍（1085 帧）：
+
+    配置      全段    盲区   P..2P   t>=2P   LOCK%
+    closed   45.9%   31.6%   35.9%   73.3%    82
+    ss0      47.0%   17.0%   55.9%   70.9%    82
+    ss40     47.3%   17.0%   56.4%   71.2%    80
+    ss55     47.6%   16.8%   57.7%   70.9%    77
+    ss70     46.0%   18.1%   55.3%   67.0%    70
+
+最好的一档（55）只值 **+0.6 点**，且 LOCK 率从 82% 掉到 77% —— 换轨被拦直接
+变成 COAST，实机更不稳。0.6 点在 548 帧样本上只有 6.5 帧，落在噪声里；而且
+40→55 升、55→70 又掉，不单调。判无正收益，整段删除，不再保留死参数。
+
+真身全局只有一个，诱饵随背景刚体运动、在石盘坐标里是死的，到这一层候选已经
+被 `[03]` 的分数压成「一条」。这里只负责两件事：
+  1. 有观测就锁；
+  2. 丢帧按石盘速度惯性滑行，最多 `max_coast_sec`（0.35s）。
+输出 `TargetLock`，模式 `LOCK / COAST / LOST`。
 """
 
-import math
 from typing import Optional
 
 from .schema import TargetLock, TrackState
@@ -17,16 +34,10 @@ from .stabilizer import Stabilizer
 
 
 class BeamFilter:
-    """[04] 单真身波束滤波：防跳变双门限 + 丢帧 COAST 惯性滑行。"""
+    """[04] 单真身锁定：有观测就锁，丢帧 COAST 惯性滑行。"""
 
-    def __init__(self, max_coast_sec: float = 0.35, jump_gate: float = 65.0,
-                 switch_score: float = 0.0) -> None:
+    def __init__(self, max_coast_sec: float = 0.35) -> None:
         self.max_coast_sec = max_coast_sec
-        self.jump_gate = jump_gate
-        # 换轨只要过 jump_gate 就放行。原先默认 70 分是硬门，但 [03] 的 score 是
-        # `分/95` 量纲，正常轨都在 60~95 之间抖动，70 分这条门在有候选时几乎必然
-        # 把真轨换轨拦死（--seed-oracle 消融里首锁 131px 掉到 30.7% 就是这个原因）。
-        self.switch_score = switch_score
         self.active_tid: Optional[int] = None
         self.qx = 0.0
         self.qy = 0.0
@@ -47,13 +58,6 @@ class BeamFilter:
         dt = 0.0 if self.last_t is None else max(0.0, t - self.last_t)
         self.last_t = t
 
-        # 双门限防跳变：已锁定时突然换轨且距离超 jump_gate，要更高分才允许
-        if (best is not None and best.miss == 0
-                and self.active_tid is not None and best.tid != self.active_tid):
-            d = math.hypot(best.qx - self.qx, best.qy - self.qy)
-            if d > self.jump_gate and best.score < self.switch_score:
-                best = None
-
         if best is not None and best.miss == 0:
             self.active_tid = best.tid
             self.qx, self.qy = best.qx, best.qy
@@ -71,8 +75,7 @@ class BeamFilter:
             return TargetLock(sx, sy, "COAST", 0.4)
 
         # COAST 也超时 -> 真丢。必须清 active_tid：不清的话真轨回来时
-        # `best.tid != active_tid` 会走 jump_gate 分支，而此刻 qx/qy 还停在
-        # 几秒前的旧位置，距离必然 > gate 且分数不够 → 永远重新锁不上。
+        # qx/qy 还停在几秒前的旧位置，`[03]` 给啥都对不上。
         self.active_tid = None
         self.vx = self.vy = 0.0
         return TargetLock(0.0, 0.0, "LOST", 0.0)

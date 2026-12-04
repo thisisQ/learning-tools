@@ -146,10 +146,8 @@ class _BypassRunner:
 
     kind = "bypass"
 
-    def __init__(self, base: dict, hist_gate: float) -> None:
-        kw = dict(base)
-        kw["hist_gate"] = hist_gate
-        self.det = DiscMatchDetector(**kw)
+    def __init__(self, base: dict) -> None:
+        self.det = DiscMatchDetector(**base)
         self.seed = None
         self.cfg = {}
 
@@ -178,15 +176,11 @@ class _FullRunner:
 
     kind = "full"
 
-    def __init__(self, base: dict, hist_gate: float, jump_gate: float,
-                 lo_seg: int, hi_seg: int) -> None:
-        kw = dict(base)
-        kw["hist_gate"] = hist_gate
-        self.det = DiscMatchDetector(**kw)
+    def __init__(self, base: dict, lo_seg: int, hi_seg: int) -> None:
+        self.det = DiscMatchDetector(**base)
         self.stage = _ReplayStage(lo_seg, hi_seg, None)
         self.pipe = LiePipeline(self.stage, self.det, DiscTracker2(),
-                                Stabilizer(),
-                                beam=BeamFilter(jump_gate=jump_gate))
+                                Stabilizer(), beam=BeamFilter())
 
     def reset(self, seed) -> None:
         self.pipe.reset()
@@ -200,118 +194,97 @@ class _FullRunner:
 
 def make_runner(cfg, base, lo_seg, hi_seg):
     b = dict(base)
-    if "cursor_r" in cfg:
-        b["cursor_r"] = cfg["cursor_r"]
+    for key in ("cursor_r", "blank_r"):
+        if key in cfg:
+            b[key] = cfg[key]
     if cfg["bypass"]:
-        return _BypassRunner(b, cfg["hist_gate"])
-    return _FullRunner(b, cfg["hist_gate"], cfg["jump_gate"],
-                       lo_seg, hi_seg)
+        return _BypassRunner(b)
+    return _FullRunner(b, lo_seg, hi_seg)
 
 
 def sweep_configs(kind: str):
     """一次解码跑完，多套配置并排。顺序 = 先摸底([01]) 再上闭环。
 
     `oracle`：该套配置的 `hist` 换成真值（天花板，只用于分锅）。
-    `cursor_r`：挖绿准心的半径，0 = 完全不挖（验它是不是在削真身）。
+    `cursor_r`：挖绿准心的半径，0 = 不挖（默认）。
+    `blank_r`：抹鬼影半径，0 = 不抹（量「闭环自引用值多少分」的对照）。
     """
     if kind == "diag":
-        # 四格：天花板/闭环 × 挖/不挖 cursor。用来把「[01] 实现损失」和
-        # 「闭环 hist 损失」彻底分开 —— 上一轮 73% vs 48.5% 一直没拆干净。
+        # 四格：天花板/闭环 × 挖/不挖 cursor。把「[01] 实现损失」和
+        # 「闭环 hist 损失」拆开。
         out = []
         for orc in (True, False):
             for cr in (26, 0):
                 out.append({
                     "name": "%s c%d" % ("oracle" if orc else "closed", cr),
-                    "bypass": True, "hist_gate": 0.0, "jump_gate": 0.0,
-                    "cursor_r": cr, "oracle": orc})
+                    "bypass": True, "cursor_r": cr, "oracle": orc})
         return out
     if kind == "diag2":
-        # 决定性四格：完全不抹 / 只抹固定 seed（不自我回灌）/ 闭环 / 闭环+[03][04]
-        # 三者的差决定「抹鬼影」和「自引用」各自到底值多少分。
+        # 决定性五格：完全不抹 / 只抹固定 seed（不自我回灌）/ 闭环 /
+        # 闭环+[03][04] / 天花板。五者的差决定「抹鬼影」「自引用」「[03][04]」
+        # 各自值多少分，是每次改 [01] 之后必须重跑的回归基线。
         return [
-            {"name": "noblank c0", "bypass": True, "hist_gate": 2.0,
-             "jump_gate": 0.0, "cursor_r": 0, "oracle": False},
-            {"name": "seedonly c0", "bypass": True, "hist_gate": 0.0,
-             "jump_gate": 0.0, "cursor_r": 0, "oracle": False,
-             "seed_hist": True},
-            {"name": "closed c0", "bypass": True, "hist_gate": 0.0,
-             "jump_gate": 0.0, "cursor_r": 0, "oracle": False},
-            {"name": "full jg0 c0", "bypass": False, "hist_gate": 0.0,
-             "jump_gate": 0.0, "cursor_r": 0, "oracle": False},
-            {"name": "oracle c0", "bypass": True, "hist_gate": 0.0,
-             "jump_gate": 0.0, "cursor_r": 0, "oracle": True},
+            {"name": "noblank c0", "bypass": True, "blank_r": 0,
+             "cursor_r": 0, "oracle": False},
+            {"name": "seedonly c0", "bypass": True, "blank_r": 110,
+             "cursor_r": 0, "oracle": False, "seed_hist": True},
+            {"name": "closed c0", "bypass": True, "blank_r": 110,
+             "cursor_r": 0, "oracle": False},
+            {"name": "full c0", "bypass": False, "cursor_r": 0, "oracle": False},
+            {"name": "oracle c0", "bypass": True,
+             "cursor_r": 0, "oracle": True},
         ]
+    # main：走不走 [03][04] × 挖不挖 cursor
     return [
-        # 纯 [01]：抹不抹的自洽门限扫描
-        {"name": "bypass g0", "bypass": True, "hist_gate": 0.0, "jump_gate": 0.0,
-         "oracle": False},
-        {"name": "bypass g.3", "bypass": True, "hist_gate": 0.3, "jump_gate": 0.0,
-         "oracle": False},
-        {"name": "bypass g.5", "bypass": True, "hist_gate": 0.5, "jump_gate": 0.0,
-         "oracle": False},
-        {"name": "bypass g.7", "bypass": True, "hist_gate": 0.7, "jump_gate": 0.0,
-         "oracle": False},
-        {"name": "bypass g1.0", "bypass": True, "hist_gate": 1.0, "jump_gate": 0.0,
-         "oracle": False},
-        # 完整栈：jump_gate 拆开看（65 老值 / 0 等于关掉）
-        {"name": "full jg65 g0", "bypass": False, "hist_gate": 0.0,
-         "jump_gate": 65.0, "oracle": False},
-        {"name": "full jg0 g0", "bypass": False, "hist_gate": 0.0,
-         "jump_gate": 0.0, "oracle": False},
-        {"name": "full jg0 g.5", "bypass": False, "hist_gate": 0.5,
-         "jump_gate": 0.0, "oracle": False},
+        {"name": "bypass c0", "bypass": True, "cursor_r": 0, "oracle": False},
+        {"name": "bypass c26", "bypass": True, "cursor_r": 26, "oracle": False},
+        {"name": "full c0", "bypass": False, "cursor_r": 0, "oracle": False},
+        {"name": "full c26", "bypass": False, "cursor_r": 26, "oracle": False},
     ]
 
 
 # ---------------------------------------------------------------- selftest
 def selftest() -> int:
-    """hist 自洽校验的几何：门限不能反、不能只查单点、hist 缺失要分开计数。"""
+    """删掉 hist_gate 之后的两条结构检查：计数器自洽、blank_r 开关真的生效。"""
     ok = True
 
     def show(tag, cond, msg):
         nonlocal ok
         ok &= bool(cond)
-        print("%-34s  %s" % (tag, "OK" if cond else "FAIL  " + msg))
+        print("%-40s  %s" % (tag, "OK" if cond else "FAIL  " + msg))
 
-    resp = np.zeros((500, 750), np.float32)
-    cv2.circle(resp, (300, 250), 40, 0.9, -1)      # 真身峰
-    cv2.circle(resp, (150, 120), 40, 0.30, -1)     # 弱背景峰
-
-    d = DiscMatchDetector(hist_gate=0.5)
-    # ① hist 正压在强峰上 → 必须抹
-    show("[1] hist 在强峰上 → 抹", d._ghost_ok(resp, (300.0, 250.0)), "应通过")
-    # ② hist 落在弱峰上（0.30/0.9=0.33 < 0.5）→ 不抹
-    show("[2] hist 在弱峰上 → 不抹", not d._ghost_ok(resp, (150.0, 120.0)),
-         "0.33 应低于 0.5")
-    # ③ hist 偏 65px（单点已是空地）仍能抹：证明查的是邻域最大而不是单点
-    show("[3] hist 偏 65px 仍抹", DiscMatchDetector(hist_gate=0.5)._ghost_ok(
-        resp, (365.0, 250.0)), "单点=0，邻域 r=35 应吃到 0.9")
-    # ④ hist 偏到空地上（0.0）→ 不抹
-    show("[4] hist 在空地 → 不抹", not d._ghost_ok(resp, (600.0, 400.0)), "应为 0")
-    # ⑤ gate=0 等于关掉校验（老行为）
-    show("[5] gate=0 → 一律抹", DiscMatchDetector(hist_gate=0.0)._ghost_ok(
-        resp, (600.0, 400.0)), "关校验就该无条件通过")
-    # ⑥ 三个计数器互斥，且总数 = 真正跑到响应图那一步的帧数
-    d2 = DiscMatchDetector(period=2, ksize=5, blank_r=40, hist_gate=0.5)
     rng = np.random.default_rng(0)
     tex = cv2.GaussianBlur((rng.random((70, 100)) * 255).astype(np.uint8),
                            (5, 5), 0)
 
-    def fr(k):                       # 同一张纹理缓慢平移：对齐 pc 必须接近 1
+    def fr(k):                       # 同一张纹理缓慢平移
         M = np.float32([[1, 0, 0.3 * k], [0, 1, 0.2 * k]])
         g = cv2.warpAffine(tex, M, (100, 70), flags=cv2.INTER_LINEAR)
         return cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
 
-    d2.observe_count(fr(0), 0.0, (50.0, 35.0))
-    n_reach = 0
-    for k in range(1, 40):
-        d2.detect(fr(k), k / 60.0)
-        d2.feed_lock((50.0, 35.0))
-        if d2.last_resp is not None:
-            n_reach += 1
-    tot = d2.n_hist_use + d2.n_hist_skip + d2.n_hist_none
-    show("[6] 三计数器总数 = 出图帧数", n_reach > 0 and tot == n_reach,
-         "reach %d / 计数 %d" % (n_reach, tot))
+    def run(blank_r):
+        d = DiscMatchDetector(period=2, ksize=5, blank_r=blank_r)
+        d.observe_count(fr(0), 0.0, (50.0, 35.0))
+        n_reach = 0
+        for k in range(1, 40):
+            d.detect(fr(k), k / 60.0)
+            d.feed_lock((50.0, 35.0))
+            if d.last_resp is not None:
+                n_reach += 1
+        return d, n_reach
+
+    d_on, n1 = run(40)
+    d_off, _n2 = run(0)
+    # ① 两个计数器互斥且覆盖所有出图帧
+    show("[1] use+none = 出图帧数",
+         n1 > 0 and d_on.n_hist_use + d_on.n_hist_none == n1, "reach %d" % n1)
+    # ② blank_r=0 必须真的不抹：响应图要和 r=40 不同，否则开关是假的
+    same = (d_on.last_resp is not None and d_off.last_resp is not None
+            and np.array_equal(d_on.last_resp, d_off.last_resp))
+    show("[2] blank_r=0 与 r=40 结果不同", not same, "两者相同=开关失效")
+    # ③ blank_r=0 只是不挖洞，不该改变「有 hist」的计数语义
+    show("[3] blank_r=0 仍记 n_hist_use", d_off.n_hist_use > 0,
+         "use=%d" % d_off.n_hist_use)
     print("\nselftest %s" % ("全过" if ok else "有 FAIL"))
     return 0 if ok else 1
 
@@ -325,21 +298,17 @@ def main() -> int:
     ap.add_argument("--hit", type=float, default=40.0)
     ap.add_argument("--blank-r", type=int, default=110)
     ap.add_argument("--gate", type=float, default=0.0, help="[03] 的 gate，0=默认")
-    ap.add_argument("--jump-gate", type=float, default=65.0,
-                    help="[04] 换轨门限。实测 switch_score=0 后这条门已失效，"
-                         "设 0 可确认它不再起作用")
-    ap.add_argument("--hist-gate", type=float, default=0.0,
-                    help="[01] 抹鬼影前的自洽校验门限，0=不校验（老行为）。"
-                         "建议 0.3 / 0.5 / 0.7 扫一遍")
     ap.add_argument("--bypass-tracker", action="store_true",
                     help="直接吃 [01] top-1，绕过 [03][04]")
     ap.add_argument("--sweep", nargs="?", const="main", default="",
                     choices=["main", "diag", "diag2"],
-                    help="一次解码跑多套配置：main=bypass×hist_gate + full×jump_gate；"
-                         "diag=天花板/闭环 × 挖/不挖 cursor 四格")
+                    help="一次解码跑多套配置：main=bypass/full × 挖/不挖 cursor；"
+                         "diag=天花板/闭环 × 挖/不挖 cursor 四格；"
+                         "diag2=不抹/seedonly/闭环/full/天花板五格（回归基线）")
     ap.add_argument("--bgr", action="store_true",
                     help="三通道残差（和探针严格同源，但要多 280MB 内存）")
-    ap.add_argument("--cursor-r", type=int, default=26)
+    ap.add_argument("--cursor-r", type=int, default=0,
+                    help="挖绿准心半径，默认 0=不挖（实测挖 26 反而削真身）")
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--oracle-hist", action="store_true",
                     help="hist 换成真值（分锅用：判 [01] 实现有没有 bug，不代表实机）")
@@ -387,10 +356,10 @@ def main() -> int:
     if a.sweep:
         cfgs = sweep_configs(a.sweep)
     else:
-        cfgs = [{"name": "%s hg%.1f jg%.0f" % (
-            "bypass" if a.bypass_tracker else "full", a.hist_gate, a.jump_gate),
-            "bypass": a.bypass_tracker, "hist_gate": a.hist_gate,
-            "jump_gate": a.jump_gate, "oracle": a.oracle_hist}]
+        cfgs = [{"name": "%s c%d" % ("bypass" if a.bypass_tracker else "full",
+                                    a.cursor_r),
+                 "bypass": a.bypass_tracker, "cursor_r": a.cursor_r,
+                 "oracle": a.oracle_hist}]
     if a.oracle_hist:
         for c in cfgs:
             c["oracle"] = True
@@ -410,9 +379,8 @@ def main() -> int:
     t_cost = []
     # DONE 分支会 det.reset() 把计数器清零，所以按帧累加增量而不是最后读
     use_tot = [0] * len(runners)
-    skip_tot = [0] * len(runners)
     none_tot = [0] * len(runners)
-    prev_cnt = [(0, 0, 0)] * len(runners)
+    prev_cnt = [(0, 0)] * len(runners)
     i = 0
     while True:
         ok, frame = cap.read()
@@ -434,19 +402,23 @@ def main() -> int:
                 r.det.feed_lock(truths.get(i))
         t_cost.append(time.perf_counter() - t1)
         for k, r in enumerate(runners):
-            now = (r.det.n_hist_use, r.det.n_hist_skip, r.det.n_hist_none)
+            now = (r.det.n_hist_use, r.det.n_hist_none)
             if now[0] >= prev_cnt[k][0]:       # 没被 reset 才累加
                 use_tot[k] += now[0] - prev_cnt[k][0]
-                skip_tot[k] += now[1] - prev_cnt[k][1]
-                none_tot[k] += now[2] - prev_cnt[k][2]
+                none_tot[k] += now[1] - prev_cnt[k][1]
             prev_cnt[k] = now
 
         if lo_seg <= i <= hi_seg:
             g = truths.get(i)
             # [01] 原始 top-1 只用第一条 bypass 配置的检测器取（同源就够）
             pk = getattr(runners[0].det, "last_peaks", None)
-            if g is not None and pk:
-                d1.append((i, math.hypot(pk[0][0] - g[0], pk[0][1] - g[1])))
+            if g is not None:
+                # 出峰了吗？必须单独记：`[01]` 没峰时这一帧根本没给 [03] 任何东西，
+                # 只统计"有峰帧"的命中率会虚高（盲区 67.2% vs 折算全段 31.6% 就是这个差）。
+                if pk:
+                    d1.append((i, math.hypot(pk[0][0] - g[0], pk[0][1] - g[1]), True))
+                else:
+                    d1.append((i, 999.0, False))
             for k, r in enumerate(runners):
                 lock = locks[k]
                 if g is None:
@@ -486,24 +458,27 @@ def main() -> int:
                       "%.0f" % lockp))
 
     if d1:
-        print("\n=== [01] 原始 top-1（绕过 [03][04]，与第一套配置同源）===")
-        for nm, fn in segs:
-            sub = [e for (k, e) in d1 if fn(k)]
-            if sub:
-                v = np.array(sub)
-                print("  %-10s %6d %7.1f%%   err p50 %5.1f  p90 %6.1f"
-                      % (nm, len(v), 100.0 * (v <= a.hit).mean(),
-                         float(np.median(v)), pct(v, 90)))
-        v = np.array([e for (_k, e) in d1])
-        print("  %-10s %6d %7.1f%%   err p50 %5.1f  p90 %6.1f"
-              % ("全段", len(v), 100.0 * (v <= a.hit).mean(),
-                 float(np.median(v)), pct(v, 90)))
+        # 两列必须分开看：`有峰命中` 是条件概率（[01] 给了候选时挑对的比例），
+        # `折算` 是 有峰命中 × 出峰率 —— 后者才是 [01] 对这一帧的真实贡献。
+        print("\n=== [01] 原始 top-1（条件命中 + 出峰率，与第一套配置同源）===")
+        print("  %-10s %6s %8s %8s %7s"
+              % ("段", "帧数", "出峰率", "有峰命中", "折算"))
+        for nm, fn in list(segs) + [("全段", lambda k: True)]:
+            sub = [(e, had) for (k, e, had) in d1 if fn(k)]
+            if not sub:
+                continue
+            v = np.array([e for e, _ in sub])
+            had = np.array([h for _, h in sub])
+            cond = v[had] if had.any() else np.array([999.0])
+            print("  %-10s %6d %7.1f%% %7.1f%% %6.1f%%"
+                  % (nm, len(v), 100.0 * had.mean(),
+                     100.0 * (cond <= a.hit).mean(),
+                     100.0 * (v <= a.hit).mean()))
 
     print("\n=== [01] 抹鬼影计数（按帧累加，避开 DONE 复位）===")
-    print("  %-14s %8s %8s %8s" % ("配置", "抹了", "校验拦", "无hist"))
+    print("  %-14s %8s %8s" % ("配置", "抹了", "无hist"))
     for k, r in enumerate(runners):
-        print("  %-14s %8d %8d %8d"
-              % (r.name, use_tot[k], skip_tot[k], none_tot[k]))
+        print("  %-14s %8d %8d" % (r.name, use_tot[k], none_tot[k]))
 
     tc = np.array(t_cost)
     print("\n=== 性能（%d 套配置合计/帧）===\n  单帧 p50 %.1fms  p90 %.1fms"
