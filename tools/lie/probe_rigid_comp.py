@@ -107,6 +107,103 @@ def apply_M(M, p):
             float(M[1, 0]) * p[0] + float(M[1, 1]) * p[1] + float(M[1, 2]))
 
 
+# ---------------------------------------------------------------- 场漂移
+class RespFieldDrift:
+    """估计 resp 热点场自身的全局平移 (prev -> curr)。
+
+    两个处理：
+    1. **裁掉 60px 边框**：`den < min_valid_ratio` 的位置 resp 是 0.0，整图减均值
+       会在内部留一圈锐利的静止负台阶，把相关峰往 (0,0) 拉。实测口径：本探针的
+       合成数据上没复现出失效（不裁边也读回 7/3），但裁边零成本，照裁。
+    2. **减均值 + 汉宁窗**：resp 有大的 DC 分量，不加窗的话裁切边沿的周期延拓
+       会把相关峰拉偏。
+    """
+
+    def __init__(self, border: int = 60, min_fresp: float = 0.20) -> None:
+        self.border = border
+        self.min_fresp = min_fresp
+        self._prev: np.ndarray | None = None
+        self._hann: np.ndarray | None = None
+
+    def reset(self) -> None:
+        self._prev = None
+
+    def step(self, resp: np.ndarray, dt: float):
+        """-> (fx, fy, fresp, field_v, ok)。(fx,fy) 是 prev -> curr 的场位移。"""
+        b = self.border
+        roi = resp[b:resp.shape[0] - b, b:resp.shape[1] - b].astype(np.float32)
+        cur = roi - float(roi.mean())
+        if self._hann is None or self._hann.shape != cur.shape:
+            self._hann = cv2.createHanningWindow((cur.shape[1], cur.shape[0]),
+                                                 cv2.CV_32F)
+        cur = cur * self._hann
+        if self._prev is None:
+            self._prev = cur
+            return 0.0, 0.0, 0.0, 0.0, False
+        (fx, fy), fresp = cv2.phaseCorrelate(self._prev, cur)
+        self._prev = cur
+        ok = fresp >= self.min_fresp and dt > 1e-6
+        field_v = math.hypot(fx, fy) / dt if ok else 0.0
+        return float(fx), float(fy), float(fresp), float(field_v), ok
+
+
+# ---------------------------------------------------------------- 残差统计
+class _ResidStat:
+    """按"预测位置最近邻"配对，出单帧残差速度 + 0.2s 窗口矢量合成速度。
+
+    `pred` 是对**上一帧候选**做出的预测（刚体 M 或场漂移各一套），
+    这样同一份 peaks 能分别用两种运动模型量，结果可直接对照。
+    """
+
+    def __init__(self, win: int = WIN, gate: float = CHAIN_GATE) -> None:
+        self.win = win
+        self.gate = gate
+        self.chains = []
+        self.single = {"near": [], "far": []}
+        self.window = {"near": [], "far": []}
+
+    def feed(self, peaks, pred, truth, dt) -> None:
+        if not pred or dt <= 1e-6:
+            return
+        for px, py, _sc in peaks:
+            ds = [math.hypot(px - qx, py - qy) for qx, qy in pred]
+            j = int(np.argmin(ds))
+            if ds[j] > self.gate:
+                continue
+            v = (px - pred[j][0], py - pred[j][1])
+            near = math.hypot(px - truth[0], py - truth[1]) <= NEAR_PX
+            k = "near" if near else "far"
+            self.single[k].append(math.hypot(v[0], v[1]) / dt)
+
+            hit = None
+            for ch in self.chains:
+                if math.hypot(px - ch["last"][0], py - ch["last"][1]) <= self.gate:
+                    hit = ch
+                    break
+            if hit is None:
+                hit = {"last": (px, py),
+                       "vecs": collections.deque(maxlen=self.win)}
+                self.chains.append(hit)
+            hit["last"] = (px, py)
+            hit["vecs"].append(v)
+            if len(hit["vecs"]) == self.win:
+                vx = sum(a for a, _ in hit["vecs"]) / (self.win * dt)
+                vy = sum(b for _, b in hit["vecs"]) / (self.win * dt)
+                self.window[k].append(math.hypot(vx, vy))
+
+        if len(self.chains) > 40:
+            self.chains = [c for c in self.chains if len(c["vecs"]) >= self.win // 2][-30:]
+
+
+def _stat_line(arr) -> str:
+    if not arr:
+        return "无样本"
+    v = np.array(arr)
+    return ("n=%5d  p10 %5.0f  p50 %5.0f  p90 %5.0f px/s"
+            % (len(v), np.percentile(v, 10), np.median(v), np.percentile(v, 90)))
+
+
+
 # ---------------------------------------------------------------- selftest
 def _rigid_warp(img, deg, tx=0.0, ty=0.0):
     h, w = img.shape[:2]
@@ -165,6 +262,23 @@ def selftest() -> int:
     print("[4] 缩放1.06 假解    返回 %s（期望 None）                  → %s"
           % ("None" if Mb is None else "M(!)", "OK" if c4 else "FAIL"))
     ok_all &= c4
+
+    # ⑤ 场漂移：resp 四周有一圈 0（den<min_valid），必须先裁边才能测出来
+    r0 = np.zeros((300, 400), np.float32)
+    cv2.circle(r0, (200, 150), 34, 1.0, -1)
+    r0 = cv2.GaussianBlur(r0, (31, 31), 0)
+    r0[:60, :] = r0[-60:, :] = 0
+    r0[:, :60] = r0[:, -60:] = 0
+    r1 = np.zeros_like(r0)
+    sh = np.float32([[1, 0, 7], [0, 1, 3]])
+    r1 = cv2.warpAffine(r0, sh, (400, 300))
+    d5 = RespFieldDrift(border=60)
+    d5.step(r0, dt)
+    fx, fy, fr, fv, ok5 = d5.step(r1, dt)
+    c5 = ok5 and abs(fx - 7.0) < 1.5 and abs(fy - 3.0) < 1.5
+    print("[5] 场漂移(裁边)     fx=%.1f fy=%.1f fresp=%.2f（期望 7/3）  → %s"
+          % (fx, fy, fr, "OK" if c5 else "FAIL"))
+    ok_all &= c5
 
     print("\nselftest %s" % ("全过" if ok_all else "有 FAIL"))
     return 0 if ok_all else 1
@@ -244,15 +358,15 @@ def main() -> int:
 
     buf = collections.deque(maxlen=P + 1)
     d_degs, scales, inls = [], [], []
-    n_gate = n_nom = 0
-    rsp_near, rsp_far = [], []          # 相邻帧残差速度
-    win_near, win_far = [], []          # 0.2s 窗口矢量合成速度
+    fvs, fresps = [], []
+    n_gate = 0
+    stat_m = _ResidStat()        # 对照：扣岩石平移（刚体 M）
+    stat_f = _ResidStat()        # 实验：扣 resp 热点场自身漂移
+    drift = RespFieldDrift(border=max(60, a.ksize // 2 + 5))
     t_cost = []
     why = {}
-    prev_pk = []                        # 上一帧候选（盘内坐标）
-
-    # 轻量续链：只记位置和最近 WIN 个残差矢量，不做速度模型
-    chains = []                         # [{last, vecs, near}]
+    prev_pk = []                 # 上一帧候选（盘内坐标）
+    prev_idx = None
 
     for i in range(lo, hi_seg + 1):
         ok, f = cap.read()
@@ -308,50 +422,32 @@ def main() -> int:
         peaks = extract_topk_peaks(resp, max(6, 1), a.nms)
         t_cost.append(time.perf_counter() - t0)
 
-        if M is not None and prev_pk:
-            dt = max(1e-4, t - tt(i - 1))
-            pred = [apply_M(M, p) for p in prev_pk]
-            for px, py, _sc in peaks:
-                ds = [math.hypot(px - qx, py - qy) for qx, qy in pred]
-                j = int(np.argmin(ds))
-                if ds[j] > CHAIN_GATE:
-                    continue
-                qx, qy = pred[j]
-                spd = math.hypot(px - qx, py - qy) / dt
-                # 真身侧：这一帧的峰本身离真值够近才算（避免把背景峰算进近端）
-                near = math.hypot(px - truth[0], py - truth[1]) <= NEAR_PX
-                (rsp_near if near else rsp_far).append(spd)
+        # ---- 残差速度：同一份 peaks 分别用「岩石平移」和「场漂移」两种模型量
+        consecutive = prev_idx == i - 1
+        dt = max(1e-4, t - tt(prev_idx)) if (consecutive and prev_idx is not None) else 0.0
+        if consecutive and prev_pk and dt > 0:
+            pred_m = [apply_M(M, p) for p in prev_pk] if M is not None else []
+            stat_m.feed(peaks, pred_m, truth, dt)
 
-                # 续链 + 窗口矢量合成
-                hit = None
-                for ch in chains:
-                    if math.hypot(px - ch["last"][0], py - ch["last"][1]) <= CHAIN_GATE:
-                        hit = ch
-                        break
-                if hit is None:
-                    hit = {"last": (px, py), "vecs": collections.deque(maxlen=WIN),
-                           "near": near}
-                    chains.append(hit)
-                hit["last"] = (px, py)
-                hit["near"] = near
-                hit["vecs"].append((px - qx, py - qy))
-                if len(hit["vecs"]) == WIN:
-                    vx = sum(v[0] for v in hit["vecs"]) / (WIN * dt)
-                    vy = sum(v[1] for v in hit["vecs"]) / (WIN * dt)
-                    (win_near if near else win_far).append(math.hypot(vx, vy))
-            if len(chains) > 40:                      # 清掉断链
-                chains = [c for c in chains if len(c["vecs"]) >= WIN // 2][-30:]
+        fx, fy, fr, fv, dok = drift.step(resp, dt)
+        fresps.append(fr)
+        if dok:
+            fvs.append(fv)
+            if consecutive and prev_pk:
+                stat_f.feed(peaks, [(p[0] + fx, p[1] + fy) for p in prev_pk], truth, dt)
 
         prev_pk = [(float(px), float(py)) for px, py, _ in peaks]
+        prev_idx = i
     cap.release()
 
     # ---------------------------------------------------------------- 输出
+    n_pair = len(stat_m.single["near"]) + len(stat_m.single["far"])
     print("\n=== 真值 ===")
     print("  %s" % why)
-    print("  候选匹配 %d 对  刚体被门限挡掉 %d 帧"
-          % (len(rsp_near) + len(rsp_far), n_gate))
+    print("  候选匹配 %d 对  刚体被门限挡掉 %d 帧  场漂移可用 %.1f%%"
+          % (n_pair, n_gate, 100.0 * len(fvs) / max(1, len(fresps))))
     if t_cost:
-        print("  单帧耗时 p50 %.1fms p90 %.1fms（含 [01] 全流程 + 刚体估计）"
+        print("  单帧耗时 p50 %.1fms p90 %.1fms（含 [01] 全流程 + 刚体估计 + 场漂移）"
               % (1000 * float(np.median(t_cost)), 1000 * float(np.percentile(t_cost, 90))))
     if not d_degs:
         print("\n刚体全部被门限挡掉，后面没有可比的量")
@@ -368,48 +464,48 @@ def main() -> int:
           % (np.percentile(sc, 10), np.median(sc), np.percentile(sc, 90)))
     print("  inlier   p10 %.2f  p50 %.2f" % (np.percentile(il, 10), np.median(il)))
     rot_ok = 0.6 * theory <= float(np.median(d)) <= 1.6 * theory
-    scale_ok = abs(float(np.median(sc)) - 1.0) <= 0.005
-    print("  → 旋转场 %s（|d_deg| p50 落在 0.6~1.6×理论）／纯刚体 %s"
-          % ("成立" if rot_ok else "不成立", "成立" if scale_ok else "可疑"))
+    print("  → 旋转场 %s（|d_deg| p50 落在 0.6~1.6×理论）"
+          % ("成立" if rot_ok else "不成立，背景是纯平移"))
 
-    print("\n=== ② 刚体补偿后的相邻帧残差速度（对比平移模型 151 / 141）===")
-    for tag, arr in (("真值附近 ≤40px", rsp_near), ("背景候选 >40px", rsp_far)):
-        if arr:
-            v = np.array(arr)
-            print("  %-14s n=%5d  p10 %5.0f  p50 %5.0f  p90 %5.0f px/s   >80 占 %.0f%%"
-                  % (tag, len(v), np.percentile(v, 10), np.median(v),
-                     np.percentile(v, 90), 100.0 * (v > 80).mean()))
-        else:
-            print("  %-14s 无样本" % tag)
+    if fresps:
+        fr = np.array(fresps)
+        print("\n=== ② resp 热点场自身的漂移（用户点出的那一步）===")
+        print("  fresp    p10 %.2f  p50 %.2f  p90 %.2f（门限 %.2f）"
+              % (np.percentile(fr, 10), np.median(fr), np.percentile(fr, 90), 0.20))
+        if fvs:
+            print("  field_v  %s" % _stat_line(fvs))
 
-    print("\n=== ③ 0.2s 窗口矢量合成速度（抖动会被平均掉，只有真运动留下）===")
-    for tag, arr in (("真值附近 ≤40px", win_near), ("背景候选 >40px", win_far)):
-        if arr:
-            v = np.array(arr)
-            print("  %-14s n=%5d  p10 %5.0f  p50 %5.0f  p90 %5.0f px/s"
-                  % (tag, len(v), np.percentile(v, 10), np.median(v),
-                     np.percentile(v, 90)))
-        else:
-            print("  %-14s 无样本" % tag)
+    print("\n=== ③ 单帧残差速度：扣岩石平移(M) vs 扣场漂移(F) ===")
+    for tag, st in (("M 岩石平移", stat_m), ("F 场漂移", stat_f)):
+        print("  [%s] 近真值 %s" % (tag, _stat_line(st.single["near"])))
+        print("  [%s] 背景   %s" % (tag, _stat_line(st.single["far"])))
+
+    print("\n=== ④ 0.2s 窗口矢量合成速度（抖动被平均掉，只剩相干运动）===")
+    for tag, st in (("M 岩石平移", stat_m), ("F 场漂移", stat_f)):
+        print("  [%s] 近真值 %s" % (tag, _stat_line(st.window["near"])))
+        print("  [%s] 背景   %s" % (tag, _stat_line(st.window["far"])))
 
     # ---------------------------------------------------------------- 判决
     print("\n=== 判决 ===")
-    near50 = float(np.median(win_near)) if win_near else 0.0
-    far50 = float(np.median(win_far)) if win_far else 999.0
-    ratio = near50 / max(1e-6, far50)
-    print("  近端 %.0f vs 背景 %.0f px/s，分离比 %.2f" % (near50, far50, ratio))
-    if not rot_ok:
-        print("  → 背景**不是**纯旋转场（|d_deg| 偏离理论）。平移模型未必错，"
-              "先别改 [02b]，需要重新找运动模型。")
-    elif near50 >= 90.0 and far50 <= 40.0:
-        print("  → 实锤：刚体补偿后真身/背景彻底分开。改 [02b] 为刚体 + [03] score "
-              "换成残差速度，判真就有地基了。")
-    elif ratio >= 2.0:
-        print("  → 拉开了但没到家：近端 %.0f / 背景 %.0f。方向对，阈值和窗口还要调，"
-              "可以进 [02b] 改造。" % (near50, far50))
+    def _med(a, dflt=0.0):
+        return float(np.median(a)) if a else dflt
+    m_n, m_f = _med(stat_m.window["near"]), _med(stat_m.window["far"], 999.0)
+    f_n, f_f = _med(stat_f.window["near"]), _med(stat_f.window["far"], 999.0)
+    r_m = m_n / max(1e-6, m_f)
+    r_f = f_n / max(1e-6, f_f)
+    print("  扣岩石平移：近 %.0f / 背景 %.0f → 分离比 %.2f（上一轮基线）" % (m_n, m_f, r_m))
+    print("  扣场  漂移：近 %.0f / 背景 %.0f → 分离比 %.2f（本轮实验）" % (f_n, f_f, r_f))
+    if f_n >= 90.0 and f_f <= 40.0:
+        print("  → 成：扣掉热点场自身漂移后真身/背景彻底分开。"
+              "方向定为「[02b] 扣场漂移」，再改 [03] score，判真就有地基。")
+    elif r_f >= 2.5 and r_f > 1.25 * r_m:
+        print("  → 半成：场漂移明显优于岩石平移（%.2f vs %.2f），但没到家。"
+              "可以顺着这条路收阈值，但要先想清楚背景那 %.0fpx/s 剩的是什么。"
+              % (r_f, r_m, f_f))
     else:
-        print("  → 没拉开：刚体模型也救不了，原因是峰位抖动（噪声地板与信号同量级）。"
-              "「靠运动判真」这条线到此为止，别再投时间。")
+        print("  → 不成：扣场漂移没带来实质分离（%.2f vs %.2f）。"
+              "真身信息不在「候选点的位移」里，「靠运动判真」这条线到此为止。"
+              % (r_f, r_m))
     return 0
 
 
