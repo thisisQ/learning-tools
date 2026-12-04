@@ -586,7 +586,7 @@ def selftest() -> int:
     stage = _BenchStage()
     stage.bbox = (0, 0, ARENA_W, ARENA_H)
     stub = _Stub()
-    servo = MouseServo(stub, alpha=0.45, max_step=40, origin=(0, 0))
+    servo = MouseServo(stub, max_step=40, origin=(0, 0))
     truth = _PathTruth("circle", drop=0.0, seed=1)
     pipe = LiePipeline(stage, TruthDetector(truth), DiscTracker2(),
                        Stabilizer(), beam=BeamFilter(), servo=servo)
@@ -628,7 +628,8 @@ def main(argv=None) -> int:
     ap.add_argument("--decoy", action="store_true", help="插慢速假候选")
     ap.add_argument("--decoy-at", type=float, default=5.0)
     ap.add_argument("--jitter", type=float, default=0.0, help="真值抖动 sigma(px)")
-    ap.add_argument("--alpha", type=float, default=0.45)
+    ap.add_argument("--alpha", type=float, default=1.0,
+                    help="控鼠平滑系数（1.0=直追准心，实测 0.45 会白送 4 个点）")
     ap.add_argument("--max-step", type=int, default=40)
     ap.add_argument("--tol", type=float, default=15.0)
     ap.add_argument("--click-xy", default=None,
