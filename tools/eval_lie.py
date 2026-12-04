@@ -61,9 +61,14 @@ def main():
             cf = boxes.conf.cpu().numpy()
             k = int(np.argmax(cf))
             x0, y0, x1, y1 = xyxy[k]
+            # 全部候选（不只 argmax）：真值点检要用它算"最近框"，
+            # 否则假诱饵分数稍高一点就被误判成"没框到"
+            allb = [(float((b[0] + b[2]) / 2), float((b[1] + b[3]) / 2),
+                     float(b[2] - b[0]), float(b[3] - b[1]), float(c)) 
+                    for b, c in zip(xyxy, cf)]
             rec.append(dict(f=i, n=n, conf=float(cf[k]),
                             cx=float((x0 + x1) / 2), cy=float((y0 + y1) / 2),
-                            w=float(x1 - x0), h=float(y1 - y0)))
+                            w=float(x1 - x0), h=float(y1 - y0), all=allb))
             if len(vis) < a.vis:
                 vis.append((i, img.copy(), xyxy, cf))
         else:
@@ -81,7 +86,8 @@ def main():
     print("    置信度：p10 %.2f  p50 %.2f  p90 %.2f" %
           (np.percentile(cfs, 10), np.median(cfs), np.percentile(cfs, 90)))
 
-    print("\n[2] 已知真值点检")
+    print("\n[2] 已知真值点检（argmax 是「最自信」，不等于真目标）")
+    n_in = 0
     for tf, (tx, ty) in TRUTH.items():
         cand = [r for r in hit if abs(r["f"] - tf) <= a.step]
         if not cand:
@@ -89,8 +95,19 @@ def main():
             continue
         c = min(cand, key=lambda r: abs(r["f"] - tf))
         err = np.hypot(c["cx"] - tx, c["cy"] - ty)
-        print("    F%-4d 检出(%d,%d) 真值(%d,%d) 误差 %.1fpx  conf %.2f  框 %.0fx%.0f"
-              % (c["f"], c["cx"], c["cy"], tx, ty, err, c["conf"], c["w"], c["h"]))
+        # 最近的候选框：决定"第一关有没有漏"，与置信度无关
+        near = min(c["all"], key=lambda b: np.hypot(b[0] - tx, b[1] - ty))
+        e_near = np.hypot(near[0] - tx, near[1] - ty)
+        # 真值点是否落在任一框内（检测意义上算命中）
+        inside = [b for b in c["all"]
+                  if abs(tx - b[0]) <= b[2] / 2 and abs(ty - b[1]) <= b[3] / 2]
+        n_in += 1 if inside else 0
+        print("    F%-4d 真值(%3d,%3d)  argmax(%3.0f,%3.0f) 误差 %5.1fpx conf %.2f"
+              % (c["f"], tx, ty, c["cx"], c["cy"], err, c["conf"]))
+        print("          最近候选(%3.0f,%3.0f) 误差 %5.1fpx conf %.2f  %d 个框  %s"
+              % (near[0], near[1], e_near, near[4], c["n"],
+                 ("真值落在 %d 个框内" % len(inside)) if inside else "真值不在任何框内"))
+    print("    => 真值点被任一框覆盖：%d/%d" % (n_in, len(TRUTH)))
 
     # 框尺寸
     ws = [r["w"] for r in hit]
