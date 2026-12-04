@@ -81,11 +81,20 @@ def find_arena_bbox(frame_bgr, target_w: int = ARENA_W,
 
     尺寸窗 `600~900 x 400~600` 是为了滤掉浏览器深色地址栏 / 滚动条 / 标签条
     这类细长暗块（它们宽或高必然出窗）。面积 `>200k` 再挡一层碎块。
+
+    **必须夹边界**：`close(15,15)` 会把石盘上方标题栏那行黑字（"谎言探测仪"）
+    和石盘桥接成一个连通域，bbox 往上虚胖 21px（实测 297 vs 真值 318）。
+
+    夹边用**行纹理方差**而不是暗像素占比：标题栏是纯色平条（std≈0），石盘是
+    岩石纹理（std 40+），倒计时白光也拉高方差 —— 这个判据跟画面内容无关，
+    而"暗像素占比"会被白光/亮场打穿（实测把 500 高夹成 474）。取包含中心的
+    那一段连续高方差行就是石盘。
     """
     if frame_bgr is None or frame_bgr.size == 0:
         return None
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-    mask = (gray < 140).astype(np.uint8) * 255
+    dark = (gray < 140)
+    mask = (dark.astype(np.uint8) * 255)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     n, _, stats, _ = cv2.connectedComponentsWithStats(mask)
@@ -96,7 +105,55 @@ def find_arena_bbox(frame_bgr, target_w: int = ARENA_W,
             err = abs(w - target_w) + abs(h - target_h)
             if err < best_err:
                 best, best_err = (int(x), int(y), int(w), int(h)), err
-    return best
+    if best is None:
+        return None
+
+    x, y, w, h = best
+    tex = gray[y:y + h, x:x + w].std(axis=1) > 15.0
+    cy = h // 2
+    if not tex[cy]:
+        return best
+    top, bot = cy, cy
+    while top - 1 >= 0 and tex[top - 1]:
+        top -= 1
+    while bot + 1 < h and tex[bot + 1]:
+        bot += 1
+    if bot - top + 1 < 50:
+        return best
+    return (x, y + top, w, bot - top + 1)
+
+
+class _Grabber:
+    """抓客户区帧。优先窗口 BitBlt，退回整屏裁客户区。
+
+    浏览器是 GPU 合成，`BitBlt(hwnd)` 在 QQ 浏览器上抓出来**整帧 255**（实测
+    mean=255.0 / min=max=255）；同一时刻 `BitBlt(屏幕DC, 客户区)` 完全正常。
+    所以先试窗口，发现整帧方差 < 2（纯色）就自动降级到整屏抓取 —— 后者要求
+    窗口没被别的窗口盖住，降级时会打一行提示。
+    """
+
+    def __init__(self, hwnd: int, rect) -> None:
+        self.hwnd = int(hwnd)
+        self.rect = tuple(int(v) for v in rect)
+        self.cap = ScreenCapture(self.hwnd)
+        self.mode = "win"
+
+    def grab(self):
+        f = self.cap.grab()
+        if f is not None and f.size and float(cv2.cvtColor(
+                f, cv2.COLOR_BGR2GRAY).std()) >= 2.0:
+            return f
+        if self.mode == "win":
+            self.cap.close()
+            ox, oy, w, h = self.rect
+            self.cap = ScreenCapture(0, crop=(ox, oy, w, h))
+            self.mode = "screen"
+            print("  [抓屏] 窗口 BitBlt 是纯色（浏览器 GPU 合成），"
+                  "降级整屏裁客户区（别让别的窗口盖住它）")
+        return self.cap.grab()
+
+    def close(self) -> None:
+        self.cap.close()
 
 
 def target_at(t: float, mode: str = "lissajous",
@@ -236,21 +293,25 @@ def run(a) -> int:
     ox, oy, cw, ch = rect
     print("窗口 %r 客户区 %dx%d @ (%d,%d)" % (win.title_of(hw), cw, ch, ox, oy))
 
-    cap = ScreenCapture(hw)
-    frame = cap.grab()
+    grab = _Grabber(hw, rect)
+    frame = grab.grab()
     if frame is None or frame.size == 0:
         print("抓屏失败（窗口最小化 / 被独占）")
         return 1
-    bb = find_arena_bbox(frame)
+    bb = (tuple(a.arena) + (ARENA_W, ARENA_H)) if a.arena else find_arena_bbox(frame)
     if bb is None:
         print("没找到 750x500 暗区：`--arena x,y` 手动指定，或确认页面已渲染石盘")
         if a.dump:
-            cv2.imwrite(a.dump, frame)
+            cv2.imencode(".png", frame)[1].tofile(a.dump)
             print("已把整帧存到 %s" % a.dump)
         return 1
     ax, ay, aw, ah = bb
-    print("石盘 bbox = (%d,%d,%d,%d)  尺寸误差 %+d x %+d"
-          % (ax, ay, aw, ah, aw - ARENA_W, ah - ARENA_H))
+    print("石盘 bbox = (%d,%d,%d,%d)%s  尺寸误差 %+d x %+d"
+          % (ax, ay, aw, ah, "（--arena 指定）" if a.arena else "",
+             aw - ARENA_W, ah - ARENA_H))
+    if abs(aw - ARENA_W) > 8 or abs(ah - ARENA_H) > 8:
+        print("  警告：尺寸偏离 750x500 超过 8px，浏览器可能不是 100% 缩放；"
+              "可 Ctrl+0 复位，或用 --arena x,y 手动指定左上角")
 
     # ---- 驱动
     if a.send:
@@ -299,6 +360,7 @@ def run(a) -> int:
     period = 1.0 / max(1.0, a.fps)
     nxt = t0
     n_frame = 0
+    n_bad_bb = 0
 
     try:
         while True:
@@ -310,12 +372,18 @@ def run(a) -> int:
             if t > a.sec or esc_pressed():
                 break
 
-            frame = cap.grab()
+            frame = grab.grab()
             if frame is None:
                 continue
-            bb = find_arena_bbox(frame) if n_frame % 10 == 0 else None
-            if bb is not None:
-                ax, ay, aw, ah = bb
+            # 每 10 帧重定位一次；只有尺寸像 750x500 才采纳，否则沿用上一次
+            # （倒计时白光闪一下会让纹理方差判据短暂失效，不能跟着它漂）
+            if n_frame % 10 == 0 and not a.arena:
+                nb = find_arena_bbox(frame)
+                if nb is not None and abs(nb[2] - ARENA_W) <= 8 \
+                        and abs(nb[3] - ARENA_H) <= 8:
+                    ax, ay, aw, ah = nb
+                elif nb is not None:
+                    n_bad_bb += 1
             stage.bbox = (ax, ay, aw, ah)
             lock = pipe.tick(frame, t)
             n_frame += 1
@@ -376,7 +444,7 @@ def run(a) -> int:
                 if okx and oky:
                     driver.agree += 1
     finally:
-        cap.close()
+        grab.close()
         if a.send:
             try:
                 driver.close()
@@ -384,6 +452,8 @@ def run(a) -> int:
                 pass
 
     dt_all = time.perf_counter() - t0
+    if n_bad_bb:
+        print("（重定位有 %d 次尺寸不合格被丢弃，沿用上一次 bbox）" % n_bad_bb)
     return _report(a, servo, tracker, driver, truth, errs, coast_jumps,
                    lock_jumps, modes, states, n_tracks, conv_at, dt_all, bb)
 
@@ -548,6 +618,7 @@ def main(argv=None) -> int:
     ap.add_argument("--send", action="store_true", help="真的接管鼠标")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--keyword", default=DEFAULT_KEYWORD)
+    ap.add_argument("--arena", default="", help="盘内左上角（帧内坐标）x,y，跳过自动定位")
     ap.add_argument("--asset-dir", default=DEFAULT_ASSET_DIR)
     ap.add_argument("--sec", type=float, default=12.0)
     ap.add_argument("--fps", type=float, default=60.0)
@@ -575,6 +646,14 @@ def main(argv=None) -> int:
                 raise ValueError
         except ValueError:
             print("--click-xy 要写成 x,y")
+            return 1
+    if a.arena:
+        try:
+            a.arena = tuple(int(v) for v in a.arena.split(","))
+            if len(a.arena) != 2:
+                raise ValueError
+        except ValueError:
+            print("--arena 要写成 x,y")
             return 1
     if a.send and a.dry:
         print("--send 与 --dry 互斥")
