@@ -52,6 +52,7 @@ import numpy as np
 from .schema import Cand
 
 DEFAULT_BOX = 131.0     # 真机白光 bbox 实测 126x127 ~ 131x131
+HIST_OUTLIER = 60.0      # hist 邻域里偏离中位数超过这个距离算跳飞
 DISC_BOX = 110.0        # 目标盘直径实测约 110px（[03] 只看 cx/cy，w/h 只是占位）
 
 
@@ -126,7 +127,7 @@ class DiscMatchDetector:
                  cursor_r: int = 0, top_exclude: int = 156,
                  white_on: int = 210, count_dilate: int = 24,
                  white_thr: int = 0, white_dilate: int = 24,
-                 prev_white_fill: bool = True,
+                 prev_white_fill: bool = True, hist_win: int = 0,
                  store_bgr: bool = False) -> None:
         self.period = int(period)
         self.ksize = int(ksize)
@@ -143,12 +144,13 @@ class DiscMatchDetector:
         self.white_thr = int(white_thr) if int(white_thr) > 0 else int(white_on)
         self.white_dilate = int(white_dilate)
         self.prev_white_fill = bool(prev_white_fill)
+        self.hist_win = int(hist_win)
         self.store_bgr = bool(store_bgr)
 
         self._frames: Deque[np.ndarray] = deque(maxlen=self.period + 1)
         self._is_count: Deque[bool] = deque(maxlen=self.period + 1)
         self._n = 0                        # 帧号（每 observe_count / detect 各 +1）
-        self._hist: Dict[int, Tuple[float, float]] = {}
+        self._hist: Dict[int, Tuple[float, float, bool]] = {}
         self._cursor: Optional[Tuple[float, float]] = None
         self.last_resp: Optional[np.ndarray] = None   # 调试/可视化用
         self.last_peaks: list = []                    # 本帧 Top-k [(x, y, score)]
@@ -182,12 +184,17 @@ class DiscMatchDetector:
         """
         self._push(arena_bgr, True)
         if seed_xy is not None:
-            self._hist[self._n] = (float(seed_xy[0]), float(seed_xy[1]))
+            self._hist[self._n] = (float(seed_xy[0]), float(seed_xy[1]), True)
 
-    def feed_lock(self, xy: Optional[Tuple[float, float]]) -> None:
-        """TRACK 阶段回传本帧 [04] 的输出（盘内坐标），下一周期当鬼影位置抹掉。"""
+    def feed_lock(self, xy: Optional[Tuple[float, float]],
+                  is_lock: bool = True) -> None:
+        """TRACK 阶段回传本帧 [04] 的输出（盘内坐标），下一周期当鬼影位置抹掉。
+
+        `is_lock=False` 表示这帧是 COAST（[04] 惯性滑行出来的），不是真观测：
+        `hist_win > 0` 时优先只用 LOCK 点当圆心，避免连续滑行把洞带偏。
+        """
         if xy is not None:
-            self._hist[self._n] = (float(xy[0]), float(xy[1]))
+            self._hist[self._n] = (float(xy[0]), float(xy[1]), bool(is_lock))
 
     # ------------------------------------------------------------ 主流程
     def detect(self, arena_bgr: np.ndarray, t: float) -> Sequence[Cand]:
@@ -249,7 +256,7 @@ class DiscMatchDetector:
         ok = den >= self.min_valid
         resp[ok] = num[ok] / den[ok]
 
-        ghost = self._hist.get(self._n - self.period)
+        ghost = self._ghost_point(self._n - self.period)
         if ghost is None:
             self.n_hist_none += 1
         else:
@@ -278,6 +285,39 @@ class DiscMatchDetector:
 
     def _gray(self, img: np.ndarray) -> np.ndarray:
         return img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    def _ghost_point(self, idx: int) -> Optional[Tuple[float, float]]:
+        """抹洞圆心：`idx` 邻域窗口的中位数，剔掉跳飞点，LOCK 优先。
+
+        `hist[idx]` 单点可能正好是 `[04]` 滑行出来的假位置，抹错洞比不抹更差，
+        而且错一次会顺着 `hist` 连锁到下一周期。用窗口稳一下：
+
+        * P 帧前真身才走 2~4 px/帧，±`hist_win` 帧的位移 <20px，远小于
+          `blank_r=110`，取中位数不会把洞挪偏，只会压掉单帧野值；
+        * 窗口里有 LOCK 点就只用 LOCK 点——连续 5~6 帧 COAST 时，纯中位数
+          会整段跟着滑行点走；
+        * 偏离中位数 >`HIST_OUTLIER` 的点算跳飞，剔掉。
+        """
+        w = self.hist_win
+        if w <= 0:
+            hit = self._hist.get(idx)
+            return (hit[0], hit[1]) if hit is not None else None
+        pts = [self._hist[k] for k in range(idx - w, idx + w + 1)
+               if k in self._hist]
+        if not pts:
+            return None
+        locks = [p for p in pts if p[2]]
+        if locks:
+            pts = locks
+        if len(pts) == 1:
+            return (pts[0][0], pts[0][1])
+        xs = np.array([p[0] for p in pts], np.float32)
+        ys = np.array([p[1] for p in pts], np.float32)
+        mx, my = float(np.median(xs)), float(np.median(ys))
+        keep = np.hypot(xs - mx, ys - my) <= HIST_OUTLIER
+        if keep.sum() < 2:
+            return (mx, my)
+        return (float(np.median(xs[keep])), float(np.median(ys[keep])))
 
     def _count_valid(self, gray: np.ndarray) -> np.ndarray:
         """COUNT 阶段有效岩石区：去掉顶部倒计时带(y<156)与白光真身(>210)。"""
