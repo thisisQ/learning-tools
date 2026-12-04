@@ -499,10 +499,9 @@ def main(argv=None) -> int:
     ap.add_argument("--max-step", type=int, default=40)
     ap.add_argument("--period-sec", type=float, default=6.277,
                     help="整周期物理时长（秒），376 帧 @59.9fps。按时间戳取参考帧")
-    ap.add_argument("--resp-min", type=float, default=0.15,
-                    help="跨周期对齐响应门限；59.9fps 石盘录像标的是 0.5，"
-                         "实机岩石纹理图上 phaseCorrelate 只有 0.04~0.25，"
-                         "0.5 会把每一帧都判成「背景对不上」直接丢弃")
+    ap.add_argument("--resp-min", type=float, default=0.5,
+                    help="跨周期对齐响应门限。实机按时间戳取到正确参考帧后 "
+                         "phaseCorrelate 实测 p50 0.88（原先 0.07 是参考帧错位造成的）")
     ap.add_argument("--port", default="", help="Pico 串口，空=自动找")
     ap.add_argument("--asset-dir", default="")
     ap.add_argument("--dump", default="", help="存 COUNT/TRACK/DONE 首帧的目录")

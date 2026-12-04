@@ -19,7 +19,11 @@
 from typing import Optional, Tuple
 
 import cv2
+import math
+
 import numpy as np
+
+from core.lie_track import V_MAX
 
 from .schema import TargetLock
 
@@ -27,6 +31,11 @@ GREEN_DOM = 30          # G - max(R,B) > 30 才算准星（core/lie_legacy.py �
 GREEN_MIN = 170         # 亮度下限，防暗部噪点
 GREEN_PIXELS = 12       # 至少这么多绿像素才认
 GLOVE_HIT = 0.80        # 白手套模板分
+
+JUMP_MULT = 3.0         # 允许位移 = JUMP_MULT * V_MAX * dt
+JUMP_MIN = 40.0         # 下限：dt≈0 时也要能跟住正常步长（真身 110px/s）
+JUMP_MAX = 120.0        # 上限：掉帧时别把门开成没门（0.5s 真身也只走 55px）
+JUMP_REANCHOR = 0.30    # 连续拦截超过这么久 -> 强制重锚，只拦"单帧毛刺"
 
 
 def load_glove(asset_dir: str) -> Optional[np.ndarray]:
@@ -78,31 +87,77 @@ class MouseServo:
 
     def __init__(self, driver, alpha: float = 1.0, max_step: int = 40,
                  glove_tpl: Optional[np.ndarray] = None,
-                 origin: Tuple[int, int] = (0, 0)) -> None:
+                 origin: Tuple[int, int] = (0, 0),
+                 jump_gate: bool = True,
+                 jump_min: float = JUMP_MIN,
+                 jump_max: float = JUMP_MAX,
+                 jump_reanchor: float = JUMP_REANCHOR) -> None:
         self.driver = driver          # core.input_driver.InputDriver 实例
         self.alpha = alpha
         self.max_step = max_step
         self.glove_tpl = glove_tpl
         self.origin = (int(origin[0]), int(origin[1]))
+        self.jump_gate = bool(jump_gate)
+        self.jump_min = float(jump_min)
+        self.jump_max = float(jump_max)
+        self.jump_reanchor = float(jump_reanchor)
         self._fx: Optional[float] = None
         self._fy: Optional[float] = None
+        self._lx: Optional[float] = None   # 上一次**接受**的 lock（盘内）
+        self._ly: Optional[float] = None
+        self._lt: Optional[float] = None
+        self._rej_sec = 0.0                # 连续拦截累计时长（s）
+        self.last_jump = False             # 本帧 lock 是否被判为跳变毛刺
         self.last_state = "UNKNOWN"
 
     def reset(self) -> None:
         self._fx = None
         self._fy = None
+        self._lx = None
+        self._ly = None
+        self._lt = None
+        self._rej_sec = 0.0
+        self.last_jump = False
         self.last_state = "UNKNOWN"
 
     def step(self, arena_xy: Tuple[int, int], arena_bgr: np.ndarray,
-             lock: TargetLock) -> None:
+             lock: TargetLock, t: float = 0.0) -> None:
         if lock.mode == "LOST":
+            self.last_jump = False
             return
 
-        if self._fx is None or self._fy is None:
-            self._fx, self._fy = lock.x, lock.y
-        else:
-            self._fx += self.alpha * (lock.x - self._fx)
-            self._fy += self.alpha * (lock.y - self._fy)
+        # ---------------------------------------------------------- 跳变门
+        # 实测（session 8）：18.4s 的 TRACK 里，t<7s 的 lock 速度 p50 是
+        # **1057px/s**，而真身只有 110px/s（每帧 5.5px @20fps）——差 100 倍。
+        # 不拦的话 `max_step=40` 追不上 400px 的跳变，鼠标会停在噪声峰和真身
+        # 中间，两边都不算命中。
+        #
+        # 只拦「单帧毛刺」：连续拦截超过 `jump_reanchor` 就强制重锚。否则盲区
+        # 里第一帧锚在假峰上，等 t>=P 真身在几百像素外出现时会被永远拦死。
+        accepted = True
+        if self.jump_gate and self._lx is not None:
+            dt = 0.0 if self._lt is None else max(0.0, float(t) - self._lt)
+            limit = min(self.jump_max, max(JUMP_MULT * V_MAX * dt, self.jump_min))
+            d = math.hypot(float(lock.x) - self._lx, float(lock.y) - self._ly)
+            if d > limit:
+                self._rej_sec += dt
+                accepted = self._rej_sec >= self.jump_reanchor
+                if accepted:
+                    self._rej_sec = 0.0     # 重锚：认这个新位置
+            else:
+                self._rej_sec = 0.0
+        self.last_jump = not accepted
+        self._lt = float(t)
+
+        if accepted:
+            self._lx, self._ly = float(lock.x), float(lock.y)
+            if self._fx is None or self._fy is None:
+                self._fx, self._fy = lock.x, lock.y
+            else:
+                self._fx += self.alpha * (lock.x - self._fx)
+                self._fy += self.alpha * (lock.y - self._fy)
+        elif self._fx is None:
+            return                          # 从没有过有效目标，无处可去
 
         state, gx, gy = detect_crosshair_or_glove(arena_bgr, self.glove_tpl)
         self.last_state = state
