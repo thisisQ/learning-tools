@@ -36,18 +36,37 @@ LO, HI = 376, 1460
 
 
 class ContScorer:
-    """离「上一帧 + 上一帧速度」最近的那条轨（无历史时退回分数最高）。"""
+    """离「上一帧 + 上一帧速度」最近的那条轨（无历史时退回分数最高）。
 
-    def __init__(self):
+    `seed` / `blind`：盲区（TRACK 开始后还没有 P 秒历史的这段时间）里，
+    与起点重合的那个峰恒是鬼影（t-P 落在 COUNT 帧，真身还钉在起点）。
+    实测盲区不做这一步只有 1.7%@40px，做了 82.5%。
+    """
+
+    def __init__(self, seed=None, blind=P, seed_r=45.0, use_seed=True):
         self._h = []            # [(x, y)]
+        self.seed = seed
+        self.blind = int(blind)
+        self.seed_r = float(seed_r)
+        self.use_seed = bool(use_seed)
+        self._n = 0
 
     def reset(self):
         self._h.clear()
+        self._n = 0
 
     def __call__(self, tracks):
         live = [t for t in tracks if t.miss == 0]
         if not live:
             return None
+        if (self.use_seed and self.seed is not None
+                and self._n < self.blind):
+            keep = [t for t in live
+                    if np.hypot(t.qx - self.seed[0], t.qy - self.seed[1])
+                    > self.seed_r]
+            if keep:                      # 全被排掉就退回原集合，不能返回空
+                live = keep
+        self._n += 1
         if len(self._h) < 2:
             best = max(live, key=lambda t: (t.score, t.n))
         else:
@@ -70,7 +89,15 @@ def run(mode, blank_r=110, feed=True):
     trk = DiscTracker2()
     stb = Stabilizer()
     beam = BeamFilter()
-    sc = ContScorer() if mode == "cont" else _default_scorer
+    seed = (float(tx[LO]), float(ty[LO]))     # 真实起点=COUNT 段白光中心
+    if mode == "cont":
+        sc = ContScorer(seed=seed, blind=P, use_seed=True)
+    elif mode == "cont-noseed":
+        sc = ContScorer(seed=seed, blind=P, use_seed=False)
+    elif mode == "cont-always":
+        sc = ContScorer(seed=seed, blind=10 ** 9, use_seed=True)
+    else:
+        sc = _default_scorer
 
     chosen = {}
     for i in range(len(gray)):
@@ -99,9 +126,9 @@ def main():
     print("rec_success 判定段 %d..%d（%d 帧真值）" % (LO, HI, int(
         (np.load(os.path.join(D, "judge_cross_1544_3004.npy"))[LO:HI + 1, 0] > 0).sum())))
     run("score(现役)")
+    run("cont-noseed")
     run("cont")
-    run("cont", blank_r=0)
-    run("cont", feed=False)
+    run("cont-always")
 
 
 if __name__ == "__main__":
