@@ -1,10 +1,10 @@
-"""测谎 S2 —— 整周期相减 + 未来帧交集 + 时序平滑，自动给真机帧打框。
+"""测谎 S2 —— 整周期相减 + 两方参考交集 + 时序选链，自动给真机帧打框。
 
 为什么不再人工标
 ----------------
 追踪段的图形在像素上**完全不可见**（4 倍放大只有岩石；中心 200×200 与四角对照区的
 梯度均值 75~84、99.9 分位 683~973 逐帧相同）。人工标 all-shapes 没有对象可标，
-标出来只会是岩石疙瘩。唯一"看得见"目标的量是整周期相减：
+标出来只会是岩石疙瘩（`tools/lie_label.py` 已删）。唯一"看得见"目标的量是整周期相减：
 
     R = |F(t) − F(t ± P)|      P≈6.27s，resp≈0.88
 
@@ -12,24 +12,50 @@
 **「真身此刻」和「真身一个周期前」**，只靠最近邻挑会跳飞（实测 p90 898px/s）。
 
 解法：四方参考取交集 + 时序选链
---------------------------------
+------------------------------
     ref t−P  → {A_t, A_{t−P}}
     ref t−2P → {A_t, A_{t−2P}}
     ref t+P  → {A_t, A_{t+P}}
     ref t+2P → {A_t, A_{t+2P}}
 
-`A_t` 出现在**所有**残差里，鬼影各只出现一次 → 按 28px 聚类数「被几张残差支持」。
-一局 12s 追踪段只有 1.9 个周期，多数帧只能凑到 2 张参考，交集仍会有碰撞；
-所以再过一遍**动态规划选链**：在「速度 <= 6px/帧」的约束下取支持数总和最大的那条
-轨迹。真身连续，鬼影会跳，DP 天然把鬼影甩掉。
+`A_t` 出现在**四张**残差里，鬼影各只出现一次 → 按 26px 聚类数「被几张残差支持」，
+支持数 >=2 的才是真身。
+
+（2026-12-04 试过删成只剩 ±P：有候选的帧 752→215，链直接建不起来，输出 0 帧。
+±2P 负责的是头尾——追踪段前半的 t−P 落在石盘还没渲染的那 2.8s 里，只剩 t+P、t+2P
+可用；而且「4 张里凑 2 张」比「2 张里必须 2 张」宽松得多。所以留着。）
 
 副产品：假诱饵随背景刚体运动，隔整周期严丝合缝回到原位 → 相减后自己抵消，
 自动框天然只含真身，不需要再挂 `hungarian()` 排诱饵。
 
+判据口径（2026-12-04 按 server.log 修正）
+----------------------------------------
+* 追踪段 **18s**（不是 12s）：`[测谎] 已下发 ... duration=18.0s`，12 条记录一致。
+* 过关线 passRatio **60%**（我们自定的 90% 不是游戏的要求）。
+* 真身速度 **110px/s**（`!devtest speed=110`），所以链上净速度只留 110±35 px/s。
+
+实测结论（2026-12-04，这条必须写在前面）
+----------------------------------------
+本工具**做不了连续轨迹**，只能做"偶发定位"。18s 追踪段实测：
+
+    有候选的帧        752 / 1080（70%）
+    最长连续段         52 帧（0.87s）  @v_step=6
+                      57 帧           @v_step=12
+                      62 帧           @v_step=24
+    链上净速度中位     120~138 px/s
+
+也就是说：支持数 >=2 的斑块在 70% 的帧里都能找到，但相邻帧之间**串不起来** ——
+v_step 从 6 放到 24（40 倍余量）只多连出 10 帧，说明瓶颈不是位移上限，而是候选本身
+不连续（真身的细骨架只在部分帧被 p99.5 阈值抓到，其余帧抓到的是岩石疙瘩）。
+
+另外，之前那次「481 帧出框、速度中位 121」是**兜底逻辑的产物**：旧版 `chain()` 在整链
+断掉时退化成"逐帧取支持数最高的"，等于零连续性约束。修掉兜底后立刻暴露真身只连得上
+0.87s。别再把 481 当成绩。
+
 用法
 ----
     python tools/lie_autobox.py --src "C:/.../Desktop 2026.12.03 - 09.58.32.01.mp4" \\
-        --crop 558,180,748,500 --out logs/lie_autobox --preview 12
+        --crop 558,180,748,500 --out logs/lie_autobox --video out.mp4
     python tools/lie_autobox.py --src logs/lie_grab_r3 --fps 31 --ext .bmp --period 194
 """
 from __future__ import annotations
@@ -53,7 +79,10 @@ MAX_SIDE = 200
 TOL = 26.0            # 跨参考聚类容差
 PICK_PCT = 99.5
 PICK_FLOOR = 12.0
-V_STEP = 6.0          # DP 允许的最大帧间位移（px/帧）≈ 360px/s @60fps
+V_STEP = 6.0          # DP 允许的最大帧间位移（px/帧）≈ 360px/s @60fps，只当安全阀
+V_MIN, V_MAX = 75.0, 145.0   # 真身净速度 110±35 px/s（!devtest speed=110）
+BOX_SIDE = 131.0      # 框边长固定 = 真身直径（真机白光剪影实测 131.1±11.3）
+SPEED_WIN = 0.5       # 净速度判定的时间窗口（秒）
 
 
 def blobs_of(diff, edge=EDGE):
@@ -80,7 +109,13 @@ def blobs_of(diff, edge=EDGE):
 
 
 def residuals(frames, t, P, cd):
-    """t 帧对 ±P、±2P 的残差。返回 [(diff, resp, 参考帧号)]。"""
+    """t 帧对 ±P、±2P 的残差。返回 [(diff, resp, 参考帧号)]。
+
+    ±2P **不能删**（2026-12-04 实测）：只留 ±P 时，`candidates()` 需要两张残差都
+    支持同一位置才算候选，于是有候选的帧从 752 掉到 215，链直接建不起来，输出 0 帧。
+    原因是 ±2P 负责头尾——追踪段前半段的 t−P 落在石盘还没渲染的那 2.8s，只有 t+P
+    和 t+2P 可用；而且「4 张里凑 2 张」比「2 张里必须 2 张」宽松得多。
+    """
     refs = []
     for k in (-1, -2, 1, 2):
         j = t + k * P
@@ -134,11 +169,20 @@ def candidates(refs, tol=TOL, min_support=2):
     return out
 
 
-def chain(track_cands, v_step=V_STEP, support_w=1000.0, dist_w=0.6):
-    """动态规划选一条最可信的轨迹。
+def chain(track_cands, v_step=V_STEP, support_w=1000.0, dist_w=0.6,
+          restart_penalty=400.0):
+    """动态规划选**一段**最可信的连续轨迹。
 
     track_cands: [(t, [候选...])]，t 递增。返回 {t: 候选}。
-    转移约束 |Δp| <= v_step*Δt（默认 6px/帧），代价 = 支持数*1000 − 0.6*位移。
+    转移约束 |Δp| <= v_step*Δt，代价 = 支持数*1000 − 0.6*位移。
+
+    两个 2026-12-04 的修正：
+    * **不再退化兜底**。旧版整链断掉时返回「逐帧取支持数最高的」，等于把连续性约束
+      整个扔掉 —— 之前那 481 帧输出就是兜底产物，帧间 68 处跳变 >6px。
+    * **允许分段重启**（`restart_penalty`）。旧版只要有一帧的候选全都够不着上一帧，
+      该帧 dp 就变 −∞，之后逐帧级联全 −∞，最后直接判"整链断掉"（实测 752 个候选帧
+      全灭）。现在够不着时可以开新段（代价 400，小于一帧的支持分 1000），回溯只取
+      得分最高的**那一段**，所以输出仍然是一条连续链，只是可能更短。
     """
     if not track_cands:
         return {}
@@ -164,23 +208,52 @@ def chain(track_cands, v_step=V_STEP, support_w=1000.0, dist_w=0.6):
                     sc = dp[k - 1][j] + c[0] * support_w - dist_w * d
                     if sc > best:
                         best, bi = sc, j
+                if bi < 0:
+                    best = c[0] * support_w - restart_penalty
             scores.append(best)
             backs.append(bi)
         dp.append(scores)
         prev.append(backs)
-    # 回溯
-    last = int(np.argmax(dp[-1])) if dp else -1
-    if last < 0 or dp[-1][last] <= -1e17:
-        # 整条链断掉：退化成逐帧取支持数最高的
-        return {t: c[0] for t, c in track_cands}
+    # 全局取最高分那一点，回溯到段首
+    flat = [(dp[k][i], k, i) for k in range(len(dp)) for i in range(len(dp[k]))]
+    if not flat:
+        return {}
+    _, bk, bi = max(flat, key=lambda z: z[0])
+    if dp[bk][bi] <= -1e17:
+        print("  ! 一帧都串不起来，本段不出框")
+        return {}
     out = {}
-    for k in range(len(track_cands) - 1, -1, -1):
-        t, cands = track_cands[k]
-        out[t] = cands[last]
-        last = prev[k][last]
-        if last < 0:
-            break
+    while bk >= 0 and bi >= 0:
+        t, cands = track_cands[bk]
+        out[t] = cands[bi]
+        bi = prev[bk][bi]
+        bk -= 1
     return out
+
+
+def speed_filter(items, fps, win=SPEED_WIN, v_min=V_MIN, v_max=V_MAX):
+    """只留「净速度落在 110±35 px/s」的帧。
+
+    逐帧位移太吵（斑块质心抖几 px 就等于几百 px/s），所以按 ±win 窗口取净值。
+    窗口内没有后续帧（链尾）时直接保留，不误杀。
+    """
+    if len(items) < 3 or fps <= 0:
+        return items
+    ts = np.array([t for t, _ in items], float)
+    cx = np.array([c[1] for _, c in items], float)
+    cy = np.array([c[2] for _, c in items], float)
+    span = win * fps
+    keep = []
+    for i, (t, c) in enumerate(items):
+        j = int(np.searchsorted(ts, ts[i] + span))
+        if j >= len(items):
+            keep.append((t, c))
+            continue
+        dt = (ts[j] - ts[i]) / fps
+        v = float(np.hypot(cx[j] - cx[i], cy[j] - cy[i])) / max(dt, 1e-6)
+        if v_min <= v <= v_max:
+            keep.append((t, c))
+    return keep
 
 
 def read_color(src, used_crop, idx, ext):
@@ -219,17 +292,19 @@ def main(argv=None) -> int:
     ap.add_argument("--period", type=int, default=0, help="背景周期（帧）；0 = 自动扫")
     ap.add_argument("--out", default="logs/lie_autobox")
     ap.add_argument("--min-support", type=int, default=2)
-    ap.add_argument("--box-pad", type=float, default=1.9,
-                    help="框边长 = 斑块边长 × 它（残差热点比整个折射体小）")
-    ap.add_argument("--box-min", type=int, default=100)
     ap.add_argument("--img-ext", default=".jpg")
     ap.add_argument("--jpeg-q", type=int, default=95)
     ap.add_argument("--preview", type=int, default=12)
     ap.add_argument("--save-all", action="store_true")
     ap.add_argument("--video", default="", help="导出带框的连放视频（抽检用，运动中才看得见）")
     ap.add_argument("--video-fps", type=float, default=30.0)
-    ap.add_argument("--track-sec", type=float, default=12.0,
+    ap.add_argument("--track-sec", type=float, default=18.0,
                     help="追踪段时长（秒），从最长非白光段的起点起算；0 = 不限")
+    ap.add_argument("--no-speed-filter", action="store_true",
+                    help="关掉 110±35 px/s 净速度筛选（对照用）")
+    ap.add_argument("--v-step", type=float, default=V_STEP,
+                    help="DP 帧间位移上限（px/帧）；真身只有 110/60=1.8px/帧，"
+                         "这里放大只是因为斑块质心会抖")
     a = ap.parse_args(argv)
 
     frames, fps, names, cd, used_crop = load_frames(
@@ -271,8 +346,17 @@ def main(argv=None) -> int:
     if not per_frame:
         raise SystemExit("一帧都没出候选：检查 --period / --crop")
 
-    # 2) 时序选链
-    pick = chain(per_frame)
+    # 2) 时序选链 + 净速度筛选
+    pick = chain(per_frame, v_step=a.v_step)
+    if not pick:
+        raise SystemExit("链断了，一帧都没出：检查 --period / --crop / --min-support")
+    items = sorted(pick.items())
+    if not a.no_speed_filter:
+        n0 = len(items)
+        items = speed_filter(items, fps)
+        print("净速度筛选 %d -> %d 帧（110±35 px/s，窗口 %.1fs）"
+              % (n0, len(items), SPEED_WIN))
+    pick = dict(items)
 
     di = os.path.join(a.out, "images")
     dl = os.path.join(a.out, "labels")
@@ -289,7 +373,7 @@ def main(argv=None) -> int:
     plan = []                       # (rank, t, 候选, 框)
     for rank, (t, c) in enumerate(order):
         sup, cx, cy, bw, bh, peak, area = c
-        side = max(max(bw, bh) * a.box_pad, float(a.box_min))
+        side = min(BOX_SIDE, float(min(W, H)))
         x0, y0 = max(0.0, cx - side / 2), max(0.0, cy - side / 2)
         x1, y1 = min(float(W), cx + side / 2), min(float(H), cy + side / 2)
         nm = ("v%05d" % t) if names is None else \

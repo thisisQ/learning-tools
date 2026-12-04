@@ -77,7 +77,7 @@ ROCK = (561, 203, 742, 474)     # rock_rect 实测值，timeline 直接用
 # ---------------------------------------------------------------- shape
 def run_shape(verbose=True):
     """离屏渲染器：量化「真身贡献」与「背景自变化」的量级。不需要真机素材。"""
-    import lie_gen_dataset as G
+    import lie_arena as G
     import lie_render as LR
 
     r = LR.ArenaRenderer()
