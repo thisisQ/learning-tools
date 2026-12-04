@@ -23,6 +23,13 @@ FFV1 750x500 实测 67fps、MJPG q=100 1366x768 实测 103fps，都在 60fps 之
 时间戳是硬通货：`ts.csv` 逐帧记 `perf_counter` 相对时间，离线算周期时用它，
 不要用「帧号 / 60」——那会掩盖掉帧。
 
+`--log-cursor`（默认开）
+-----------------------
+逐帧顺手记 `GetCursorPos()`，落到 `cursor.csv`（x/y 是**录制帧内**坐标，已扣
+crop 与客户区原点）。它只是**对照值**：真值优先取画面里的绿十字准心
+（`servo.detect_crosshair_or_glove`），因为岩石区里游戏会隐藏系统光标、改画
+自绘准心，`GetCursorPos()` 可能与画面差 1~2 帧、也可能被锁死。两者都记才能互校。
+
 用法
 ----
     python tools/lie/rec_game.py --sec 30                    # 全窗 MJPG 30 秒
@@ -73,6 +80,25 @@ def _parse_crop(s: str):
     return tuple(vals)
 
 
+# --- 光标读取：只做一次结构体复用，热循环里开销 ~2µs -------------------------
+try:
+    import ctypes
+    from ctypes import wintypes as _wt
+
+    class _POINT(ctypes.Structure):
+        _fields_ = [("x", _wt.LONG), ("y", _wt.LONG)]
+
+    _user32 = ctypes.windll.user32
+    _pt = _POINT()
+
+    def _cursor_pos():
+        _user32.GetCursorPos(ctypes.byref(_pt))
+        return int(_pt.x), int(_pt.y)
+except Exception:          # 非 Windows / 权限受限：退化成不记
+    def _cursor_pos():
+        return None
+
+
 def run(a) -> int:
     hw = win.find_by_keyword(a.keyword)
     if not hw:
@@ -112,6 +138,11 @@ def run(a) -> int:
     stop = threading.Event()
     stats = {"grabbed": 0, "written": 0, "dropped": 0, "enc_s": 0.0}
     ts: list = []
+    curs: list = []                     # (idx, 屏幕 x, 屏幕 y)
+
+    # 录制帧左上角在屏幕上的绝对坐标（客户区原点 + crop 偏移）
+    fx0 = cl + (crop[0] if crop else 0)
+    fy0 = ct + (crop[1] if crop else 0)
 
     cap = ScreenCapture(0, crop=(cl + (crop[0] if crop else 0),
                                  ct + (crop[1] if crop else 0), w, h))
@@ -146,6 +177,11 @@ def run(a) -> int:
                 stop.set()
                 break
             stats["grabbed"] += 1
+            # 光标与抓帧同一时刻取（差 ~几微秒），后处理再扣原点，热循环只做一次 syscall
+            if a.log_cursor:
+                p = _cursor_pos()
+                if p is not None:
+                    curs.append((idx, p[0], p[1]))
             item = (idx, now - t0, f)
             idx += 1
             try:
@@ -231,6 +267,22 @@ def run(a) -> int:
             f.write("%d,%.4f,%s\n" % (idx, t, gap))
             prev = t
 
+    # --- 光标落盘（帧内坐标；只是绿准心的对照值） ---
+    curp = os.path.join(out_dir, "cursor.csv")
+    cur_lines = []
+    n_in = 0
+    if curs:
+        tmap = dict(ts)
+        for idx, sx, sy in curs:
+            x, y = sx - fx0, sy - fy0
+            ok = 1 if (0 <= x < w and 0 <= y < h) else 0
+            n_in += ok
+            cur_lines.append((idx, tmap.get(idx, 0.0), x, y, ok))
+        with open(curp, "w", encoding="utf-8") as f:
+            f.write("idx,t_rel,x,y,inside\n")
+            for idx, t, x, y, ok in cur_lines:
+                f.write("%d,%.4f,%d,%d,%d\n" % (idx, t, x, y, ok))
+
     gaps = np.array([(ts[i][1] - ts[i - 1][1]) * 1000.0
                      for i in range(1, len(ts))], dtype=np.float64)
     if len(gaps) > 10:
@@ -246,6 +298,18 @@ def run(a) -> int:
         "实测帧率  %.1f fps" % (stats["written"] / max(dt, 1e-6)),
         "编码耗时  %.2f ms/帧" % (1000.0 * stats["enc_s"] / max(1, stats["written"])),
     ]
+    if cur_lines:
+        us = {(x, y) for _, _, x, y, ok in cur_lines if ok}
+        summary.append("光标      %s   记录 %d 帧，帧内 %d (%.0f%%)"
+                       % (curp, len(cur_lines), n_in,
+                          100.0 * n_in / max(1, len(cur_lines))))
+        if n_in:
+            xs = [x for _, _, x, y, ok in cur_lines if ok]
+            ys = [y for _, _, x, y, ok in cur_lines if ok]
+            summary.append("光标范围  x[%d,%d] y[%d,%d]  不同位置 %d 个%s"
+                           % (min(xs), max(xs), min(ys), max(ys), len(us),
+                              "   ← 几乎没动，怀疑 GetCursorPos 被锁死，以绿准心为准"
+                              if len(us) <= 2 else ""))
     if len(gaps) >= 10:
         summary += [
             "帧间隔    mean %.2f  p50 %.2f  p95 %.2f  p99 %.2f  max %.2f ms"
@@ -272,6 +336,10 @@ def main() -> int:
     ap.add_argument("--queue", type=int, default=180, help="队列上限帧数（3s@60）")
     ap.add_argument("--max-gb", type=float, default=6.0, help="文件超过该体积自动收尾")
     ap.add_argument("--stop-file", default="logs/_rec_stop")
+    ap.add_argument("--log-cursor", dest="log_cursor", action="store_true",
+                    default=True, help="逐帧记 GetCursorPos 到 cursor.csv（默认开）")
+    ap.add_argument("--no-log-cursor", dest="log_cursor", action="store_false",
+                    help="关闭光标记录")
     a = ap.parse_args()
     return run(a)
 
