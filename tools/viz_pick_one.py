@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--need-pairs", type=int, default=3)
     ap.add_argument("--tol", type=float, default=50.0)
     ap.add_argument("--edge-margin", type=float, default=45.0)
+    ap.add_argument("--iou-track", type=float, default=0.35)
     ap.add_argument("--out", default="logs/_pick_viz")
     a = ap.parse_args()
 
@@ -38,7 +39,7 @@ def main():
     gt_at = {a.offset + i: (float(gt[i, 1]), float(gt[i, 2]))
              for i in range(len(gt)) if gt[i, 0] > 0}
     lags = [int(s) for s in a.lags.split(",")]
-    tracks = match_tracks(dets, a.gate, a.max_gap)
+    tracks = match_tracks(dets, a.gate, a.max_gap, iou_gate=a.iou_track)
     tidx, by_frame, _ = track_index(tracks)
     os.makedirs(a.out, exist_ok=True)
 

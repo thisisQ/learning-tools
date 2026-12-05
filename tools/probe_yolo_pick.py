@@ -24,8 +24,10 @@ PYTHONPATH=. python tools/probe_yolo_pick.py \
 from __future__ import annotations
 
 import argparse
+import bisect
 import math
 import os
+from collections import deque
 
 import numpy as np
 
@@ -84,40 +86,75 @@ def _assign(C):
     return [(c, r) for r, c in out] if tr else out
 
 
-def match_tracks(dets_by_frame, gate, max_gap):
-    """匈牙利最优分配串轨。dets_by_frame[t] = [(x,y,conf), ...]"""
+def _iou(a, b):
+    """a, b = (cx, cy, w, h) -> IoU。任一宽高 <=0 返回 0。"""
+    if a[2] <= 0 or a[3] <= 0 or b[2] <= 0 or b[3] <= 0:
+        return 0.0
+    ax1, ay1 = a[0] - a[2] * 0.5, a[1] - a[3] * 0.5
+    ax2, ay2 = a[0] + a[2] * 0.5, a[1] + a[3] * 0.5
+    bx1, by1 = b[0] - b[2] * 0.5, b[1] - b[3] * 0.5
+    bx2, by2 = b[0] + b[2] * 0.5, b[1] + b[3] * 0.5
+    iw = min(ax2, bx2) - max(ax1, bx1)
+    ih = min(ay2, by2) - max(ay1, by1)
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    inter = iw * ih
+    ua = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / ua if ua > 0 else 0.0
+
+
+def match_tracks(dets_by_frame, gate, max_gap, iou_gate=0.0):
+    """匈牙利最优分配串轨。
+
+    dets_by_frame[t] = [(cx, cy, conf[, w, h]), ...]
+    iou_gate>0 且 det 带宽高时，代价改用 1-IoU（大框中心抖动 3px 时中心距会误判，
+    IoU 仍 0.9+）；gap>1 的补连把 IoU 门限线性放宽，避免漏检 1 帧后接不回来。
+    """
+    use_iou = iou_gate > 0.0
     tracks = []
     for t, dets in enumerate(dets_by_frame):
         if not dets:
             continue
+        has_wh = len(dets[0]) >= 5
         live = [ti for ti, tr in enumerate(tracks)
                 if 0 < t - tr["f"][-1] <= max_gap + 1]
         if live:
             C = np.full((len(live), len(dets)), 1e6, np.float64)
             for r, ti in enumerate(live):
-                lx, ly = tracks[ti]["xy"][-1]
-                gap = t - tracks[ti]["f"][-1]
-                lim = gate * gap
-                for c, (x, y, _) in enumerate(dets):
-                    d = math.hypot(x - lx, y - ly)
-                    if d <= lim:
-                        C[r, c] = d
+                tr = tracks[ti]
+                lx, ly = tr["xy"][-1]
+                lw, lh = tr["wh"][-1] if tr["wh"] else (0.0, 0.0)
+                gap = t - tr["f"][-1]
+                if use_iou and has_wh and lw > 0:
+                    lim_iou = iou_gate if gap == 1 else max(0.12, iou_gate - 0.08 * (gap - 1))
+                    for c, det in enumerate(dets):
+                        v = _iou((lx, ly, lw, lh), (det[0], det[1], det[3], det[4]))
+                        if v >= lim_iou:
+                            C[r, c] = 1.0 - v
+                else:
+                    lim = gate * gap
+                    for c, det in enumerate(dets):
+                        d = math.hypot(det[0] - lx, det[1] - ly)
+                        if d <= lim:
+                            C[r, c] = d
             used = set()
             for r, c in _assign(C):
                 if C[r, c] >= 1e6:
                     continue
                 tr = tracks[live[r]]
-                x, y, cf = dets[c]
+                det = dets[c]
                 tr["f"].append(t)
-                tr["xy"].append((x, y))
-                tr["cf"].append(cf)
+                tr["xy"].append((det[0], det[1]))
+                tr["cf"].append(float(det[2]))
+                tr["wh"].append((float(det[3]), float(det[4])) if len(det) >= 5 else (0.0, 0.0))
                 used.add(c)
         else:
             used = set()
-        for c, (x, y, cf) in enumerate(dets):
+        for c, det in enumerate(dets):
             if c in used:
                 continue
-            tracks.append({"f": [t], "xy": [(x, y)], "cf": [cf]})
+            tracks.append({"f": [t], "xy": [(det[0], det[1])], "cf": [float(det[2])],
+                           "wh": [(float(det[3]), float(det[4])) if len(det) >= 5 else (0.0, 0.0)]})
     return tracks
 
 
@@ -151,17 +188,46 @@ def apply_A(A, pts):
 
 # ---------------------------------------------------------------- 评估
 def evaluate(tracks, gt_at, tol, lags, min_len, need_pairs=3, score_mode="median",
-             margin=0.0, wh=(750, 500)):
-    """返回 (metrics, extra)。metrics[L] = dict(t1,t3,disp1,conf1,pool,n)"""
+             margin=0.0, wh=(750, 500), vis_margin=0.0, smooth_win=5,
+             smooth_alpha=0.35, smooth_hyst=0.10):
+    """返回 (metrics, extra)。metrics[L] = dict(t1,t3,disp1,conf1,pool,n)
+
+    vis_margin>0 时启用「全程可见」过滤：候选轨在 [cur-lag, cur] 区间内
+    任何一个已检出点的中心贴边，就既不进 RANSAC 拟合也不进排序。
+    这样边缘进出框不会把刚体拟合带偏，也不会误杀本身合法的贴边真值。
+    """
     tidx, by_frame, _ = track_index(tracks)
     metrics = {L: dict(t1=0, t3=0, disp1=0, conf1=0, pool=0, n=0) for L in lags}
     multi = dict(t1=0, t3=0, pool=0, n=0)
+    W0, H0 = wh
+    vm = vis_margin
+    # 每轨的「贴边帧」升序表，用 bisect 判区间内是否可见（比逐点扫快）
+    edge_f = []
+    for tr in tracks:
+        if vm > 0:
+            edge_f.append([ff for ff, xy in zip(tr["f"], tr["xy"])
+                           if not (vm <= xy[0] <= W0 - vm and vm <= xy[1] <= H0 - vm)])
+        else:
+            edge_f.append([])
+
+    def vis(ti, lo, hi):
+        lst = edge_f[ti]
+        if not lst:
+            return True
+        i = bisect.bisect_left(lst, lo)
+        return i >= len(lst) or lst[i] > hi
+
     f0, f1 = min(gt_at), max(gt_at)
     seg = {0: dict(t1=0, t3=0, pool=0, n=0), 1: dict(t1=0, t3=0, pool=0, n=0),
            2: dict(t1=0, t3=0, pool=0, n=0)}
     rtrue, rother = {L: [] for L in lags}, {L: [] for L in lags}
     angs = {L: [] for L in lags}
     voted = 0
+    # 平滑臂：坐标中值 / EMA得分+迟滞锁轨
+    sm = dict(t1=0, t3=0, n=0, err=[])
+    hs = dict(t1=0, n=0, err=[], sw=0)
+    hist_xy = deque(maxlen=max(1, smooth_win))
+    st = dict(ti=None, last=None, ema={})
 
     for cur in sorted(gt_at):
         g = gt_at[cur]
@@ -174,7 +240,8 @@ def evaluate(tracks, gt_at, tol, lags, min_len, need_pairs=3, score_mode="median
             W, H = wh
             cand = [(ti, xy) for (ti, xy) in by_frame.get(cur, [])
                     if len(tracks[ti]["f"]) >= min_len and (ti, pre) in tidx
-                    and margin <= xy[0] <= W - margin and margin <= xy[1] <= H - margin]
+                    and margin <= xy[0] <= W - margin and margin <= xy[1] <= H - margin
+                    and (vm <= 0 or vis(ti, pre, cur))]
             if not cand:
                 continue
             src, dst = [], []
@@ -184,6 +251,8 @@ def evaluate(tracks, gt_at, tol, lags, min_len, need_pairs=3, score_mode="median
                     continue
                 p1 = tidx.get((ti, cur))
                 if p1 is None:
+                    continue
+                if vm > 0 and not vis(ti, pre, cur):
                     continue
                 src.append(p0)
                 dst.append(p1)
@@ -249,7 +318,43 @@ def evaluate(tracks, gt_at, tol, lags, min_len, need_pairs=3, score_mode="median
                 if min(d_top[:3]) <= tol:
                     multi["t3"] += 1
                     seg[k]["t3"] += 1
-    return metrics, multi, seg, rtrue, rother, angs
+                # ---- 平滑臂 1：top1 坐标做 smooth_win 帧中值
+                hist_xy.append(xy_of[items[0][1]])
+                if len(hist_xy) >= 3:
+                    mx = float(np.median([p[0] for p in hist_xy]))
+                    my = float(np.median([p[1] for p in hist_xy]))
+                    sm["n"] += 1
+                    e = math.hypot(mx - g[0], my - g[1])
+                    sm["err"].append(e)
+                    if e <= tol:
+                        sm["t1"] += 1
+                # ---- 平滑臂 2：轨得分 EMA + 换轨迟滞（模拟 [04] 状态锁定）
+                for s_, ti_ in items:
+                    pe = st["ema"].get(ti_)
+                    st["ema"][ti_] = s_ if pe is None else (
+                        smooth_alpha * s_ + (1.0 - smooth_alpha) * pe)
+                best_ti = max(items, key=lambda z: st["ema"].get(z[1], -1e9))[1]
+                if st["ti"] is None:
+                    st["ti"] = best_ti
+                elif st["ti"] not in xy_of:
+                    st["ti"] = best_ti
+                    hs["sw"] += 1
+                elif best_ti != st["ti"] and (
+                        st["ema"].get(best_ti, -1e9)
+                        > st["ema"].get(st["ti"], -1e9) * (1.0 + smooth_hyst)):
+                    st["ti"] = best_ti
+                    hs["sw"] += 1
+                out = xy_of.get(st["ti"])
+                if out is None:
+                    out = st["last"]
+                if out is not None:
+                    st["last"] = out
+                    hs["n"] += 1
+                    e = math.hypot(out[0] - g[0], out[1] - g[1])
+                    hs["err"].append(e)
+                    if e <= tol:
+                        hs["t1"] += 1
+    return metrics, multi, seg, rtrue, rother, angs, sm, hs
 
 
 # ---------------------------------------------------------------- 主流程
@@ -271,8 +376,16 @@ def main():
     ap.add_argument("--cache", default="logs/_det_v1_640.npz")
     ap.add_argument("--diag", action="store_true")
     ap.add_argument("--sweep", action="store_true", help="扫 gate/max_gap/min_len")
-    ap.add_argument("--edge-margin", type=float, default=0.0,
+    ap.add_argument("--edge-margin", type=float, default=45.0,
                     help="丢掉贴边候选（框心离画面边 < margin）")
+    ap.add_argument("--vis-margin", type=float, default=0.0,
+                    help="全程可见过滤边距：轨在 [cur-lag,cur] 内任一检出点贴边即剔除"
+                         "（同时不参与 RANSAC 拟合）。实测无增益，默认关闭")
+    ap.add_argument("--iou-track", type=float, default=0.0,
+                    help="串轨代价改用 1-IoU 的 IoU 门限（0=用中心距 gate）。需缓存带 w,h")
+    ap.add_argument("--smooth-win", type=int, default=5)
+    ap.add_argument("--smooth-alpha", type=float, default=0.35)
+    ap.add_argument("--smooth-hyst", type=float, default=0.10)
     ap.add_argument("--score", default="median", choices=["median", "min", "meanstd"])
     ap.add_argument("--need-pairs", type=int, default=3)
     ap.add_argument("--null", default="shift", choices=["none", "shift", "random"],
@@ -290,7 +403,11 @@ def main():
     # ---- 检测（有缓存直接读）
     if a.cache and os.path.exists(a.cache):
         dets_by_frame = [list(d) for d in np.load(a.cache, allow_pickle=True)["dets"]]
-        print("读缓存 %s：%d 帧" % (a.cache, len(dets_by_frame)))
+        has_wh = bool(dets_by_frame) and any(d and len(d[0]) >= 5 for d in dets_by_frame if d)
+        print("读缓存 %s：%d 帧 | 宽高 %s"
+              % (a.cache, len(dets_by_frame), "有" if has_wh else "无(旧格式)"))
+        if a.iou_track > 0 and not has_wh:
+            print("  !! 缓存无 w/h，--iou-track 退回中心距。删掉缓存重跑可生成五元组")
     else:
         from ultralytics import YOLO
         model = YOLO(a.weights)
@@ -306,7 +423,8 @@ def main():
             if r.boxes is not None and len(r.boxes) > 0:
                 for (x1, y1, x2, y2), c in zip(r.boxes.xyxy.cpu().numpy(),
                                               r.boxes.conf.cpu().numpy()):
-                    boxes.append(((x1 + x2) * 0.5, (y1 + y2) * 0.5, float(c)))
+                    boxes.append(((x1 + x2) * 0.5, (y1 + y2) * 0.5, float(c),
+                                  float(x2 - x1), float(y2 - y1)))
                 boxes.sort(key=lambda b: -b[2])
                 boxes = boxes[:a.max_boxes]
             dets_by_frame.append(boxes)
@@ -322,7 +440,7 @@ def main():
           % (len(seq), np.mean([len(d) for d in seq]), len(gt_at)))
 
     def run(gate, max_gap, min_len, diag=False, gts=None, tag=""):
-        tracks = match_tracks(seq, gate, max_gap)
+        tracks = match_tracks(seq, gate, max_gap, iou_gate=a.iou_track)
         lens = np.array([len(t["f"]) for t in tracks])
         if diag:
             _, _, pos2ti = track_index(tracks)
@@ -349,9 +467,12 @@ def main():
             print("  诊断: 真身可定位 %d | 轨长 p10/p50/p90 = %d/%d/%d | >=min_len %.1f%% | 换 id %.1f%%"
                   % (tot, np.percentile(Lh, 10), np.percentile(Lh, 50), np.percentile(Lh, 90),
                      100.0 * (Lh >= min_len).mean(), 100.0 * breaks / max(1, tot - 1)))
-        m, multi, seg, rt, ro, angs = evaluate(tracks, gts if gts is not None else gt_at,
-                                               a.tol, lags, min_len, need_pairs=a.need_pairs,
-                                               score_mode=a.score, margin=a.edge_margin)
+        m, multi, seg, rt, ro, angs, sm, hs = evaluate(
+            tracks, gts if gts is not None else gt_at,
+            a.tol, lags, min_len, need_pairs=a.need_pairs,
+            score_mode=a.score, margin=a.edge_margin, vis_margin=a.vis_margin,
+            smooth_win=a.smooth_win, smooth_alpha=a.smooth_alpha,
+            smooth_hyst=a.smooth_hyst)
         print("  轨 %d 条 | >=min_len(%d) %d 条 | 长度 p50=%.0f p90=%.0f"
               % (len(tracks), min_len, int((lens >= min_len).sum()),
                  np.percentile(lens, 50), np.percentile(lens, 90)))
@@ -383,6 +504,17 @@ def main():
         if multi["pool"]:
             print("    cond 多lag: t1=%.1f%%  t3=%.1f%%"
                   % (100.0 * multi["t1"] / multi["pool"], 100.0 * multi["t3"] / multi["pool"]))
+        if sm["n"]:
+            se = np.asarray(sm["err"])
+            print("  平滑臂1 top1坐标中值(%d帧): 评帧 %d | 命中 %.1f%% | 误差 p50 %.1f p90 %.1f"
+                  % (a.smooth_win, sm["n"], 100.0 * sm["t1"] / sm["n"],
+                     np.median(se), np.percentile(se, 90)))
+        if hs["n"]:
+            he = np.asarray(hs["err"])
+            print("  平滑臂2 EMA得分+迟滞(a=%.2f h=%.2f): 评帧 %d | 命中 %.1f%% | 换轨 %d 次"
+                  " | 误差 p50 %.1f p90 %.1f"
+                  % (a.smooth_alpha, a.smooth_hyst, hs["n"], 100.0 * hs["t1"] / hs["n"],
+                     hs["sw"], np.median(he), np.percentile(he, 90)))
         print("  残差分离(px) lag: 真身p50/p90 vs 其他p50/p90")
         for L in lags:
             if rt[L] and ro[L]:
