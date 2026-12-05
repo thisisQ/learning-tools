@@ -244,11 +244,24 @@ class LiePipeline:
         # [02b] 稳像 -> [01] 候选 -> [03] 关联 -> [04] 波束 -> [05] 控鼠
         self.stab.step(out.arena_bgr)
         cands = self.det.detect(out.arena_bgr, t)
-        tracks = self.tracker.update(t, out.arena_bgr, cands, self.stab)
-        # 选轨器要拿「当前累积偏移」才能把 COUNT 段存的 seed 换到石盘坐标
-        _off_if_can(self.scorer, self.stab.ox, self.stab.oy)
-        best: Optional[TrackState] = self.scorer(tracks, t)
-        lock = self.beam.update(t, best, self.stab) if self.beam is not None else None
+
+        # "direct" = 直出（A 类消融，2026-12-05）。
+        # `YoloDetector.detect()` 自己已经做完 IoU 串轨 + 多 lag RANSAC 选真 + 因果中值，
+        # 只吐 **1 个** Cand；再塞进 [03]→scorer→[04] 等于同一件事做两遍，中段跳变时
+        # 会被指派门限/COAST 再卡一次。这一支把候选直接转成 TargetLock，只用来量
+        # 「离线 67.9% 进总装还剩多少」——不减 [03][04] 就分不清那 5.6 点是谁吃掉的。
+        if self.lock_mode == "direct":
+            tracks = []
+            best = None
+            c0 = cands[0] if len(cands) else None
+            lock = (TargetLock(float(c0.cx), float(c0.cy), "LOCK", 1.0)
+                    if c0 is not None else None)
+        else:
+            tracks = self.tracker.update(t, out.arena_bgr, cands, self.stab)
+            # 选轨器要拿「当前累积偏移」才能把 COUNT 段存的 seed 换到石盘坐标
+            _off_if_can(self.scorer, self.stab.ox, self.stab.oy)
+            best: Optional[TrackState] = self.scorer(tracks, t)
+            lock = self.beam.update(t, best, self.stab) if self.beam is not None else None
 
         # 盲区兜底：`hist` 要攒满整周期 P 才出残差，TRACK 开头这半个周期物理上没输出。
         # 真身从盘心 seed 起步、3s 内不出 40px（rec_success 1085 帧实测 @40 22.9%，

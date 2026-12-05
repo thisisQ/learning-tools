@@ -189,7 +189,8 @@ def apply_A(A, pts):
 # ---------------------------------------------------------------- 评估
 def evaluate(tracks, gt_at, tol, lags, min_len, need_pairs=3, score_mode="median",
              margin=0.0, wh=(750, 500), vis_margin=0.0, smooth_win=5,
-             smooth_alpha=0.35, smooth_hyst=0.10):
+             smooth_alpha=0.35, smooth_hyst=0.10, dump_rows=None,
+             prefix_len=False):
     """返回 (metrics, extra)。metrics[L] = dict(t1,t3,disp1,conf1,pool,n)
 
     vis_margin>0 时启用「全程可见」过滤：候选轨在 [cur-lag, cur] 区间内
@@ -238,8 +239,15 @@ def evaluate(tracks, gt_at, tol, lags, min_len, need_pairs=3, score_mode="median
             if pre < 0:
                 continue
             W, H = wh
+            def nlen(ti):
+                # prefix_len：只数「已经发生」的帧（真机只能看到过去）。默认关=旧口径，
+                # 会用未来帧数当轨长 → 一条当前 13 帧、未来 26 帧的轨被判成"长轨"，
+                # 纪实器根本拿不到，离线数字虚高约 4 点（圆盘 67.2% vs 实测 63.5%）。
+                if not prefix_len:
+                    return len(tracks[ti]["f"])
+                return bisect.bisect_right(tracks[ti]["f"], cur)
             cand = [(ti, xy) for (ti, xy) in by_frame.get(cur, [])
-                    if len(tracks[ti]["f"]) >= min_len and (ti, pre) in tidx
+                    if nlen(ti) >= min_len and (ti, pre) in tidx
                     and margin <= xy[0] <= W - margin and margin <= xy[1] <= H - margin
                     and (vm <= 0 or vis(ti, pre, cur))]
             if not cand:
@@ -324,6 +332,11 @@ def evaluate(tracks, gt_at, tol, lags, min_len, need_pairs=3, score_mode="median
                     mx = float(np.median([p[0] for p in hist_xy]))
                     my = float(np.median([p[1] for p in hist_xy]))
                     sm["n"] += 1
+                    if dump_rows is not None:
+                        txy = xy_of[items[0][1]]
+                        dump_rows.append((cur, mx, my, items[0][1],
+                                          float(txy[0]), float(txy[1]),
+                                          float(items[0][0])))
                     e = math.hypot(mx - g[0], my - g[1])
                     sm["err"].append(e)
                     if e <= tol:
@@ -390,7 +403,9 @@ def main():
     ap.add_argument("--need-pairs", type=int, default=3)
     ap.add_argument("--null", default="shift", choices=["none", "shift", "random"],
                     help="零假设对照：shift=真值错开 300 帧 / random=画面内均匀随机")
-    ap.add_argument("--dump", default="")
+    ap.add_argument("--prefix-len", action="store_true",
+                    help="轨长只数已发生的帧（去未来信息泄漏，与真机同口径）")
+    ap.add_argument("--dump", default="", help="写出每帧平滑坐标 csv：frame,x,y,top1_ti")
     a = ap.parse_args()
 
     import cv2
@@ -439,6 +454,7 @@ def main():
     print("共 %d 帧 | 平均框数 %.2f/帧 | 真值 %d 帧"
           % (len(seq), np.mean([len(d) for d in seq]), len(gt_at)))
 
+    dump_rows = []
     def run(gate, max_gap, min_len, diag=False, gts=None, tag=""):
         tracks = match_tracks(seq, gate, max_gap, iou_gate=a.iou_track)
         lens = np.array([len(t["f"]) for t in tracks])
@@ -472,7 +488,9 @@ def main():
             a.tol, lags, min_len, need_pairs=a.need_pairs,
             score_mode=a.score, margin=a.edge_margin, vis_margin=a.vis_margin,
             smooth_win=a.smooth_win, smooth_alpha=a.smooth_alpha,
-            smooth_hyst=a.smooth_hyst)
+            smooth_hyst=a.smooth_hyst,
+            dump_rows=dump_rows if gts is None else None,
+            prefix_len=a.prefix_len)
         print("  轨 %d 条 | >=min_len(%d) %d 条 | 长度 p50=%.0f p90=%.0f"
               % (len(tracks), min_len, int((lens >= min_len).sum()),
                  np.percentile(lens, 50), np.percentile(lens, 90)))
@@ -535,6 +553,13 @@ def main():
         print("\n=== 真值（绿准心）gate=%s max_gap=%d min_len=%s ==="
               % (a.gate, a.max_gap, a.min_len))
         run(float(a.gate), a.max_gap, int(a.min_len), diag=a.diag)
+        if a.dump and dump_rows:
+            with open(a.dump, "w", encoding="utf-8") as f:
+                f.write("frame,x,y,ti,tx,ty,score\n")
+                for cur, mx, my, ti, tx, ty, sc in dump_rows:
+                    f.write("%d,%.3f,%.3f,%d,%.3f,%.3f,%.4f\n"
+                            % (cur, mx, my, ti, tx, ty, sc))
+            print("写 %s：%d 帧" % (a.dump, len(dump_rows)))
         # 零假设对照：同一套串轨与排序，只把"真值"换掉
         if a.null != "none":
             if a.null == "shift":

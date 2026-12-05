@@ -42,12 +42,13 @@ from tools.lie.probe_pipeline_closed import _ReplayStage, pct      # noqa: E402
 
 
 class Runner:
-    def __init__(self, det, name, blind_sec=None):
+    def __init__(self, det, name, blind_sec=None, lock_mode="track"):
         self.det = det
         self.name = name
         self.stage = _ReplayStage(0, 10 ** 9, None)
         self.pipe = LiePipeline(self.stage, det, DiscTracker2(), Stabilizer(),
-                                beam=BeamFilter(), blind_sec=blind_sec)
+                                beam=BeamFilter(), blind_sec=blind_sec,
+                                lock_mode=lock_mode)
         self.ms = []
 
     def tick(self, i, frame, t):
@@ -92,7 +93,9 @@ def main():
     start = lo if a.start < 0 else a.start
     # 旧 `[01]` 要 COUNT 段养 hist，否则 TRACK 头 376 帧物理无输出（假失分）。
     # warm 起点默认往前推 377 帧，只喂不算分。
-    warm = 0 if a.no_warm else max(0, start - 377)
+    # 预热起点：默认往前推 377 帧（够旧 [01] 攒满一个周期 P=376）。
+    # `--no-warm` = 冷启动：TRACK 之前的帧一帧都不喂（复现旧口径）。
+    warm = start if a.no_warm else max(0, start - 377)
     fps_in = 60.0 / a.stride
     win = a.smooth_win or (9 if a.stride == 1 else 5)
 
@@ -103,17 +106,22 @@ def main():
              fps_in, seed, a.hit))
 
     runners = []
-    for nm in [s.strip() for s in a.det.split(",") if s.strip()]:
+    # `--det` 支持 `name:lock_mode`，例如 yolo,yolo:direct —— 一次解码跑两套下游，
+    # 保证 [01] 的推理逐帧完全相同，单变量只差「要不要再套 [03][04]」。
+    for spec in [s.strip() for s in a.det.split(",") if s.strip()]:
+        nm, _, lm = spec.partition(":")
+        lm = lm or "track"
         if nm == "yolo":
             det = YoloDetector(weights=a.weights, imgsz=a.imgsz, fps=fps_in,
                                smooth_win=win)
             bs = a.blind_sec if a.blind_sec is not None else None
-            runners.append(Runner(det, "YOLO win%d" % win, bs))
+            tag = "YOLO win%d" % win + ("" if lm == "track" else "/" + lm)
+            runners.append(Runner(det, tag, bs, lock_mode=lm))
         elif nm == "match":
             # 抽帧时必须按时间戳取 t-P（帧号索引在 30fps 下会漂）；原帧率等价
             det = DiscMatchDetector(period=376, cursor_r=a.cursor_r,
                                     period_sec=(6.2667 if a.stride > 1 else 0.0))
-            runners.append(Runner(det, "DiscMatch", 0.5 * 6.2667))
+            runners.append(Runner(det, "DiscMatch", 0.5 * 6.2667, lock_mode=lm))
         else:
             raise SystemExit("未知 --det %s" % nm)
     for r in runners:
@@ -121,6 +129,10 @@ def main():
         r.stage.lo_seg = start            # 之前一律 TRACK（录像已是盘内裁切图）
         r.stage.seed = seed
         r.pipe._seed_px = seed            # blind_fill 用
+        # 冷启动分支不走 COUNT，`tracker.set_seed` 不会被调用 → 种子轨缺失，
+        # 那是第二个变量。这里显式建一次，保证 warm / no-warm 只差 hist 预热。
+        if r.pipe.tracker is not None:
+            r.pipe.tracker.set_seed(seed)
     print("配置：%s" % " | ".join(r.name for r in runners))
 
     cap = cv2.VideoCapture(a.src)
