@@ -5,9 +5,6 @@ from typing import Callable, Optional
 
 from .schema import TrackState
 
-BLIND_SEC = 6.3        # 盲区时长 = 整周期 P（秒）。实机只有 19fps，按帧数算会盖满整局
-BLIND_FRAMES = 376     # 没有时间戳时（探针直接调 scorer）退回帧数
-
 
 def _default_scorer(tracks, *_args, **_kw):
     """旧打分：只在这一帧有观测的轨里取最高分。
@@ -31,32 +28,26 @@ class ContinuityScorer:
         @40px 全段 34.8% -> 66.4%，@55px 36.2% -> 78.7%
         分段 t>=2P：90.7% / 99.7%（P..2P：75.3% / 95.5%）
 
-    `seed`：TRACK 开头的盲区（还没有 P 秒自己的历史）里，落在起点上的那个峰恒是
-    鬼影（t-P 落在 COUNT 帧，真身还钉在起点），所以先把离 seed 45px 内的轨排掉。
-    实测盲区不做这一步只有 1.7%@40px，做了 82.5%。
-
-    盲区按时长判（`blind_sec`）而不是帧数：实机 19fps，376 帧要 19s > 追踪 18s，
-    按帧数会把「排掉起点附近」这件事拖满整局，真身回到起点时反而被排掉。
+    盲区排除已删（2026-12-05）：旧版在 TRACK 开头 P 秒里「排掉离 seed 45px 内的轨」，
+    理由是起点上的峰是 COUNT 遗留的鬼影。`probe_scorer_cont` 在 rec_success 1085 帧上
+    重测（边界禁峰 55 已生效的现役基线）：
+        cont（排 45px）     全段@55 54.2%  err50 29.2px
+        cont-noseed（不排） 全段@55 80.0%  err50 20.7px
+    这条规则把「起步还贴着起点慢走」的真身一起排掉了。旧注释里的 1.7% 是边界禁峰
+    之前的旧基线，已失效。
     """
 
-    def __init__(self, blind_sec: float = BLIND_SEC,
-                 blind_frames: int = BLIND_FRAMES,
-                 seed_r: float = 45.0) -> None:
-        self.blind_sec = float(blind_sec)
-        self.blind_frames = int(blind_frames)
-        self.seed_r = float(seed_r)
-        self.seed = None            # 石盘坐标（调用方负责换算）
+    def __init__(self) -> None:
+        self.seed = None            # 石盘坐标（只用来清历史）
         self.t0 = None              # seed 那一帧的时间戳
         self._h = []                # 最近几帧锁到的位置（石盘坐标）
-        self._n = 0                 # 进过盲区判定的帧数
 
     # ------------------------------------------------------------------ 状态
     def set_seed(self, seed, t: float = None) -> None:
-        """倒计时给的起点（石盘坐标）。新一局的起点必须把历史一起清掉。"""
+        """新一局起点只用来清历史（盲区排除已删），签名留给 `_seed_if_can`。"""
         self.seed = None if seed is None else (float(seed[0]), float(seed[1]))
         self.t0 = None if t is None else float(t)
         self._h.clear()
-        self._n = 0
 
     def reset(self) -> None:
         self.set_seed(None)
@@ -67,12 +58,6 @@ class ContinuityScorer:
         if not live:
             # 本帧全 miss：历史不清空，COAST 漏一两帧回来还能直接接上外推
             return None
-        if self.seed is not None and self._in_blind(t):
-            keep = [x for x in live
-                    if math.hypot(x.qx - self.seed[0], x.qy - self.seed[1]) > self.seed_r]
-            if keep:                # 全被排掉就退回原集合，绝不能返回空
-                live = keep
-        self._n += 1
         if len(self._h) < 2:
             best = max(live, key=lambda x: (x.score, x.n))
         else:
@@ -83,15 +68,6 @@ class ContinuityScorer:
         if len(self._h) > 4:
             self._h.pop(0)
         return best
-
-    def _in_blind(self, t) -> bool:
-        if t is not None and self.t0 is not None:
-            return (float(t) - self.t0) < self.blind_sec
-        if t is not None and self.t0 is None:
-            # 没有起点时间戳但有时刻：以第一次调用为 0 点
-            self.t0 = float(t)
-            return True
-        return self._n < self.blind_frames
 
 
 class LiePipeline:
