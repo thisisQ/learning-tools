@@ -139,11 +139,16 @@ class LiePipeline:
     CENTER_PX = (375.0, 250.0)
 
     def __init__(self, stage_mgr, detector, tracker, stab, scorer=None,
-                 beam=None, servo=None, lock_mode="track") -> None:
+                 beam=None, servo=None, lock_mode="track",
+                 blind_sec: Optional[float] = None) -> None:
         self.stage = stage_mgr
         self.det = detector
         self.tracker = tracker
         self.stab = stab
+        # 盲区兜底时长（秒）：旧 `[01]` 要攒满整周期 P，TRACK 开头半个周期物理无输出，
+        # 所以默认 0.5P（3.13s）锁死 seed。YOLO 检测器只差一个小 lag（~0.3s），
+        # 传 0 表示「问检测器要」，给了 `blind_sec` 属性就用它（YoloDetector 有）。
+        self.blind_sec = blind_sec
         # "track" = 现役（[03]/[04] 选出来的 lock）
         # "center" / "seed" = B 类实验，绕开选轨直接锁死落点，只用于量底数
         self.lock_mode = lock_mode
@@ -248,12 +253,19 @@ class LiePipeline:
         # 盲区兜底：`hist` 要攒满整周期 P 才出残差，TRACK 开头这半个周期物理上没输出。
         # 真身从盘心 seed 起步、3s 内不出 40px（rec_success 1085 帧实测 @40 22.9%，
         # 0.5P 之后 0%），所以只补前 0.5P，锁死起点就是这段唯一能拿分的动作。
+        # YOLO 检测器不需要整周期：`blind_sec` 由检测器给（≈最短轨长/帧率），
+        # 攒够就交接，剩下的时间交给选真器，不再拿 seed 顶。
         if self._trk_t0 is None:
             self._trk_t0 = t
         blind_fill = False
         if (lock is None or lock.mode == "LOST") and self._seed_px is not None:
-            per = float(getattr(self.det, "period_sec", 6.2667) or 6.2667)
-            if (t - self._trk_t0) < 0.5 * per:
+            bs = self.blind_sec
+            if bs is None:
+                bs = float(getattr(self.det, "blind_sec", 0.0) or 0.0)
+            if bs <= 0.0:                          # 检测器没给 → 老口径 0.5P
+                per = float(getattr(self.det, "period_sec", 6.2667) or 6.2667)
+                bs = 0.5 * per
+            if (t - self._trk_t0) < bs:
                 lock = TargetLock(float(self._seed_px[0]), float(self._seed_px[1]),
                                   "LOCK", 0.5)
                 blind_fill = True

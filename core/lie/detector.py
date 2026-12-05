@@ -49,6 +49,7 @@ from typing import Deque, Dict, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from .assign import assign_min_cost, iou_xywh
 from .schema import Cand
 
 DEFAULT_BOX = 131.0     # 真机白光 bbox 实测 126x127 ~ 131x131
@@ -426,3 +427,273 @@ class DiscMatchDetector:
             out.append((px, py, float(sc)))
             cv2.circle(work, (px, py), self.nms_r, -1.0, -1)
         return out
+
+
+# ---------------------------------------------------------------- YOLO 检测器
+class YoloDetector:
+    """[01] YOLO 候选池 + IoU 串轨 + 多 lag RANSAC 选真 + 坐标中值平滑。
+
+    和 `DiscMatchDetector` 的区别
+    ----------------------------
+    旧的是「整周期残差 + 抹 hist[t-P] 鬼影」，hist 来自自己的输出 → 闭环保不住
+    （圆盘闭环 47.0%、方盘 12.1%）。这条换掉整个判据：**单帧可检**，不依赖周期。
+
+    一帧流程
+    --------
+    1. `model.predict` 出框（conf=0.05，最多 20 个，imgsz=640）→ 盘内坐标；
+    2. IoU 匈牙利串轨（`iou_track=0.35`，gap 补连门限线性放宽），只维护活跃轨；
+    3. 对每个 lag（帧数，按 fps 换算成秒）取 `t - lag` 时刻的轨位置，
+       用**全体长轨**做 RANSAC 刚性拟合扣掉背景公共运动（岩石纹理/诱饵随背景平移）；
+    4. 候选残差 `|cur - A·pre| / lag`，多 lag 取中位数（真身速度恒定 → 各 lag 一致），
+       缺 3 个以上 lag 的候选直接淘汰（闪现框只在小 lag 上有对应）；
+    5. top-1 坐标再做 `smooth_win` 帧**因果中值**（压框抖动，滞后 win/2 帧）。
+
+    离线口径（真值=玩家鼠标，`tools/probe_yolo_pick.py`，tol=50px，win=9）
+        圆盘 rec_success 1262 帧 **67.9%** / 方盘 logs/_sq 1278 帧 **69.8%**
+        零假设（真值错开 300 帧 / 随机点）0.3~4.1%
+
+    坐标
+    ----
+    `detect()` 收到盘内裁切图，输出 `Cand.cx/cy` 也是盘内坐标，和旧检测器一致；
+    `[03]` 内部再 `stab.to_disc()`。本类**没有** `observe_count` / `feed_lock`
+    —— 不再需要整周期历史，pipeline 的 `getattr` 会直接跳过。
+
+    帧率
+    ----
+    `fps` 只用于「帧数 → 秒」换算（lag / 串轨 gap / 最短轨长）。实机 30fps
+    必须传 30，否则 lag 20 会被当成 0.67s 而实际是 0.33s。
+    30fps 建议 `smooth_win=5`：win9 的 4 帧因果中值在 30fps 下滞后 133ms，
+    win5 只有 2 帧 ≈ 67ms（方盘 win5 仍有 69.0%）。
+    """
+
+    name = "yolo"
+
+    def __init__(self, weights: str = "logs/lie_runs/lie_try_v1/weights/best.pt",
+                 imgsz: int = 640, conf: float = 0.05, iou: float = 0.45,
+                 max_boxes: int = 20, iou_track: float = 0.35, max_gap: int = 3,
+                 min_len: int = 15, lags: Sequence[int] = (1, 5, 10, 12, 15, 20),
+                 need_pairs: int = 3, edge_margin: float = 45.0,
+                 smooth_win: int = 9, fps: float = 60.0,
+                 period_sec: float = 6.2667, device: str = "cpu",
+                 verbose: bool = False) -> None:
+        self.weights = weights
+        self.imgsz = int(imgsz)
+        self.conf = float(conf)
+        self.iou = float(iou)
+        self.max_boxes = int(max_boxes)
+        self.iou_track = float(iou_track)
+        self.fps = float(fps) if fps > 0 else 60.0
+        self.lags = tuple(int(v) for v in lags)
+        self.need_pairs = int(need_pairs)
+        self.edge_margin = float(edge_margin)
+        self.smooth_win = max(1, int(smooth_win))
+        self.period_sec = float(period_sec)
+        self.device = device
+        self.verbose = bool(verbose)
+        # 帧数门限按 fps 折算，保证 30fps 下语义等价（15 帧@60 = 7.5 帧@30）
+        self._min_len = max(4, int(round(min_len * self.fps / 60.0)))
+        self._max_gap = max(1, int(round(max_gap * self.fps / 60.0)))
+        # 时间窗容差：跨帧找 `t - lag` 时最多容 1.5 帧（实机时间戳有抖动）
+        self._tol = 1.5 / self.fps
+
+        self._model = None
+        self._tracks: list = []          # [{"tid": int, "pts": [(t,x,y,conf,w,h), ...]}]
+        self._next_tid = 0
+        self._wh = (750, 500)            # 最近一帧盘内图尺寸（贴边过滤用）
+        self._win: Deque[Tuple[float, float]] = deque(maxlen=self.smooth_win)
+        self.last_peaks: list = []       # [(x, y, score)] 本帧输出（调试/可视化）
+        self.last_score: Optional[float] = None
+        self.last_n_lag = 0
+        self.n_frames = 0
+
+    # ------------------------------------------------------------ 状态
+    @property
+    def blind_sec(self) -> float:
+        """TRACK 开局要用 seed 顶多久：攒够一个最短轨 + 2 帧就能出第一次投票。"""
+        return (self._min_len + 2) / self.fps
+
+    def reset(self) -> None:
+        self._tracks = []
+        self._next_tid = 0
+        self._win.clear()
+        self.last_peaks = []
+        self.last_score = None
+        self.last_n_lag = 0
+        self.n_frames = 0
+
+    def set_cursor(self, _xy: Optional[Tuple[float, float]]) -> None:
+        """接口兼容：YOLO 不用绿准心，忽略。"""
+
+    # ------------------------------------------------------------ 主流程
+    def detect(self, arena_bgr: np.ndarray, t: float) -> Sequence[Cand]:
+        t = float(t)
+        self.n_frames += 1
+        self.last_peaks = []
+        self.last_score = None
+        self.last_n_lag = 0
+        self._wh = (int(arena_bgr.shape[1]), int(arena_bgr.shape[0]))
+        boxes = self._infer(arena_bgr)
+        self._step(t, boxes)
+        pick = self._pick(t)
+        if pick is None:
+            return []
+        (x, y), score, n_lag = pick
+        self._win.append((x, y))
+        if len(self._win) >= 3:
+            mx = float(np.median([p[0] for p in self._win]))
+            my = float(np.median([p[1] for p in self._win]))
+        else:
+            mx, my = x, y
+        self.last_peaks = [(mx, my, score)]
+        self.last_score = score
+        self.last_n_lag = n_lag
+        return [Cand(mx, my, DISC_BOX, DISC_BOX, 1.0)]
+
+    # ------------------------------------------------------------ YOLO
+    def _ensure_model(self):
+        if self._model is None:
+            from ultralytics import YOLO     # torch 4s 起，只在真用时导入
+            self._model = YOLO(self.weights)
+        return self._model
+
+    def _infer(self, arena_bgr: np.ndarray) -> list:
+        model = self._ensure_model()
+        r = model.predict(arena_bgr, imgsz=self.imgsz, conf=self.conf,
+                          iou=self.iou, verbose=self.verbose,
+                          device=self.device)[0]
+        boxes = []
+        if r.boxes is not None and len(r.boxes) > 0:
+            for (x1, y1, x2, y2), c in zip(r.boxes.xyxy.cpu().numpy(),
+                                          r.boxes.conf.cpu().numpy()):
+                boxes.append(((x1 + x2) * 0.5, (y1 + y2) * 0.5, float(c),
+                              float(x2 - x1), float(y2 - y1)))
+            boxes.sort(key=lambda b: -b[2])
+            boxes = boxes[:self.max_boxes]
+        return boxes
+
+    # ------------------------------------------------------------ 串轨
+    def _step(self, t: float, dets: list) -> None:
+        """IoU 匈牙利单步；语义与 `probe_yolo_pick.match_tracks` 一致（只维持活跃轨）。"""
+        fps = self.fps
+        # 修剪：超出 max_gap+1 帧没更新的轨直接丢，列表不会无限涨
+        self._tracks = [tr for tr in self._tracks
+                        if (t - tr["pts"][-1][0]) * fps <= self._max_gap + 1]
+        if not dets:
+            return
+        live = self._tracks
+        used = set()
+        if live:
+            C = np.full((len(live), len(dets)), 1e6, np.float64)
+            for r, tr in enumerate(live):
+                lt, lx, ly, _c, lw, lh = tr["pts"][-1]
+                gap = max(1, int(round((t - lt) * fps)))
+                lim = self.iou_track if gap == 1 else max(0.12, self.iou_track - 0.08 * (gap - 1))
+                if lw > 0:
+                    for c, d in enumerate(dets):
+                        v = iou_xywh((lx, ly, lw, lh), (d[0], d[1], d[3], d[4]))
+                        if v >= lim:
+                            C[r, c] = 1.0 - v
+                else:
+                    lim_d = 12.0 * gap
+                    for c, d in enumerate(dets):
+                        dist = math.hypot(d[0] - lx, d[1] - ly)
+                        if dist <= lim_d:
+                            C[r, c] = dist
+            for r, c in assign_min_cost(C):
+                if C[r, c] >= 1e6:
+                    continue
+                d = dets[c]
+                live[r]["pts"].append((t, d[0], d[1], d[2], d[3], d[4]))
+                used.add(c)
+        for c, d in enumerate(dets):
+            if c in used:
+                continue
+            self._tracks.append({"tid": self._next_tid,
+                                 "pts": [(t, d[0], d[1], d[2], d[3], d[4])]})
+            self._next_tid += 1
+
+    def _point_at(self, tr: dict, tl: float):
+        """返回轨上时间最接近 `tl` 的点（容 `_tol`），没有就 None。"""
+        tol = self._tol
+        for p in reversed(tr["pts"]):
+            if p[0] <= tl + tol:
+                return p if (tl - p[0]) <= tol else None
+        return None
+
+    # ------------------------------------------------------------ 选真
+    def _pick(self, t: float):
+        """多 lag 残差投票 → (top1_xy, score, 用了几个 lag)。没票返回 None。"""
+        long_tr = [tr for tr in self._tracks
+                   if len(tr["pts"]) >= self._min_len
+                   and abs(tr["pts"][-1][0] - t) <= self._tol]
+        if not long_tr:
+            return None
+        m = self.edge_margin
+        w, h = self._wh
+        cand = [tr for tr in long_tr
+                if m <= tr["pts"][-1][1] <= w - m and m <= tr["pts"][-1][2] <= h - m]
+        if not cand:
+            return None
+
+        scores: Dict[int, list] = {}
+        xy: Dict[int, Tuple[float, float]] = {}
+        n_lag = 0
+        for L in self.lags:
+            tl = t - L / self.fps
+            src, dst, cand_pre = [], [], []
+            for tr in long_tr:
+                p_pre = self._point_at(tr, tl)
+                if p_pre is None:
+                    continue
+                p_cur = tr["pts"][-1]
+                src.append((p_pre[1], p_pre[2]))
+                dst.append((p_cur[1], p_cur[2]))
+            if len(src) < 4:
+                continue
+            A = _rigid(src, dst)
+            if A is None:
+                continue
+            n_lag += 1
+            cur_pts = np.asarray([(tr["pts"][-1][1], tr["pts"][-1][2]) for tr in cand],
+                                 np.float32)
+            pre_pts = []
+            keep = []
+            for k, tr in enumerate(cand):
+                p_pre = self._point_at(tr, tl)
+                if p_pre is None:
+                    continue
+                keep.append(k)
+                pre_pts.append((p_pre[1], p_pre[2]))
+            if not keep:
+                continue
+            pre_pts = np.asarray(pre_pts, np.float32)
+            cur_k = cur_pts[keep]
+            al = np.hstack([pre_pts, np.ones((len(pre_pts), 1), np.float32)]) @ A.T
+            resid = np.linalg.norm(cur_k - al, axis=1) / max(1, L)
+            for j, k in enumerate(keep):
+                ti = cand[k]["tid"]
+                scores.setdefault(ti, []).append(float(resid[j]))
+                xy[ti] = (float(cur_k[j, 0]), float(cur_k[j, 1]))
+        if n_lag < self.need_pairs:
+            return None
+        best_s, best_ti = -1.0, None
+        for ti, vals in scores.items():
+            if len(vals) < self.need_pairs:
+                continue
+            s = float(np.median(vals))
+            if s > best_s:
+                best_s, best_ti = s, ti
+        if best_ti is None or best_ti not in xy:
+            return None
+        return xy[best_ti], best_s, n_lag
+
+
+def _rigid(src, dst):
+    """RANSAC 部分仿射（旋转+平移+等比缩放），返回 2x3 矩阵或 None。"""
+    if len(src) < 4:
+        return None
+    A, _inl = cv2.estimateAffinePartial2D(
+        np.asarray(src, np.float32), np.asarray(dst, np.float32),
+        method=cv2.RANSAC, ransacReprojThreshold=3.0, maxIters=500,
+        confidence=0.995)
+    return A
