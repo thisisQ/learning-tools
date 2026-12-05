@@ -74,7 +74,9 @@ class Labeler:
         sp, p = self.items[self.i]
         self.img = imread_u(p)
         if self.img is None:
-            raise SystemExit("读不到图：%s" % p)
+            # 单张读不出来也不许杀进程：用灰底顶上，让人能按 d 跳过
+            print("!! 读不出图，已跳过显示：%s" % p)
+            self.img = np.zeros((500, 750, 3), np.uint8)
         self.h, self.w = self.img.shape[:2]
         self.boxes = []
         lp = self.label_path(sp, p)
@@ -171,7 +173,8 @@ class Labeler:
         done = sum(1 for s, q in self.items
                    if os.path.getsize(self.label_path(s, q)) > 0)
         hud = ("[%d/%d] %s/%s   boxes=%d   x%.2g   labeled=%d   "
-               "(L-drag=box  R-click=del  a/d=prev/next  +/-=zoom  u=undo  c=clear  q=quit)"
+               "(L-drag=box  R-click=del  a/d=prev/next  +/-=zoom  u=undo  c=clear  "
+               "q=save&quit, NOT the window X)"
                % (self.i + 1, len(self.items), sp, os.path.basename(p),
                   len(self.boxes), sc, done))
         cv2.rectangle(vis, (0, 0), (vis.shape[1], 26), (32, 32, 32), -1)
@@ -180,37 +183,62 @@ class Labeler:
         cv2.imshow(self.win, vis)
 
     def run(self):
-        while True:
-            self.draw()
-            k = cv2.waitKeyEx(20)          # waitKeyEx 才拿得到方向键的扩展码
-            if k == -1:
-                continue
-            if k in (ord('q'), 27):
-                self.save()
-                self.remember()
-                break
-            elif k in (ord('d'), 32, 2555904, 2621440):   # d / 空格 / → / ↓
-                self.goto(1)
-                self.remember()
-            elif k in (ord('a'), 2424832, 2490368):       # a / ← / ↑
-                self.goto(-1)
-                self.remember()
-            elif k in (ord('+'), ord('=')):
-                self.si = min(len(SCALES) - 1, self.si + 1)
-                self.scale = SCALES[self.si]
-            elif k in (ord('-'), ord('_')):
-                self.si = max(0, self.si - 1)
-                self.scale = SCALES[self.si]
-            elif k == ord('u'):
-                if self.boxes:
-                    self.boxes.pop()
+        """主循环。三处保护：
+        1. 窗口被点 X：getWindowProperty 检测到不可见就保存退出，不再让 imshow 抛异常；
+        2. 任何异常都写 _label.log 并保存，绝不静默退出；
+        3. finally 兜底 save + remember。
+        """
+        import traceback
+        log = os.path.join(self.root, "_label.log")
+        try:
+            while True:
+                self.draw()
+                try:
+                    vis = cv2.getWindowProperty(self.win, cv2.WND_PROP_VISIBLE)
+                except cv2.error:
+                    vis = 0.0
+                if vis < 1:
+                    print("窗口被关闭，已保存，重新打开会回到第 %d 张" % (self.i + 1))
+                    break
+                k = cv2.waitKeyEx(20)          # waitKeyEx 才拿得到方向键的扩展码
+                if k == -1:
+                    continue
+                if k in (ord('q'), 27):
+                    break
+                elif k in (ord('d'), 32, 2555904, 2621440):   # d / 空格 / → / ↓
+                    self.goto(1)
+                    self.remember()
+                elif k in (ord('a'), 2424832, 2490368):       # a / ← / ↑
+                    self.goto(-1)
+                    self.remember()
+                elif k in (ord('+'), ord('=')):
+                    self.si = min(len(SCALES) - 1, self.si + 1)
+                    self.scale = SCALES[self.si]
+                elif k in (ord('-'), ord('_')):
+                    self.si = max(0, self.si - 1)
+                    self.scale = SCALES[self.si]
+                elif k == ord('u'):
+                    if self.boxes:
+                        self.boxes.pop()
+                        self.save()
+                elif k == ord('c'):
+                    self.boxes = []
                     self.save()
-            elif k == ord('c'):
-                self.boxes = []
+        except BaseException:
+            try:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(traceback.format_exc() + "\n")
+            except OSError:
+                pass
+            raise
+        finally:
+            try:
                 self.save()
-        cv2.destroyAllWindows()
-        self.save()
-        print("已保存。标注结果：%s/labels/{train,val}" % self.root)
+                self.remember()
+            except Exception:
+                pass
+            cv2.destroyAllWindows()
+            print("已保存。标注结果：%s/labels/{train,val}" % self.root)
 
 
 def main():
