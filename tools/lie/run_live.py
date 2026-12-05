@@ -318,6 +318,35 @@ def run(a) -> int:
     if a.rec:
         rec_dir = os.path.join(a.rec, "rec_%s" % time.strftime("%H%M%S"))
         os.makedirs(rec_dir, exist_ok=True)
+
+    # 逐帧 trace：rec 每 3 帧抽 1（10fps），离线候选与实机 30fps 根本不是一批，
+    # 第 27 局就是这样对不上（离线 6.38s 三候选含真身并选对，实机同刻锁到 244px 外）。
+    # csv 只有几十字节/行，64KB 缓冲、退出才 close，主循环不做任何 flush。
+    trace_fh = None
+    if a.trace:
+        trace_fh = open(a.trace, "w", encoding="utf-8", buffering=1 << 16)
+        trace_fh.write("n,t,phase,ox,oy,cands,tracks,best_tid,"
+                       "lock_x,lock_y,lock_mode\n")
+
+        def _trace(t_, cs, trks, best, lock, ox_, oy_):
+            # `Cand` 只有 conf（没有 score）；[03] 的判真分挂在 track 上。
+            # 所以 cands 列写 `x y conf`、tracks 列写 `tid qx qy score n miss`：
+            # 「真身压根没进 cands」和「进了 cands 但被起轨/选轨放跑」是两种病，
+            # 这两列分开看才判得出来。
+            trace_fh.write(
+                "%d,%.3f,TRACK,%.1f,%.1f,%s,%s,%d,%.1f,%.1f,%s\n" % (
+                    n + 1, t_, ox_, oy_,
+                    "|".join("%.0f %.0f %.2f" % (c.cx, c.cy, c.conf) for c in cs),
+                    "|".join("%d %.0f %.0f %.2f %d %d"
+                             % (x.tid, x.qx, x.qy, x.score, x.n, x.miss)
+                             for x in trks),
+                    best.tid if best is not None else -1,
+                    lock.x if lock is not None else -1.0,
+                    lock.y if lock is not None else -1.0,
+                    lock.mode if lock is not None else "NONE"))
+
+        pipe.on_tick = _trace
+        print("逐帧 trace -> %s" % a.trace)
     print("\n>>> 就绪，可以输入 !devtest 了（现在开始盯屏）")
     print("%5s %7s %-6s %-11s %-22s %-9s %6s" %
           ("帧", "t(s)", "phase", "arena", "lock", "state", "rec"))
@@ -456,6 +485,8 @@ def run(a) -> int:
         stop.set()              # 先停抓屏线程，再放 GDI 句柄（否则 release 后它还在 BitBlt）
         th.join(timeout=1.0)
         grab.release()
+        if trace_fh is not None:
+            trace_fh.close()    # 全程不 flush，退出时一次落盘
 
     if dts:
         arr = np.array(dts) * 1000.0
@@ -594,6 +625,10 @@ def main(argv=None) -> int:
     ap.add_argument("--dump", default="", help="存 COUNT/TRACK/DONE 首帧的目录")
     ap.add_argument("--rec", default="",
                     help="把 COUNT+TRACK 段每帧石盘裁切存盘（JPEG），供离线复算")
+    ap.add_argument("--trace", default="",
+                    help="逐帧候选/选轨 csv（诊断实机 30fps 现场用，约每帧 1 行）。"
+                         "rec 每 3 帧抽 1 张＝10fps，离线候选与实机 30fps 对不上；"
+                         "这份 trace 才是实机真实现场。")
     ap.add_argument("--log", default="logs", help="整局日志目录，空=不写")
     ap.add_argument("--server-log", default=DEFAULT_LOG)
     ap.add_argument("--log-every", type=int, default=20)
