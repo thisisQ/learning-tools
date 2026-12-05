@@ -31,8 +31,8 @@ import cv2
 import numpy as np
 
 from core.lie.stabilizer import Stabilizer
-from core.lie.stage_seed import (BOTTOM_EXCLUDE, SEED_EMA, TOP_EXCLUDE,
-                                 WHITE_ON)
+from core.lie.stage_seed import (BOTTOM_EXCLUDE, EDGE_EX, SEED_EMA,
+                                 TOP_EXCLUDE, WHITE_ON)
 
 NAME = re.compile(r"^(\d+)_([\d.]+)\.jpg$")
 EDGE_W = 3          # 贴边白线判定的列宽
@@ -49,20 +49,22 @@ def frames(d):
 
 
 def measure_white(gray):
-    """照抄 `stage_seed._measure_white`，额外返回贴边列面积与均分。"""
-    roi = gray[TOP_EXCLUDE:-BOTTOM_EXCLUDE, :]
+    """照抄 `stage_seed._measure_white`（含 `:-EDGE_EX` 右切片），
+    额外返回「未裁时贴边列面积」用来展示污染源本身。"""
+    full = gray[TOP_EXCLUDE:-BOTTOM_EXCLUDE, :]
+    edge_area = int((full > WHITE_ON).astype(np.uint8)[:, -EDGE_W:].sum())
+    roi = full[:, :-EDGE_EX]
     mask = (roi > WHITE_ON).astype(np.uint8)
     cnt = int(mask.sum())
     if cnt < 200:
-        return None, cnt, 0, 0
+        return None, cnt, edge_area, 0
     n, _, st, cent = cv2.connectedComponentsWithStats(mask)
     if n <= 1:
-        return None, cnt, 0, 0
+        return None, cnt, edge_area, 0
     bi = max(range(1, n), key=lambda i: st[i, cv2.CC_STAT_AREA])
     area = int(st[bi, cv2.CC_STAT_AREA])
     cx = float(cent[bi][0])
     cy = float(cent[bi][1]) + TOP_EXCLUDE
-    edge_area = int(mask[:, -EDGE_W:].sum())
     if area < 150:
         return None, cnt, edge_area, area
     return (cx, cy), cnt, edge_area, area
@@ -100,8 +102,8 @@ def run(d, track_t, period_sec, verbose):
                      edge_area, area, stab.ox, stab.oy))
 
     print("===== %s =====" % d)
-    print("  WHITE_ON=%d  TOP_EXCLUDE=%d  贴边列宽=%d  SEED_EMA=%.2f"
-          % (WHITE_ON, TOP_EXCLUDE, EDGE_W, SEED_EMA))
+    print("  WHITE_ON=%d  TOP_EXCLUDE=%d  EDGE_EX=%d  贴边列宽=%d  SEED_EMA=%.2f"
+          % (WHITE_ON, TOP_EXCLUDE, EDGE_EX, EDGE_W, SEED_EMA))
     if pts:
         xs = np.array([x[1] for x in pts])
         ys = np.array([x[2] for x in pts])
@@ -112,6 +114,14 @@ def run(d, track_t, period_sec, verbose):
         if t_switch is not None:
             print("  >>> 实际点 t=%.2f 起质心跳到右边缘（TRACK 起点 %.2f，提前 %.2fs）"
                   % (t_switch, track_t, track_t - t_switch))
+        else:
+            print("  >>> 质心全程未跳到右边缘（裁掉 EDGE_EX 后污染源已断）")
+        tail = pts[-5:]
+        print("  COUNT 末 5 帧质心：%s"
+              % "  ".join("%.0f,%.0f" % (p[1], p[2]) for p in tail))
+        hurt = [p for p in pts if max(abs(p[1] - 375.0), abs(p[2] - 250.0)) > 30.0]
+        print("  离盘心 >30px 的 COUNT 帧：%d / %d"
+              % (len(hurt), len(pts)))
         if ema is not None:
             print("  EMA 推出的 seed = (%.0f, %.0f)，距盘心 (375,250) %.0fpx"
                   % (ema[0], ema[1], np.hypot(ema[0] - 375.0, ema[1] - 250.0)))
