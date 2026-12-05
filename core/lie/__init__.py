@@ -17,7 +17,8 @@ from .schema import Cand, TargetLock, TrackState          # noqa: F401
 from .stabilizer import Stabilizer                        # noqa: F401
 from .beam import BeamFilter                              # noqa: F401
 from .servo import MouseServo                             # noqa: F401
-from .detector import DiscMatchDetector, NullDetector, TruthDetector  # noqa: F401
+from .detector import (DiscMatchDetector, NullDetector,  # noqa: F401
+                       TruthDetector, YoloDetector)
 from .tracker import DiscTracker2                         # noqa: F401
 from .stage_seed import StageManager, StageOut            # noqa: F401
 from .pipeline import LiePipeline                         # noqa: F401
