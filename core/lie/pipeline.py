@@ -295,7 +295,8 @@ class LiePipeline:
         # 真正喂给 [05] 的那个落点，跟日志里的 (x,y,mode) 逐帧对得上。
         if self.on_tick is not None:
             self.on_tick(t, cands, tracks, best, lock,
-                         self.stab.ox, self.stab.oy)
+                         self.stab.ox, self.stab.oy,
+                         self._seed_px, out.arena_xy)
         return lock
 
 
