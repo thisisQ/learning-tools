@@ -293,7 +293,8 @@ def run(a) -> int:
     pipe = LiePipeline(
         stage,
         DiscMatchDetector(period_sec=a.period_sec, resp_min=a.resp_min),
-        DiscTracker2(), Stabilizer(), beam=BeamFilter(), servo=servo)
+        DiscTracker2(), Stabilizer(), beam=BeamFilter(), servo=servo,
+        lock_mode=a.lock_mode)
 
     log_off = os.path.getsize(a.server_log) if os.path.isfile(a.server_log) else 0
     dump = a.dump
@@ -596,6 +597,10 @@ def main(argv=None) -> int:
     ap.add_argument("--log", default="logs", help="整局日志目录，空=不写")
     ap.add_argument("--server-log", default=DEFAULT_LOG)
     ap.add_argument("--log-every", type=int, default=20)
+    ap.add_argument("--lock-mode", default="track",
+                    choices=("track", "center", "seed"),
+                    help="B 类实验：center=死锁盘心(375,250)、"
+                         "seed=死锁 COUNT 末白形质心；默认 track 为现役")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()

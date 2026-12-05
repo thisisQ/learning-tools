@@ -78,12 +78,19 @@ class ContinuityScorer:
 class LiePipeline:
     """五重寻真总装编排器。"""
 
+    # 盘内中心：750x500 arena 的正中。实测 live13 COUNT 段白形质心
+    # 在 (373.5~374.2, 249.4~250.4)，与它差 1.2~1.6px。
+    CENTER_PX = (375.0, 250.0)
+
     def __init__(self, stage_mgr, detector, tracker, stab, scorer=None,
-                 beam=None, servo=None) -> None:
+                 beam=None, servo=None, lock_mode="track") -> None:
         self.stage = stage_mgr
         self.det = detector
         self.tracker = tracker
         self.stab = stab
+        # "track" = 现役（[03]/[04] 选出来的 lock）
+        # "center" / "seed" = B 类实验，绕开选轨直接锁死落点，只用于量底数
+        self.lock_mode = lock_mode
         # 默认装 ContinuityScorer：`max(score)` 每帧重新赌峰，是 78%->47% 的病根
         self.scorer: Callable = scorer or ContinuityScorer()
         self.beam = beam
@@ -189,6 +196,21 @@ class LiePipeline:
                                   "LOCK", 0.5)
                 blind_fill = True
 
+        # B 类实验：把 [03]/[04] 的选轨结果短路成固定落点。
+        # 目的不是上线，是量出「纯锁盘心」的 meanErrorPx 底数，判断整条追踪链
+        # 到底是正贡献还是负贡献（马斯克第 2 步：该删的东西别优化）。
+        # 位置刻意放在 blind_fill 之后、servo.step 之前：前面的 [01]~[04] 照常
+        # 全跑，帧率与时序跟现役完全对齐，单变量只差"控鼠落点"。
+        forced = False
+        if self.lock_mode in ("center", "seed"):
+            if self.lock_mode == "seed" and self._seed_px is not None:
+                fx, fy = float(self._seed_px[0]), float(self._seed_px[1])
+            else:
+                # B2 兜底：某局没采到 COUNT 白形质心就退回盘心，别在解包处炸
+                fx, fy = self.CENTER_PX
+            lock = TargetLock(fx, fy, "LOCK", 1.0)
+            forced = True
+
         # [05] 先跑：跳变门在 servo 里，它判为毛刺的 lock 不能回灌 hist
         jumped = False
         if lock is not None and self.servo is not None:
@@ -199,7 +221,10 @@ class LiePipeline:
         # `servo is None`（离线回归不带控鼠）时 jumped 恒 False，行为不变。
         # `blind_fill` 是补出来的起点，不是 [01] 看到的东西，回灌会把错位置
         # 当成「P 秒前真身」写进抹洞表，下一周期连锁抹偏。
-        if lock is not None and lock.mode != "LOST" and not jumped and not blind_fill:
+        # `forced`（B 类实验）同理：固定落点不是 [01] 的观测，回灌等于自己
+        # 在盘心钉一个洞，那就不止一个变量了。
+        if (lock is not None and lock.mode != "LOST" and not jumped
+                and not blind_fill and not forced):
             feed = getattr(self.det, "feed_lock", None)
             if feed is not None:
                 feed((lock.x, lock.y))
