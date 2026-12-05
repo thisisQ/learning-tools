@@ -26,6 +26,14 @@ from core.lie_legacy import (
 
 from .assets_ui import EffectMatcher, LieUIAssets
 
+# arena 裁切把窗口最右一列（x=W-1，整列 339 像素灰度 249）一起切了进来，
+# 它恒 > WHITE_ON=210。COUNT 前段白形面积比它大所以没事；TRACK 切换前
+# 0.01~0.04s 白形被水波折射打碎、面积掉到 <339，最大连通域就换成这条白边，
+# 质心 (749,325) 经 SEED_EMA=0.35 把 seed 从 (374,250) 拖到
+# (526,263)/(496,275)/(592,286)（第 22/24/26 局实测，偏 124~220px），
+# 盲区兜底随后就锁在这个错点上。右切片不改变 cx 原点，不需要补偿。
+EDGE_EX = 3
+
 
 @dataclass
 class StageOut:
@@ -60,12 +68,13 @@ class StageManager:
 
     # ---------------------------------------------------------------- 白光
     def _measure_white(self, arena_bgr: np.ndarray):
-        """扣掉顶部倒计时带(156px)和底部 UI 线(5px)，提取实心纯白真身质心。
+        """扣掉顶部倒计时带(156px)、底部 UI 线(5px)、右侧窗口白边(EDGE_EX)，
+        提取实心纯白真身质心。
 
         返回 (质心或 None, 亮像素总数)。质心是**盘内坐标**。
         """
         gray = cv2.cvtColor(arena_bgr, cv2.COLOR_BGR2GRAY)
-        roi = gray[TOP_EXCLUDE:-BOTTOM_EXCLUDE, :]
+        roi = gray[TOP_EXCLUDE:-BOTTOM_EXCLUDE, :-EDGE_EX]
         mask = (roi > WHITE_ON).astype(np.uint8)
         cnt = int(mask.sum())
         if cnt < 200:
