@@ -31,6 +31,12 @@
     python tools/lie/run_live.py --dry               # 对坐标（游戏已开、站在测谎区）
     python tools/lie/run_live.py --dry --dump logs/_live
     python tools/lie/run_live.py --send              # 真闭环（板子插好）
+
+`[01]` 默认 YOLO（`--det yolo`），旧链 `--det discmatch` 留作回退开关。
+YOLO 的 `lag / min_len / max_gap` 都是**帧数**，按帧率折算——所以开机先做
+「带载标定」：拿真实帧跑 20 帧 `阶段机+[02b]+[01]+[03][04]`，量真实吞吐再回写。
+空量 20 帧（IDLE 只有 BitBlt，~60fps）会给出假 60，进局实际 30~45fps 就折算错一倍。
+标定不符可用 `--fps` 覆盖；结算时会把「标定 fps vs 本局实测」一起打出来。
 """
 
 from __future__ import annotations
@@ -59,7 +65,7 @@ from core.capture import ScreenCapture
 from core.input_driver import InputDriver, cursor_pos
 
 from core.lie.beam import BeamFilter
-from core.lie.detector import DiscMatchDetector, NullDetector
+from core.lie.detector import DiscMatchDetector, NullDetector, YoloDetector
 from core.lie.pipeline import LiePipeline
 from core.lie.servo import MouseServo, load_glove
 from core.lie.stabilizer import Stabilizer
@@ -187,6 +193,78 @@ class _Tee:
                 pass
 
 
+def _arena_rect(stage, frame):
+    """当前石盘裁切框；定位器没命中就用帧心 750x500。
+
+    标定只需要「喂给 YOLO 的图尺寸对得上」，所以定位器空手时用帧心近似即可，
+    不必等它命中（IDLE 段本来就没有石盘）。
+    """
+    hit = getattr(getattr(stage, "locator", None), "_last", None)
+    h, w = frame.shape[:2]
+    if hit is not None:
+        try:
+            ax, ay, aw, ah = hit.arena()
+            ax, ay = max(0, min(int(ax), w - 1)), max(0, min(int(ay), h - 1))
+            aw, ah = max(1, min(int(aw), w - ax)), max(1, min(int(ah), h - ay))
+            return ax, ay, aw, ah
+        except Exception:
+            pass
+    aw, ah = min(750, w), min(500, h)
+    return (w - aw) // 2, (h - ah) // 2, aw, ah
+
+
+def _measure_loaded(pipe, q, stop, n_frames, include_servo):
+    """带载标定：拿真实帧跑「阶段机 + [02b] + [01] + [03] + [04]（+[05]）」一整条
+    TRACK 路径，量帧间 dt 折算成真实 fps。
+
+    为什么不能空量（开工量 20 帧那个坑）
+    ------------------------------------
+    开机 IDLE 段只跑 BitBlt，跟着 vsync 是 ~60fps；一进 TRACK 叠上 YOLO 立刻
+    涨到 20~24ms/帧 → 30~45fps。空量出来的 60 传进 `YoloDetector(fps=60)`，等于
+    `lag / min_len / max_gap` 全按 60 折算，进局实际 30fps 就错一倍 —— 就是圆盘
+    30fps 从 64.7% 掉回 52.9% 那个坑。所以这里**必须带载**量，顺便把 YOLO 权重
+    也预热了（首帧含模型加载，单独记下来不参与统计）。
+
+    返回 (fps_p50, fps_p90, dt_ms 数组, 首帧耗时ms)；样本不足返回 (None, None, ..)。
+    """
+    det, stage, stab = pipe.det, pipe.stage, pipe.stab
+    starts, first_ms, tries = [], None, 0
+    while len(starts) < n_frames and not stop.is_set() and tries < n_frames * 4:
+        tries += 1
+        try:
+            t_g, frame = q.get(timeout=2.0)
+        except queue.Empty:
+            break
+        if frame is None or min(frame.shape[:2]) < 100:
+            continue
+        t_s = time.perf_counter()
+        stage.update(frame, t_g)              # 阶段机每帧成本也算进去
+        ax, ay, aw, ah = _arena_rect(stage, frame)
+        arena = frame[ay:ay + ah, ax:ax + aw]
+        if arena.size:
+            stab.step(arena)
+            cands = det.detect(arena, t_g)
+            if cands:
+                trks = pipe.tracker.update(t_g, arena, cands, stab)
+                best = pipe.scorer(trks, t_g)
+                if pipe.beam is not None:
+                    lk = pipe.beam.update(t_g, best, stab)
+                    if lk is not None and include_servo and pipe.servo is not None:
+                        pipe.servo.step((ax, ay), arena, lk, t_g)
+        t_e = time.perf_counter()
+        if first_ms is None:
+            first_ms = (t_e - t_s) * 1e3
+        starts.append(t_s)
+    # 丢掉前两个间隔：第一个含模型加载，第二个含首次 JIT/内存分配
+    dts = [starts[i] - starts[i - 1] for i in range(2, len(starts))]
+    pipe.reset()                              # 标定期的轨/偏移不进正式局
+    if len(dts) < 4:
+        return None, None, np.zeros(0), first_ms
+    v = np.asarray(dts) * 1e3
+    return (1000.0 / float(np.percentile(v, 50)),
+            1000.0 / float(np.percentile(v, 90)), v, first_ms)
+
+
 def run(a) -> int:
     fh = None
     if a.log:
@@ -290,11 +368,60 @@ def run(a) -> int:
     # 检测器按时间戳取 t-period_sec 那一帧（见 detector._pick_lag）。
     print("整周期 %.3fs（按时间戳取参考帧，不依赖帧率）" % a.period_sec)
 
-    pipe = LiePipeline(
-        stage,
-        DiscMatchDetector(period_sec=a.period_sec, resp_min=a.resp_min),
-        DiscTracker2(), Stabilizer(), beam=BeamFilter(), servo=servo,
-        lock_mode=a.lock_mode)
+    if a.det != "yolo" and a.lock_mode == "direct":
+        print("--lock-mode direct 只对 yolo 有意义（旧链一次吐多个候选）")
+        return 1
+    fps_hint = float(a.fps) if a.fps > 0 else 60.0
+    if a.det == "yolo":
+        det = YoloDetector(weights=a.weights, imgsz=a.imgsz, fps=fps_hint,
+                           device="cpu")
+        if a.smooth_win > 0:
+            det.set_smooth(a.smooth_win)
+        blind = None                 # 问检测器要：(min_len+2)/fps ≈ 0.28s
+        print("[01] YOLO  %s  imgsz=%d" % (a.weights, a.imgsz))
+    else:
+        det = DiscMatchDetector(period_sec=a.period_sec, resp_min=a.resp_min)
+        blind = 0.5 * a.period_sec   # 旧链要攒整周期 hist，开头半个周期物理无输出
+        print("[01] DiscMatch（旧链，回退开关）")
+
+    pipe = LiePipeline(stage, det, DiscTracker2(), Stabilizer(),
+                       beam=BeamFilter(), servo=servo,
+                       lock_mode=a.lock_mode, blind_sec=blind)
+
+    calib_fps = 0.0
+    if a.det == "yolo" and a.fps <= 0:
+        print("带载标定：%d 帧真实负担（阶段机+[02b]+[01]+[03][04]%s）…"
+              % (a.calib_frames, "" if a.send else "+[05]"))
+        f50, f90, ms, first_ms = _measure_loaded(
+            pipe, q, stop, int(a.calib_frames), include_servo=not a.send)
+        if f50 is None:
+            calib_fps = 30.0
+            print("  样本不足（%d 帧）→ 退回 30fps；可用 --fps 手动覆盖" % len(ms))
+        else:
+            calib_fps = f50
+            print("  dt p50 %.1fms p90 %.1fms  → %.1ffps（保守口径 %.1ffps）"
+                  "  首帧含预热 %.0fms"
+                  % (np.median(ms), np.percentile(ms, 90), f50, f90,
+                     first_ms or 0.0))
+            if a.send:
+                print("  注：--send 下标定不含串口写入（约 +1~2ms），实跑略低正常")
+            if not (20.0 <= calib_fps <= 62.0):
+                # 标定值会被折算进 lag/min_len/max_gap，离谱的值等于把判据调坏；
+                # 只告警不封顶（机器更慢是真的），留给 --fps 人工兜。
+                print("  警告：标定 %.1ffps 超出常见区间 20~62，"
+                      "下一局建议 --fps 手动指定" % calib_fps)
+        det.set_fps(calib_fps)
+        if a.smooth_win > 0:
+            det.set_smooth(a.smooth_win)
+    elif a.det == "yolo":
+        calib_fps = float(a.fps)
+        det.set_fps(calib_fps)
+        print("帧率用 --fps 指定 %.1f（跳过标定）" % calib_fps)
+    if a.det == "yolo":
+        print("  YOLO 折算：lags %s  min_len %d  max_gap %d  smooth_win %d"
+              "  blind %.2fs"
+              % (list(det.lags), det._min_len, det._max_gap,
+                 det.smooth_win, det.blind_sec))
 
     log_off = os.path.getsize(a.server_log) if os.path.isfile(a.server_log) else 0
     dump = a.dump
@@ -427,6 +554,12 @@ def run(a) -> int:
                     print("  TRACK 段 %d 帧 / %.1fs，帧间隔 p50 %.1fms（%.1ffps）p95 %.1fms"
                           % (len(trk), t - (trk_t0 or t), p50, fps_t,
                              np.percentile(v, 95)))
+                    if calib_fps > 0:
+                        dev = fps_t / calib_fps - 1.0
+                        print("    标定 %.1ffps vs 本局 %.1ffps（%+.0f%%）%s"
+                              % (calib_fps, fps_t, dev * 100,
+                                 "" if abs(dev) < 0.2 else
+                                 "  → 偏差大，下一局可 --fps %.0f" % fps_t))
                 if a.send:
                     print("  （--send 下会自动点「确认」，鼠标自己动是正常流程）")
                 if len(lock_seq) > 4:
@@ -640,8 +773,22 @@ def main(argv=None) -> int:
     ap.add_argument("--log", default="logs", help="整局日志目录，空=不写")
     ap.add_argument("--server-log", default=DEFAULT_LOG)
     ap.add_argument("--log-every", type=int, default=20)
+    ap.add_argument("--det", default="yolo", choices=("yolo", "discmatch"),
+                    help="[01] 检测器：yolo=单帧可检（默认）/ discmatch=旧链（回退开关，"
+                         "旧代码一行没删）")
+    ap.add_argument("--weights", default="logs/lie_runs/lie_try_v1/weights/best.pt",
+                    help="YOLO 权重（相对 cwd）")
+    ap.add_argument("--imgsz", type=int, default=640,
+                    help="YOLO 输入尺寸。640 是已验精度的默认；512/448 只省算力、精度未验")
+    ap.add_argument("--fps", type=float, default=0.0,
+                    help="YOLO 帧率。0=开机带载标定（默认，真跑一段量真实吞吐）；"
+                         ">0 直接覆盖，跳过标定")
+    ap.add_argument("--calib-frames", type=int, default=20,
+                    help="带载标定的帧数（默认 20）")
+    ap.add_argument("--smooth-win", type=int, default=0,
+                    help="平滑窗。0=按实测 fps 折算（60fps→9 / 30fps→5，滞后~67ms）")
     ap.add_argument("--lock-mode", default="track",
-                    choices=("track", "center", "seed"),
+                    choices=("track", "direct", "center", "seed"),
                     help="B 类实验：center=死锁盘心(375,250)、"
                          "seed=死锁 COUNT 末白形质心；默认 track 为现役")
     a = ap.parse_args(argv)

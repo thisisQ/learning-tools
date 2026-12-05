@@ -483,10 +483,16 @@ class YoloDetector:
         self.max_boxes = int(max_boxes)
         self.iou_track = float(iou_track)
         self.fps = float(fps) if fps > 0 else 60.0
+        # 以 60fps 为基准的原始参数，`set_fps()` 用它重算——开机带载标定拿到真实
+        # fps 后回写，否则 lag / min_len / max_gap 还是 60fps 口径（就是那个坑）。
+        self._lags60 = tuple(int(v) for v in lags)
+        self._min_len60 = int(min_len)
+        self._max_gap60 = int(max_gap)
+        self._smooth60 = max(1, int(smooth_win))
         # lag 的单位是**帧**，必须按帧率折算。30fps 下 `lag=20` 是 0.67s 而不是 0.33s，
         # 残差窗口直接翻倍（圆盘 30fps 实测 65.1% → 52.9%）。折算后两档语义等价。
         self.lags = tuple(dict.fromkeys(
-            max(1, int(round(v * self.fps / 60.0))) for v in lags))
+            max(1, int(round(v * self.fps / 60.0))) for v in self._lags60))
         self.need_pairs = int(need_pairs)
         self.edge_margin = float(edge_margin)
         self.smooth_win = max(1, int(smooth_win))
@@ -511,6 +517,37 @@ class YoloDetector:
         self.n_frames = 0
 
     # ------------------------------------------------------------ 状态
+    def set_fps(self, fps: float) -> None:
+        """回写实测帧率并重算全部**帧数**派生量（lag / min_len / max_gap / 平滑窗）。
+
+        只有开机带载标定会调它：`run_live.py` 先按 60fps 造检测器（不然 `__init__`
+        无从知道真实帧率），跑 20 帧真实负担量出 fps 再回写。不重算就等于把 30fps
+        当 60fps 用 —— 那正是圆盘 30fps 从 64.7% 掉到 52.9% 的原因。
+
+        平滑窗也一起折算：`win9` 的因果中值在 60fps 滞后 4 帧≈67ms，30fps 下
+        同样的 9 帧要 133ms，所以按 `9*fps/60` 缩到 5。标定时显式给了
+        `smooth_win`（非 0）就不动它。
+        """
+        f = float(fps)
+        if f <= 0 or abs(f - self.fps) < 0.05:
+            return
+        self.fps = f
+        self.lags = tuple(dict.fromkeys(
+            max(1, int(round(v * f / 60.0))) for v in self._lags60))
+        self._min_len = max(4, int(round(self._min_len60 * f / 60.0)))
+        self._max_gap = max(1, int(round(self._max_gap60 * f / 60.0)))
+        # 平滑窗用 +0.5 进位（不是 Python 的 banker rounding）：9*30/60 必须给 5，
+        # 那正是方盘/圆盘 30fps 实测 64.7~75.4% 用的窗口，给 4 就不是验过的配置了。
+        self.set_smooth(max(3, int(self._smooth60 * f / 60.0 + 0.5)))
+
+    def set_smooth(self, win: int) -> None:
+        """改平滑窗（重建 deque；旧内容不搬，避免长度不一时中值口径跳变）。"""
+        w = max(1, int(win))
+        if w == self.smooth_win:
+            return
+        self.smooth_win = w
+        self._win = deque(maxlen=w)
+
     @property
     def blind_sec(self) -> float:
         """TRACK 开局要用 seed 顶多久：攒够一个最短轨 + 2 帧就能出第一次投票。"""
