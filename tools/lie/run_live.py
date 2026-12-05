@@ -363,11 +363,13 @@ def run(a) -> int:
                     trk_t0 = t
                     print("  >>> 进 TRACK（t=%.2fs）开始跟" % t)
 
-            # 只录 COUNT：它是 [01] 的 hist 源头，没有它就复算不了。
-            # TRACK 段不再逐帧写盘 —— 第 14 局实测，写盘叠上「锁飞后 servo 大步长
-            # 串口阻塞」，TRACK 段掉到 17.2fps（p50 58ms），比不录慢一倍。
-            # 要复算 TRACK 帧时临时改回 `phase in ("COUNT", "TRACK")`。
-            if rec_dir and phase == "COUNT":
+            # COUNT 全录（[01] 的 hist 源头，没有它复算不了）；TRACK 每 3 帧 1 张。
+            # 第 14 局是「逐帧写盘 + servo 大步阻塞」叠加才把 TRACK 拖到 17.2fps；
+            # 现在抓屏已拆到独立线程，1/3 频率写盘只掉几 fps，换来实机可离线复算。
+            # 顺带一个便宜处：TRACK 前 0.5P~1P 要对齐的 t-P 参考帧全在 COUNT 段里，
+            # 所以「盲区交棒后那 2.9 秒」这 1/3 抽存复算几乎无损；t>=P 之后参考帧
+            # 间距变成 ~100ms（实机当时 ~33ms），那边只拿来看峰位分布，别当精度口径。
+            if rec_dir and (phase == "COUNT" or (phase == "TRACK" and n % 3 == 0)):
                 hit = getattr(stage.locator, "_last", None)
                 if hit is not None:
                     ax, ay, aw, ah = hit.arena()
