@@ -100,10 +100,17 @@ except Exception:          # 非 Windows / 权限受限：退化成不记
 
 
 def run(a) -> int:
-    hw = win.find_by_keyword(a.keyword)
-    if not hw:
-        print("找不到标题含 %r 的窗口" % a.keyword)
-        return 1
+    # --hwnd 优先：同标题下常驻「北斗服务管理器」等辅助窗口，关键词会先命中它们
+    if str(getattr(a, "hwnd", "")).strip():
+        hw = int(str(a.hwnd), 0)
+        if not win.is_alive(hw):
+            print("hwnd %s 不是活窗口" % a.hwnd)
+            return 1
+    else:
+        hw = win.find_by_keyword(a.keyword)
+        if not hw:
+            print("找不到标题含 %r 的窗口" % a.keyword)
+            return 1
     cl, ct, cw, ch = win.client_rect(hw)
     print("窗口 0x%X %r  客户区 (%d,%d,%d,%d)" % (hw, win.title_of(hw), cl, ct, cw, ch))
 
@@ -327,6 +334,7 @@ def run(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keyword", default=DEFAULT_KEYWORD)
+    ap.add_argument("--hwnd", default="", help="直接指定窗口句柄（0x 十六进制或十进制），优先于 --keyword")
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--sec", type=float, default=0.0, help="0 = 一直录，靠 ESC/stop-file 停")
     ap.add_argument("--fps", type=float, default=60.0)
