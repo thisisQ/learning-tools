@@ -325,17 +325,25 @@ def run(a) -> int:
     trace_fh = None
     if a.trace:
         trace_fh = open(a.trace, "w", encoding="utf-8", buffering=1 << 16)
-        trace_fh.write("n,t,phase,ox,oy,cands,tracks,best_tid,"
-                       "lock_x,lock_y,lock_mode\n")
+        trace_fh.write("n,t,phase,ox,oy,seed_x,seed_y,ax,ay,cands,tracks,"
+                       "best_tid,lock_x,lock_y,lock_mode\n")
 
-        def _trace(t_, cs, trks, best, lock, ox_, oy_):
+        def _trace(t_, cs, trks, best, lock, ox_, oy_, seed_px, arena_xy):
             # `Cand` 只有 conf（没有 score）；[03] 的判真分挂在 track 上。
             # 所以 cands 列写 `x y conf`、tracks 列写 `tid qx qy score n miss`：
             # 「真身压根没进 cands」和「进了 cands 但被起轨/选轨放跑」是两种病，
             # 这两列分开看才判得出来。
+            # seed/arena 四列是第 28 局逼出来的：那局种子轨落在 (252,297)，
+            # 而同一批 COUNT 帧离线复算 seed 是 (384,225)，(252,297) 处连一个
+            # >210 的白像素都没有 —— 到底是 stage 给了别的值，还是坐标换算错，
+            # 只有把 seed 与 arena 原点同时记下来才能二分。
+            sx = seed_px[0] if seed_px is not None else -1.0
+            sy = seed_px[1] if seed_px is not None else -1.0
+            ax_, ay_ = (arena_xy if arena_xy is not None else (-1, -1))
             trace_fh.write(
-                "%d,%.3f,TRACK,%.1f,%.1f,%s,%s,%d,%.1f,%.1f,%s\n" % (
-                    n + 1, t_, ox_, oy_,
+                "%d,%.3f,TRACK,%.1f,%.1f,%.0f,%.0f,%d,%d,%s,%s,%d,"
+                "%.1f,%.1f,%s\n" % (
+                    n + 1, t_, ox_, oy_, sx, sy, ax_, ay_,
                     "|".join("%.0f %.0f %.2f" % (c.cx, c.cy, c.conf) for c in cs),
                     "|".join("%d %.0f %.0f %.2f %d %d"
                              % (x.tid, x.qx, x.qy, x.score, x.n, x.miss)
