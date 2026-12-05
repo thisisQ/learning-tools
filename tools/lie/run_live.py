@@ -371,6 +371,14 @@ def run(a) -> int:
                               "（逐帧 p50 %.0f）  [真身参考 14/144，超 150 = 咬水波]"
                               % (np.median(dv), np.percentile(dv, 90),
                                  np.median(fr)))
+                        # 步长比速度更早暴露「锁飞」：第 17 局（64.7%）p90 47.6，
+                        # 第 18 局（36.6%）p90 118.0、>150px 大跳 6 次 —— 一次假峰
+                        # 清不掉就会连飞几秒。没有录制帧也能一眼看出这局稳不稳。
+                        step = np.hypot(np.diff(lx), np.diff(ly))
+                        print("  lock 步长 p50 %.1f p90 %.1f max %.0f px（>120px %d 次）"
+                              "  [步长 p90<50 才叫稳：17 局 47.6 / 18 局 118.0]"
+                              % (np.median(step), np.percentile(step, 90),
+                                 step.max(), int((step > 120).sum())))
             # 一局一跑：DONE 之后不管阶段机又漂到哪，settle 到点就收
             if done_t is not None and t - done_t > a.settle:
                 print("结算 %.1fs，收尾" % (t - done_t))
