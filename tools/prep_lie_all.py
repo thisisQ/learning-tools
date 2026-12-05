@@ -66,6 +66,8 @@ def main():
     ap.add_argument("--val-ratio", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--quality", type=int, default=95)
+    ap.add_argument("--ext", default="png", choices=["png", "jpg"],
+                    help="png 无损（q95 jpg 实测单通道误差 38~47 灰度，会抹掉 3~6px 细骨架）")
     a = ap.parse_args()
 
     random.seed(a.seed)
@@ -123,8 +125,10 @@ def main():
             mx, n240, n210 = brightness(gray)
             phase = "COUNT" if t <= a.count_max_t else "TRACK"
             stem = "%s_%s_%05d" % (split, phase.lower(), i)
-            imwrite_u(os.path.join(a.out, "images", split, stem + ".jpg"),
-                      img, [cv2.IMWRITE_JPEG_QUALITY, a.quality])
+            ext = "." + a.ext
+            params = ([cv2.IMWRITE_JPEG_QUALITY, a.quality] if a.ext == "jpg"
+                      else [cv2.IMWRITE_PNG_COMPRESSION, 3])
+            imwrite_u(os.path.join(a.out, "images", split, stem + ext), img, params)
             # 预置空标签文件，标注工具直接覆盖写
             open(os.path.join(a.out, "labels", split, stem + ".txt"), "w").close()
             rows.append((split, stem, phase, t, mx, n240, n210, p))
