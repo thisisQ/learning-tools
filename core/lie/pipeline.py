@@ -35,31 +35,82 @@ class ContinuityScorer:
         cont-noseed（不排） 全段@55 80.0%  err50 20.7px
     这条规则把「起步还贴着起点慢走」的真身一起排掉了。旧注释里的 1.7% 是边界禁峰
     之前的旧基线，已失效。
+
+    首个候选帧不选轨（2026-12-05，`probe_track_birth` 三局实测）：`[01]` 首个候选
+    统一在 TRACK 起点后 0.60P（3.78~3.81s）才出现，而且**一帧同时来 3 个候选**、
+    此前没有任何活轨，于是同帧起 3 条 n=1 的裸轨。三条分数都是 4.4 分（速度 0 +
+    轨长 1/8 + 可能的 seed 命中），`max(score)` 是在平局里赌一个，下一帧立刻
+    135~320px 换轨（26 局 196px、22 局 320px）。这里首帧直接返回 None：让
+    `blind_fill`/LOST 顶一帧，等有位移的第 2 帧再判。
+
+    第 2 帧用「离 seed 最近」而不是分数（`probe_track_birth` 三局实测）：假峰的
+    水波漂移经 `VEL_EMA=0.35` 折算后恰好落进 `s_spd` 甜区（453px/s -> 158、
+    240px/s -> 84），而真身慢走 122px/s -> 43 反而被压分，三局 `max(score)` 全选
+    假峰（距 seed 129~290px）。这时真身离 seed 只有 11~30px，用距离分得开。
+    注意 seed 是 COUNT 段存的（那时偏移恒 0），比较前要先减当前 `[02b]` 偏移。
+
+    第 2 帧补反推点：首帧返回 None 后 `_h` 是空的；若只 append 一个点，第 3 帧
+    `len(_h) < 2` 会**再做一次**选轨，两帧选了不同轨就会拿两条轨拼外推。所以
+    第 2 帧选中后，用同轨速度反推上一帧位置补成 `_h[0]`，从第 3 帧起沿同一条轨
+    外推。
     """
 
     def __init__(self) -> None:
-        self.seed = None            # 石盘坐标（只用来清历史）
+        self.seed = None            # COUNT 段坐标（偏移=0，等于当时的盘内坐标）
         self.t0 = None              # seed 那一帧的时间戳
         self._h = []                # 最近几帧锁到的位置（石盘坐标）
+        self._t = None              # 上一帧时间戳（反推上一帧位置用）
+        self._off = (0.0, 0.0)      # `[02b]` 当前累积偏移，把 seed 换到石盘坐标
 
     # ------------------------------------------------------------------ 状态
+    def set_offset(self, ox: float, oy: float) -> None:
+        """`[02b]` 当前累积偏移。
+
+        `seed` 是 COUNT 段存的，那时 pipeline 还没跑 `stab.step`，偏移恒 0，
+        所以它等于当时的**盘内**坐标；而候选 `qx,qy` 已经减过偏移。两者比较前
+        必须把 seed 也减一次，否则差一个偏移量（第 26 局 195px，直接把鬼影
+        算成了"离 seed 最近"）。
+        """
+        self._off = (float(ox), float(oy))
+
     def set_seed(self, seed, t: float = None) -> None:
         """新一局起点只用来清历史（盲区排除已删），签名留给 `_seed_if_can`。"""
         self.seed = None if seed is None else (float(seed[0]), float(seed[1]))
         self.t0 = None if t is None else float(t)
         self._h.clear()
+        self._t = None
 
     def reset(self) -> None:
         self.set_seed(None)
 
     # ------------------------------------------------------------------ 选轨
     def __call__(self, tracks, t: float = None):
+        dt = 0.0 if (self._t is None or t is None) else max(0.0, float(t) - self._t)
+        if t is not None:
+            self._t = float(t)
+
         live = [x for x in tracks if x.miss == 0]
         if not live:
             # 本帧全 miss：历史不清空，COAST 漏一两帧回来还能直接接上外推
             return None
+        # 首个候选帧：整批都是 n<2 的裸轨（同帧起 3 条，分数平局），不选 = 不赌。
+        # 返回 None 后 pipeline 不会 feed_lock，hist 不会被错位置污染。
+        if not self._h and all(x.n < 2 for x in live):
+            return None
         if len(self._h) < 2:
-            best = max(live, key=lambda x: (x.score, x.n))
+            # 第 2 帧不能看分数：假峰的水波漂移经 VEL_EMA 折算后恰好落进 s_spd
+            # 甜区，真身慢走反被压分。三局实测第 2 帧 max(score) 全选假峰
+            # （22 局 (626,55) 距 seed 290px、24 局 (495,250) 129px、26 局
+            # (560,348) 206px），而真身这时离 seed 只有 11~30px，用距离分得开。
+            # 只在首个有轨帧的下一帧生效（`not _h`）：之后 `_h` 有反推点，
+            # 一直走外推，不会永远贴着 seed。seed 先换到当前石盘坐标再比，
+            # 否则差一个 `[02b]` 累积偏移（第 26 局 195px，鬼影被判成最近）。
+            if not self._h and self.seed is not None:
+                sx = self.seed[0] - self._off[0]
+                sy = self.seed[1] - self._off[1]
+                best = min(live, key=lambda x: math.hypot(x.qx - sx, x.qy - sy))
+            else:
+                best = max(live, key=lambda x: (x.score, x.n))
         else:
             px = 2.0 * self._h[-1][0] - self._h[-2][0]
             py = 2.0 * self._h[-1][1] - self._h[-2][1]
@@ -69,7 +120,12 @@ class ContinuityScorer:
         # 机制上 clear() 之后下一帧退回 max(score) 裸赌峰，跳得越多赌得越多。
         # 一次假峰污染外推这条链确实存在（probe_jump_reset 注释），但目前没有既
         # 不伤离线又能打断它的改法 —— 选轨判据到此封顶，别再往这里加机制。
+        had = len(self._h)
         self._h.append((best.qx, best.qy))
+        # 首帧外推没有第二个点：用同轨速度反推上一帧位置补进去，
+        # 否则第 3 帧又走一次 max(score)，换轨就会拿两条轨拼外推。
+        if had == 0 and dt > 1e-6 and (best.vx or best.vy):
+            self._h.insert(0, (best.qx - best.vx * dt, best.qy - best.vy * dt))
         if len(self._h) > 4:
             self._h.pop(0)
         return best
@@ -180,6 +236,8 @@ class LiePipeline:
         self.stab.step(out.arena_bgr)
         cands = self.det.detect(out.arena_bgr, t)
         tracks = self.tracker.update(t, out.arena_bgr, cands, self.stab)
+        # 选轨器要拿「当前累积偏移」才能把 COUNT 段存的 seed 换到石盘坐标
+        _off_if_can(self.scorer, self.stab.ox, self.stab.oy)
         best: Optional[TrackState] = self.scorer(tracks, t)
         lock = self.beam.update(t, best, self.stab) if self.beam is not None else None
 
@@ -239,6 +297,13 @@ def _reset_if_can(det) -> None:
     fn = getattr(det, "reset", None)
     if fn is not None:
         fn()
+
+
+def _off_if_can(scorer, ox: float, oy: float) -> None:
+    """只有 ContinuityScorer 吃偏移；外部传进来的纯函数 scorer 没有这个方法。"""
+    fn = getattr(scorer, "set_offset", None)
+    if fn is not None:
+        fn(ox, oy)
 
 
 def _seed_if_can(scorer, seed, t) -> None:

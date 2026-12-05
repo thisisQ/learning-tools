@@ -29,11 +29,28 @@ import numpy as np
 from core.lie.detector import DiscMatchDetector
 from core.lie.pipeline import ContinuityScorer
 from core.lie.stabilizer import Stabilizer
+from core.lie.stage_seed import (BOTTOM_EXCLUDE, EDGE_EX, SEED_EMA,
+                                 TOP_EXCLUDE, WHITE_ON)
 from core.lie.tracker import DiscTracker2
 
 NAME = re.compile(r"^\d+_([\d.]+)\.jpg$")
 CENTER = (375.0, 250.0)          # 盘心（盘内坐标）
 ARENA = (750.0, 500.0)
+
+
+def measure_white(gray):
+    """现役口径（含 `:-EDGE_EX` 右切片）的白形质心，盘内坐标。"""
+    roi = gray[TOP_EXCLUDE:-BOTTOM_EXCLUDE, :-EDGE_EX]
+    mask = (roi > WHITE_ON).astype(np.uint8)
+    if int(mask.sum()) < 200:
+        return None
+    n, _, st, cent = cv2.connectedComponentsWithStats(mask)
+    if n <= 1:
+        return None
+    bi = max(range(1, n), key=lambda i: st[i, cv2.CC_STAT_AREA])
+    if st[bi, cv2.CC_STAT_AREA] < 150:
+        return None
+    return (float(cent[bi][0]), float(cent[bi][1]) + TOP_EXCLUDE)
 
 
 def frames(d):
@@ -51,7 +68,7 @@ def outside(x, y):
     return x < 0.0 or y < 0.0 or x > ARENA[0] or y > ARENA[1]
 
 
-def run(d, period_sec, focus):
+def run(d, period_sec, focus, track_t):
     fr = frames(d)
     if not fr:
         return
@@ -65,12 +82,27 @@ def run(d, period_sec, focus):
     born_all = []        # (rel_t, tid, sx, sy, ox, oy, ncand, cands_screen)
     first_cand_t = None
     per_frame = []
+    ema = None
+    seed_used = None
 
     for t, p in fr:
         img = cv2.imread(p)
         if img is None:
             continue
-        stab.step(img)
+        # COUNT 段照 pipeline 的做法喂 seed：`_measure_white` + SEED_EMA，
+        # 再 `to_disc` 到石盘坐标。注意 pipeline 在 COUNT 段**不跑** `stab.step`，
+        # 所以这里的 `step` 也必须放到 TRACK 段，否则 seed 会被已经攒下的偏移
+        # 再平移一次（22 局 (403,224) 会被转成 (149,229)）。
+        if track_t is not None and t < track_t:
+            c = measure_white(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+            if c is not None:
+                ema = c if ema is None else (ema[0] + SEED_EMA * (c[0] - ema[0]),
+                                             ema[1] + SEED_EMA * (c[1] - ema[1]))
+                seed_used = stab.to_disc(ema[0], ema[1])
+                scorer.set_seed(seed_used, t)
+        else:
+            stab.step(img)
+            scorer.set_offset(stab.ox, stab.oy)
         cands = det.detect(img, t)
         tracks = trk.update(t, img, cands, stab)
         best = scorer(tracks, t)
@@ -103,6 +135,9 @@ def run(d, period_sec, focus):
           % (max(ncand), np.percentile(ncand, 90), np.percentile(ncand, 50), np.mean(ncand)))
     print("  [01] 首次出候选：%s  → 你担心的「0..0.5P 有没有候选」看这行"
           % ("%.2f s（相对首帧）" % first_cand_t if first_cand_t is not None else "全段无候选"))
+    if seed_used is not None:
+        print("  喂给 scorer 的 seed（石盘坐标）= (%.0f, %.0f)"
+              % (seed_used[0], seed_used[1]))
 
     # ---------------------------------------------------------------- 起轨分段
     P = period_sec
@@ -170,8 +205,10 @@ def main():
     ap.add_argument("--dir", required=True)
     ap.add_argument("--period-sec", type=float, default=6.2667)
     ap.add_argument("--focus", type=float, default=None, help="盯某一时刻（相对首帧秒）")
+    ap.add_argument("--track-t", type=float, default=None,
+                    help="该局 TRACK 起点（日志里的绝对 t）；给了才喂 scorer seed")
     a = ap.parse_args()
-    run(a.dir, a.period_sec, a.focus)
+    run(a.dir, a.period_sec, a.focus, a.track_t)
 
 
 if __name__ == "__main__":
