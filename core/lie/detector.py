@@ -483,7 +483,10 @@ class YoloDetector:
         self.max_boxes = int(max_boxes)
         self.iou_track = float(iou_track)
         self.fps = float(fps) if fps > 0 else 60.0
-        self.lags = tuple(int(v) for v in lags)
+        # lag 的单位是**帧**，必须按帧率折算。30fps 下 `lag=20` 是 0.67s 而不是 0.33s，
+        # 残差窗口直接翻倍（圆盘 30fps 实测 65.1% → 52.9%）。折算后两档语义等价。
+        self.lags = tuple(dict.fromkeys(
+            max(1, int(round(v * self.fps / 60.0))) for v in lags))
         self.need_pairs = int(need_pairs)
         self.edge_margin = float(edge_margin)
         self.smooth_win = max(1, int(smooth_win))
@@ -493,11 +496,12 @@ class YoloDetector:
         # 帧数门限按 fps 折算，保证 30fps 下语义等价（15 帧@60 = 7.5 帧@30）
         self._min_len = max(4, int(round(min_len * self.fps / 60.0)))
         self._max_gap = max(1, int(round(max_gap * self.fps / 60.0)))
-        # 时间窗容差：跨帧找 `t - lag` 时最多容 1.5 帧（实机时间戳有抖动）
-        self._tol = 1.5 / self.fps
+        # 一律用**整数帧号**索引，不用 `t` 秒。浮点秒会被 `(t-lt)*fps` 的累加误差
+        # 算成 4.0000000001 → 提前一帧修剪轨，长轨被截断（实测 65/1284 条轨断开，
+        # 离线 67.2% 掉到 62.2%）。`fi = round(t*fps)` 后 gap/lag 全是整数。
 
         self._model = None
-        self._tracks: list = []          # [{"tid": int, "pts": [(t,x,y,conf,w,h), ...]}]
+        self._tracks: list = []          # [{"tid": int, "pts": [(fi,x,y,conf,w,h), ...]}]
         self._next_tid = 0
         self._wh = (750, 500)            # 最近一帧盘内图尺寸（贴边过滤用）
         self._win: Deque[Tuple[float, float]] = deque(maxlen=self.smooth_win)
@@ -526,15 +530,15 @@ class YoloDetector:
 
     # ------------------------------------------------------------ 主流程
     def detect(self, arena_bgr: np.ndarray, t: float) -> Sequence[Cand]:
-        t = float(t)
         self.n_frames += 1
         self.last_peaks = []
         self.last_score = None
         self.last_n_lag = 0
         self._wh = (int(arena_bgr.shape[1]), int(arena_bgr.shape[0]))
+        fi = int(round(float(t) * self.fps))
         boxes = self._infer(arena_bgr)
-        self._step(t, boxes)
-        pick = self._pick(t)
+        self._step(fi, boxes)
+        pick = self._pick(fi)
         if pick is None:
             return []
         (x, y), score, n_lag = pick
@@ -572,12 +576,11 @@ class YoloDetector:
         return boxes
 
     # ------------------------------------------------------------ 串轨
-    def _step(self, t: float, dets: list) -> None:
+    def _step(self, fi: int, dets: list) -> None:
         """IoU 匈牙利单步；语义与 `probe_yolo_pick.match_tracks` 一致（只维持活跃轨）。"""
-        fps = self.fps
         # 修剪：超出 max_gap+1 帧没更新的轨直接丢，列表不会无限涨
         self._tracks = [tr for tr in self._tracks
-                        if (t - tr["pts"][-1][0]) * fps <= self._max_gap + 1]
+                        if fi - tr["pts"][-1][0] <= self._max_gap + 1]
         if not dets:
             return
         live = self._tracks
@@ -586,7 +589,7 @@ class YoloDetector:
             C = np.full((len(live), len(dets)), 1e6, np.float64)
             for r, tr in enumerate(live):
                 lt, lx, ly, _c, lw, lh = tr["pts"][-1]
-                gap = max(1, int(round((t - lt) * fps)))
+                gap = max(1, fi - lt)
                 lim = self.iou_track if gap == 1 else max(0.12, self.iou_track - 0.08 * (gap - 1))
                 if lw > 0:
                     for c, d in enumerate(dets):
@@ -603,29 +606,33 @@ class YoloDetector:
                 if C[r, c] >= 1e6:
                     continue
                 d = dets[c]
-                live[r]["pts"].append((t, d[0], d[1], d[2], d[3], d[4]))
+                live[r]["pts"].append((fi, d[0], d[1], d[2], d[3], d[4]))
                 used.add(c)
         for c, d in enumerate(dets):
             if c in used:
                 continue
             self._tracks.append({"tid": self._next_tid,
-                                 "pts": [(t, d[0], d[1], d[2], d[3], d[4])]})
+                                 "pts": [(fi, d[0], d[1], d[2], d[3], d[4])]})
             self._next_tid += 1
 
-    def _point_at(self, tr: dict, tl: float):
-        """返回轨上时间最接近 `tl` 的点（容 `_tol`），没有就 None。"""
-        tol = self._tol
-        for p in reversed(tr["pts"]):
-            if p[0] <= tl + tol:
-                return p if (tl - p[0]) <= tol else None
+    def _point_at(self, tr: dict, fi: int):
+        """返回轨在第 `fi` 帧的点（整数精确匹配），没有就 None。"""
+        pts = tr["pts"]
+        if pts and pts[-1][0] == fi:
+            return pts[-1]
+        for p in reversed(pts):
+            if p[0] == fi:
+                return p
+            if p[0] < fi:
+                return None
         return None
 
     # ------------------------------------------------------------ 选真
-    def _pick(self, t: float):
+    def _pick(self, fi: int):
         """多 lag 残差投票 → (top1_xy, score, 用了几个 lag)。没票返回 None。"""
         long_tr = [tr for tr in self._tracks
                    if len(tr["pts"]) >= self._min_len
-                   and abs(tr["pts"][-1][0] - t) <= self._tol]
+                   and tr["pts"][-1][0] == fi]
         if not long_tr:
             return None
         m = self.edge_margin
@@ -639,13 +646,19 @@ class YoloDetector:
         xy: Dict[int, Tuple[float, float]] = {}
         n_lag = 0
         for L in self.lags:
-            tl = t - L / self.fps
-            src, dst, cand_pre = [], [], []
-            for tr in long_tr:
+            tl = fi - L
+            # 拟合背景刚体运动用**全部**活轨，不只长轨（必须与
+            # `probe_yolo_pick.evaluate` 一致：它用 track_index 里所有在 pre/cur
+            # 两帧都有点的轨）。只用长轨点数少一半，拟合被少数轨带偏，实测离线
+            # 65.3% 掉到 52.7%（win1 同口径）。短轨是背景诱饵，正是刚体样本。
+            src, dst = [], []
+            for tr in self._tracks:
                 p_pre = self._point_at(tr, tl)
                 if p_pre is None:
                     continue
-                p_cur = tr["pts"][-1]
+                p_cur = self._point_at(tr, fi)
+                if p_cur is None:
+                    continue
                 src.append((p_pre[1], p_pre[2]))
                 dst.append((p_cur[1], p_cur[2]))
             if len(src) < 4:
@@ -676,14 +689,16 @@ class YoloDetector:
                 xy[ti] = (float(cur_k[j, 0]), float(cur_k[j, 1]))
         if n_lag < self.need_pairs:
             return None
-        best_s, best_ti = -1.0, None
-        for ti, vals in scores.items():
-            if len(vals) < self.need_pairs:
-                continue
-            s = float(np.median(vals))
-            if s > best_s:
-                best_s, best_ti = s, ti
-        if best_ti is None or best_ti not in xy:
+        # 排序口径与 `probe_yolo_pick.evaluate` 一致：`items.sort(reverse=True)`，
+        # 即 (score, tid) 同时降序 —— 平局时取 **tid 大的**。只按 score 取「先到先得」
+        # 会在大量同分（残差 0.0 的静止诱饵）里赌错，实测离线 67.2% 掉到 63.5%。
+        items = [(float(np.median(v)), ti) for ti, v in scores.items()
+                 if len(v) >= self.need_pairs]
+        if not items:
+            return None
+        items.sort(reverse=True)
+        best_s, best_ti = items[0]
+        if best_ti not in xy:
             return None
         return xy[best_ti], best_s, n_lag
 
