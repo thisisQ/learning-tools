@@ -156,6 +156,10 @@ class LiePipeline:
         self.last_lock = None
         self._trk_t0 = None       # 进 TRACK 的时刻（盲区兜底的计时起点）
         self._seed_px = None      # COUNT 段白光质心（盘内坐标）
+        # 诊断钩子：`run_live --trace` 挂上去，把每帧 cands/tracks/best/lock
+        # 写成 csv。只在 TRACK 段调用（COUNT 不跑 [01]、DONE 已复位），
+        # None 时是一次 `is not None` 判断的开销。
+        self.on_tick = None
 
     def reset(self) -> None:
         self._clicked_confirm = False
@@ -287,6 +291,11 @@ class LiePipeline:
             if feed is not None:
                 feed((lock.x, lock.y))
         self.last_lock = lock
+        # 钩子放在所有短路（blind_fill / forced）之后：写出去的 lock 就是
+        # 真正喂给 [05] 的那个落点，跟日志里的 (x,y,mode) 逐帧对得上。
+        if self.on_tick is not None:
+            self.on_tick(t, cands, tracks, best, lock,
+                         self.stab.ox, self.stab.oy)
         return lock
 
 
