@@ -132,10 +132,12 @@ class DiscMatchDetector:
                  prev_white_fill: bool = True,
                  store_bgr: bool = False,
                  period_sec: float = 0.0,
-                 lag_tol: float = 0.20) -> None:
+                 lag_tol: float = 0.20,
+                 edge_margin: int = 55) -> None:
         self.period = int(period)
         self.period_sec = float(period_sec)
         self.lag_tol = float(lag_tol)
+        self.edge_margin = int(edge_margin)
         self.ksize = int(ksize)
         self.blank_r = int(blank_r)
         self.nms_r = int(nms_r)
@@ -405,6 +407,16 @@ class DiscMatchDetector:
 
     def _peaks(self, resp: np.ndarray) -> list:
         work = resp.copy()
+        # 边界禁峰：`boxFilter` 的 BORDER_CONSTANT 让贴边的 `den` 偏小，
+        # `res/den` 被抬高成假峰（第 6/10/12 局的首个 lock 全部落在画面边缘，
+        # 一旦被选中就靠外推自锁 6s）。真值目标距画面边 <55px 的帧只占 0.6%
+        # （x 53..694 / y 80..442，半径 p99 323），禁掉这一圈几乎不丢真身。
+        e = self.edge_margin
+        if e > 0:
+            work[:, :e] = 0.0
+            work[:, -e:] = 0.0
+            work[:e, :] = 0.0
+            work[-e:, :] = 0.0
         out = []
         for _ in range(self.topk):
             _, sc, _, loc = cv2.minMaxLoc(work)
