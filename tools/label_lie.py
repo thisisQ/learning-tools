@@ -54,7 +54,7 @@ class Labeler:
                 self.items.append((sp, p))
         if not self.items:
             raise SystemExit("没有图片：%s/images/{train,val}" % root)
-        self.i = 0
+        self.i = self.recall()
         self.si = 0
         self.scale = SCALES[self.si]
         self.boxes = []          # 原图坐标 (x1,y1,x2,y2) float
@@ -103,6 +103,27 @@ class Labeler:
         self.save()
         self.i = max(0, min(len(self.items) - 1, self.i + d))
         self.load()
+
+    # ---------- 进度记忆 ----------
+    def _cursor_path(self) -> str:
+        return os.path.join(self.root, ".cursor")
+
+    def remember(self):
+        try:
+            with open(self._cursor_path(), "w", encoding="utf-8") as f:
+                f.write(str(self.i))
+        except OSError:
+            pass
+
+    def recall(self):
+        p = self._cursor_path()
+        if not os.path.exists(p):
+            return 0
+        try:
+            v = int(open(p, encoding="utf-8").read().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+        return max(0, min(len(self.items) - 1, v))
 
     # ---------- 事件 ----------
     def to_img(self, x, y):
@@ -161,14 +182,19 @@ class Labeler:
     def run(self):
         while True:
             self.draw()
-            k = cv2.waitKey(20) & 0xFF
+            k = cv2.waitKeyEx(20)          # waitKeyEx 才拿得到方向键的扩展码
+            if k == -1:
+                continue
             if k in (ord('q'), 27):
                 self.save()
+                self.remember()
                 break
-            elif k in (ord('d'), 3, 32):
+            elif k in (ord('d'), 32, 2555904, 2621440):   # d / 空格 / → / ↓
                 self.goto(1)
-            elif k in (ord('a'), 2):
+                self.remember()
+            elif k in (ord('a'), 2424832, 2490368):       # a / ← / ↑
                 self.goto(-1)
+                self.remember()
             elif k in (ord('+'), ord('=')):
                 self.si = min(len(SCALES) - 1, self.si + 1)
                 self.scale = SCALES[self.si]
