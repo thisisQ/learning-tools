@@ -37,11 +37,10 @@ class ContinuityScorer:
     之前的旧基线，已失效。
     """
 
-    def __init__(self, reset_px: float = 120.0) -> None:
+    def __init__(self) -> None:
         self.seed = None            # 石盘坐标（只用来清历史）
         self.t0 = None              # seed 那一帧的时间戳
         self._h = []                # 最近几帧锁到的位置（石盘坐标）
-        self.reset_px = float(reset_px)   # 单帧位移超过它就清历史（见 __call__）
 
     # ------------------------------------------------------------------ 状态
     def set_seed(self, seed, t: float = None) -> None:
@@ -65,18 +64,11 @@ class ContinuityScorer:
             px = 2.0 * self._h[-1][0] - self._h[-2][0]
             py = 2.0 * self._h[-1][1] - self._h[-2][1]
             best = min(live, key=lambda x: math.hypot(x.qx - px, x.qy - py))
-        # 跳变重置：一次假峰（第 18 局 1P..2P 的 327/366px，而真身单帧最多走
-        # 144/59.9=2.4px）会被无条件写进 _h，外推点 `2*prev-prev2` 随即飞出画面，
-        # 之后每帧都挑离外推点最近的边缘候选 —— 第 18 局 26.66s 那次 1219px/s 之后
-        # 一路 (253,389)->(189,347)->(80,188)->(191,55) 向左上角跑了 7 秒。
-        # 超距一次就清空历史、下一帧退回 max(score) 重起。
-        # 不用「速度门冻结」：probe_hist_gate 已否证——第一周期锁位置抖动就有
-        # 20~30px/帧（1200~1800px/s），按 px/s 设门会把正常抖动也拒掉、_h 冻死变赌峰。
-        # probe_jump_reset：R=120/80 在 rec_success 1085 帧上逐位等价基线（80.0%），
-        # 只重置 1~2 次；R=60 才掉到 79.7%。
-        if self._h and math.hypot(best.qx - self._h[-1][0],
-                                  best.qy - self._h[-1][1]) > self.reset_px:
-            self._h.clear()
+        # 跳变重置已撤回（2026-12-05）：R=120 离线逐位等价基线（80.0%），但第 19 局
+        # 实机 >120px 跳了 18 次（第 18 局 6 次），hitRatio 36.0% vs 36.6% 没有改善。
+        # 机制上 clear() 之后下一帧退回 max(score) 裸赌峰，跳得越多赌得越多。
+        # 一次假峰污染外推这条链确实存在（probe_jump_reset 注释），但目前没有既
+        # 不伤离线又能打断它的改法 —— 选轨判据到此封顶，别再往这里加机制。
         self._h.append((best.qx, best.qy))
         if len(self._h) > 4:
             self._h.pop(0)

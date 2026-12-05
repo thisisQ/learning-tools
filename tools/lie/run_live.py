@@ -38,7 +38,9 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
+import queue
 import sys
+import threading
 import time
 from collections import Counter
 from ctypes import wintypes
@@ -217,8 +219,42 @@ def run(a) -> int:
     print("光标 %s   帧内坐标 = 屏幕 - (%d,%d)" % (cursor_pos(), ox, oy))
 
     grab = ScreenCapture(0, crop=(ox, oy, cw, ch))
-    frame = grab.grab()
-    if frame is None or frame.size == 0:
+
+    # 抓屏双线程：主线程串行跑「抓屏 16.7ms + tick 27.3ms」= 44ms -> 20.2fps；
+    # 拆开后上限 max(16.7, 27.3) ≈ 27ms -> 约 36fps。
+    # 依据（probe_fps_drop，离线同批帧降采样）：20fps 下「有输出帧」的准度还有
+    # 79.7%、err50 24px，真正崩掉的是覆盖率 81.7% -> 27.2% —— 大量帧根本没输出。
+    #
+    # 三条线程纪律（capture.py 的 GDI 句柄是懒加载到首次 grab 的线程里的）：
+    # 1) `grab()` 只在 _grabber 里调，主线程一次都不碰（首帧也从队列取）；
+    # 2) 时间戳在 grab() 返回那一刻记 —— 放主循环里记会被「队列空等待」或
+    #    「帧在队列里压过」两头带偏；
+    # 3) 退出先 stop.set() + join()，再 release()。
+    t0 = time.perf_counter()
+    q = queue.Queue(maxsize=1)
+    stop = threading.Event()
+
+    def _grabber(g, q, stop, t0):
+        while not stop.is_set():
+            f = g.grab()
+            t_grab = time.perf_counter() - t0
+            if q.full():
+                try:
+                    q.get_nowait()      # 丢旧帧：主线程永远拿最新画面
+                except queue.Empty:
+                    pass
+            q.put((t_grab, f))
+
+    th = threading.Thread(target=_grabber, args=(grab, q, stop, t0), daemon=True)
+    th.start()
+    try:
+        _t, frame = q.get(timeout=2.0)
+    except queue.Empty:
+        frame = None
+    if frame is None or frame.size == 0 or min(frame.shape[:2]) < 100:
+        stop.set()
+        th.join(timeout=1.0)
+        grab.release()
         print("抓屏失败（被独占 / 最小化 / 分辨率变了）")
         return 1
     print("首帧 %dx%d  区域 %s" % (frame.shape[1], frame.shape[0], grab.region()))
@@ -264,8 +300,7 @@ def run(a) -> int:
     if dump:
         os.makedirs(dump, exist_ok=True)
 
-    t0 = time.perf_counter()
-    deadline = t0
+    # t0 在启抓屏线程时就已经定下（_grabber 用它打时间戳），这里不能重置
     n = 0
     dts = []
     modes = Counter()
@@ -285,7 +320,7 @@ def run(a) -> int:
     print("\n>>> 就绪，可以输入 !devtest 了（现在开始盯屏）")
     print("%5s %7s %-6s %-11s %-22s %-9s %6s" %
           ("帧", "t(s)", "phase", "arena", "lock", "state", "rec"))
-    last = time.perf_counter()
+    last = 0.0
     try:
         while True:
             now = time.perf_counter()
@@ -296,7 +331,10 @@ def run(a) -> int:
                 print("ESC 停止")
                 break
 
-            frame = grab.grab()
+            try:
+                t_grab, frame = q.get(timeout=1.0)
+            except queue.Empty:
+                continue
             # 窗口最小化时 client_rect 变成 (-32000,-32000,0,0)，grab 只拿到 1x1，
             # 后面 cv2.resize 会抛 `!dsize.empty()` 把整局崩掉（第 17 局第一次就崩在这）。
             # 这里先拦住，等窗口恢复后自动接着跑。
@@ -308,11 +346,13 @@ def run(a) -> int:
                 time.sleep(0.2)
                 continue
             min_warned = False
-            t = now - t0
+            # 时间戳用抓屏那一刻（_grabber 记的），不用在这里补算：
+            # 排队的帧等待时间各不相同，用 now-t0 会把间隔统计和 hist 取样一起带偏。
+            t = t_grab
             out = pipe.tick(frame, t)
             n += 1
-            dtf = now - last
-            last = now
+            dtf = t - last
+            last = t
             dts.append(dtf)
 
             phase = stage.phase
@@ -405,16 +445,13 @@ def run(a) -> int:
                     print("%5d %7.2f %-6s %-11s %-22s %-9s %6d"
                           % (n, t, phase, "-", "-", servo.last_state, rec_n))
 
-            deadline += 1.0 / FPS
-            slack = deadline - time.perf_counter()
-            if slack > 0:
-                time.sleep(slack)
-            else:
-                deadline = time.perf_counter()   # 落后就重新对齐，不追帧
-
+            # 不再按 60fps 节拍 sleep：现在循环由队列驱动，主线程处理完就取最新帧，
+            # 帧率 = min(抓屏, tick) 的瓶颈。加 sleep 只会让帧在队列里白等一轮。
     except KeyboardInterrupt:
         print("Ctrl-C 停止")
     finally:
+        stop.set()              # 先停抓屏线程，再放 GDI 句柄（否则 release 后它还在 BitBlt）
+        th.join(timeout=1.0)
         grab.release()
 
     if dts:
