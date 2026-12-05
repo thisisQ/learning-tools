@@ -278,6 +278,7 @@ def run(a) -> int:
     done_t = None
     rec_dir = ""
     rec_n = 0
+    min_warned = False
     if a.rec:
         rec_dir = os.path.join(a.rec, "rec_%s" % time.strftime("%H%M%S"))
         os.makedirs(rec_dir, exist_ok=True)
@@ -296,9 +297,17 @@ def run(a) -> int:
                 break
 
             frame = grab.grab()
-            if frame is None or frame.size == 0:
-                time.sleep(0.01)
+            # 窗口最小化时 client_rect 变成 (-32000,-32000,0,0)，grab 只拿到 1x1，
+            # 后面 cv2.resize 会抛 `!dsize.empty()` 把整局崩掉（第 17 局第一次就崩在这）。
+            # 这里先拦住，等窗口恢复后自动接着跑。
+            if frame is None or frame.size == 0 or min(frame.shape[:2]) < 100:
+                if not min_warned:
+                    sh = frame.shape[:2] if frame is not None else (0, 0)
+                    print("  窗口最小化/尺寸异常（帧 %dx%d），恢复窗口后自动继续" % sh)
+                    min_warned = True
+                time.sleep(0.2)
                 continue
+            min_warned = False
             t = now - t0
             out = pipe.tick(frame, t)
             n += 1
