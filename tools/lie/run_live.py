@@ -274,6 +274,7 @@ def run(a) -> int:
     seen_track = False
     trk = []
     trk_t0 = None
+    lock_seq = []     # (t, x, y) 只在 LOCK 帧追加，结算时算速度
     done_t = None
     rec_dir = ""
     rec_n = 0
@@ -313,9 +314,11 @@ def run(a) -> int:
                     trk_t0 = t
                     print("  >>> 进 TRACK（t=%.2fs）开始跟" % t)
 
-            # COUNT 段是 [01] 的 hist 源头，必须一起录，否则离线复算没有参考帧。
-            # 坐标复用 ArenaLocator 的上一帧缓存（`_last`），不额外跑一次定位。
-            if rec_dir and phase in ("COUNT", "TRACK"):
+            # 只录 COUNT：它是 [01] 的 hist 源头，没有它就复算不了。
+            # TRACK 段不再逐帧写盘 —— 第 14 局实测，写盘叠上「锁飞后 servo 大步长
+            # 串口阻塞」，TRACK 段掉到 17.2fps（p50 58ms），比不录慢一倍。
+            # 要复算 TRACK 帧时临时改回 `phase in ("COUNT", "TRACK")`。
+            if rec_dir and phase == "COUNT":
                 hit = getattr(stage.locator, "_last", None)
                 if hit is not None:
                     ax, ay, aw, ah = hit.arena()
@@ -337,6 +340,28 @@ def run(a) -> int:
                              np.percentile(v, 95)))
                 if a.send:
                     print("  （--send 下会自动点「确认」，鼠标自己动是正常流程）")
+                if len(lock_seq) > 4:
+                    # lock 速度是最早暴露「锁飞」的指标：真身是走走停停的
+                    # （rec_success 真值 0.5s 分箱 p50 14 / p90 144 px/s、52% 帧 <20），
+                    # 锁飞时会稳定在 150+ px/s —— 说明咬的是匀速漂移的水波纹理。
+                    L = np.array(lock_seq)
+                    lt, lx, ly = L[:, 0], L[:, 1], L[:, 2]
+                    dv = []
+                    for b in np.arange(lt[0], lt[-1] - 0.5, 0.5):
+                        m0 = (lt >= b) & (lt < b + 0.5)
+                        m1 = (lt >= b + 0.5) & (lt < b + 1.0)
+                        if m0.sum() < 2 or m1.sum() < 2:
+                            continue
+                        dv.append(float(np.hypot(lx[m1].mean() - lx[m0].mean(),
+                                                 ly[m1].mean() - ly[m0].mean())) / 0.5)
+                    if dv:
+                        dv = np.array(dv)
+                        fr = (np.hypot(np.diff(lx), np.diff(ly)) /
+                              np.maximum(np.diff(lt), 1e-6))
+                        print("  lock 速度 0.5s分箱 p50 %.0f p90 %.0f px/s"
+                              "（逐帧 p50 %.0f）  [真身参考 14/144，超 150 = 咬水波]"
+                              % (np.median(dv), np.percentile(dv, 90),
+                                 np.median(fr)))
             # 一局一跑：DONE 之后不管阶段机又漂到哪，settle 到点就收
             if done_t is not None and t - done_t > a.settle:
                 print("结算 %.1fs，收尾" % (t - done_t))
@@ -345,6 +370,8 @@ def run(a) -> int:
             if out is not None:
                 modes[out.mode] += 1
                 states[servo.last_state] += 1
+                if out.mode == "LOCK":
+                    lock_seq.append((t, out.x, out.y))
 
             if dump and phase in ("COUNT", "TRACK", "DONE") and phase not in saved:
                 saved.add(phase)
