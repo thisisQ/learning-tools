@@ -95,16 +95,37 @@ class Labeler:
         os.makedirs(os.path.dirname(lp), exist_ok=True)
         with open(lp, "w", encoding="utf-8") as f:
             for x1, y1, x2, y2 in self.boxes:
-                cx, cy = (x1 + x2) / 2 / self.w, (y1 + y2) / 2 / self.h
+                # 必须 clamp 到画面内。贴边画的框中心会算出 1.003~1.037，
+                # ultralytics 见到就判 "non-normalized or out of bounds" 并把
+                # **整张图丢弃**（不是丢这一个框）——实测 72 张里有 5 张被这样废掉。
+                x1 = max(0.0, min(float(self.w), x1))
+                y1 = max(0.0, min(float(self.h), y1))
+                x2 = max(0.0, min(float(self.w), x2))
+                y2 = max(0.0, min(float(self.h), y2))
                 bw, bh = abs(x2 - x1) / self.w, abs(y2 - y1) / self.h
                 if bw < 1e-4 or bh < 1e-4:
                     continue
+                cx, cy = (x1 + x2) / 2 / self.w, (y1 + y2) / 2 / self.h
                 f.write("0 %.6f %.6f %.6f %.6f\n" % (cx, cy, bw, bh))
 
     def goto(self, d: int):
         self.save()
         self.i = max(0, min(len(self.items) - 1, self.i + d))
         self.load()
+
+    def goto_unlabeled(self, d: int = 1):
+        """跳到下一张 txt 为空（尚未标过）的图，用来跳过已标好的旧集。"""
+        self.save()
+        n = len(self.items)
+        for step in range(1, n + 1):
+            j = (self.i + d * step) % n
+            sp, p = self.items[j]
+            lp = self.label_path(sp, p)
+            if not (os.path.exists(lp) and os.path.getsize(lp) > 0):
+                self.i = j
+                self.load()
+                return
+        print("全部 %d 张都已有标签，没有未标的了" % n)
 
     # ---------- 进度记忆 ----------
     def _cursor_path(self) -> str:
@@ -173,8 +194,8 @@ class Labeler:
         done = sum(1 for s, q in self.items
                    if os.path.getsize(self.label_path(s, q)) > 0)
         hud = ("[%d/%d] %s/%s   boxes=%d   x%.2g   labeled=%d   "
-               "(L-drag=box  R-click=del  a/d=prev/next  +/-=zoom  u=undo  c=clear  "
-               "q=save&quit, NOT the window X)"
+               "(L-drag=box  R-click=del  a/d=prev/next  n=next-unlabeled  "
+               "+/-=zoom  u=undo  c=clear  q=save&quit, NOT the window X)"
                % (self.i + 1, len(self.items), sp, os.path.basename(p),
                   len(self.boxes), sc, done))
         cv2.rectangle(vis, (0, 0), (vis.shape[1], 26), (32, 32, 32), -1)
@@ -217,6 +238,9 @@ class Labeler:
                 elif k in (ord('-'), ord('_')):
                     self.si = max(0, self.si - 1)
                     self.scale = SCALES[self.si]
+                elif k == ord('n'):                           # 跳到下一张「未标」的图
+                    self.goto_unlabeled(1)
+                    self.remember()
                 elif k == ord('u'):
                     if self.boxes:
                         self.boxes.pop()
