@@ -1,0 +1,198 @@
+"""测谎 YOLO 数据集专用标注器（零依赖，OpenCV 窗口，直出 YOLO txt）。
+
+为什么不用 LabelImg / X-AnyLabeling
+----------------------------------
+* 目标只有单类、框数少、需要**原图像素级放大**才能看到 3~6px 的折射边缘，
+  LabelImg 的缩放在中文路径 + Qt 缩放下容易糊；
+* 本工具用 INTER_NEAREST（最近邻）放大，保证看到的是原始像素；
+* 直接读写 `labels/<split>/<stem>.txt` 的 YOLO 归一化格式，无导出步骤，不会串格式。
+
+操作
+----
+  左键拖动        画框（松开即保存）
+  右键点框内      删除该框
+  a / ←           上一张
+  d / →           下一张
+  + / -           切换放大倍率 1x / 1.5x / 2x / 3x
+  u               撤销最后一个框
+  c               清空当前图所有框
+  空格            下一张（等于 d）
+  q / ESC         退出（自动保存）
+
+标注口径
+--------
+  真身 + 所有能看清轮廓的诱饵，全部标成同一类（nc=1），不要漏框诱饵。
+
+用法
+----
+PYTHONPATH=. python tools/label_lie.py --root logs/lie_yolo_try
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+
+import cv2
+import numpy as np
+
+SCALES = [1.0, 1.5, 2.0, 3.0]
+
+
+def imread_u(path: str):
+    buf = np.fromfile(path, dtype=np.uint8)
+    return cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size else None
+
+
+class Labeler:
+    def __init__(self, root: str, splits=("train", "val")):
+        self.root = root
+        self.items = []
+        for sp in splits:
+            for p in sorted(glob.glob(os.path.join(root, "images", sp, "*.png")) +
+                            glob.glob(os.path.join(root, "images", sp, "*.jpg"))):
+                self.items.append((sp, p))
+        if not self.items:
+            raise SystemExit("没有图片：%s/images/{train,val}" % root)
+        self.i = 0
+        self.si = 0
+        self.scale = SCALES[self.si]
+        self.boxes = []          # 原图坐标 (x1,y1,x2,y2) float
+        self.drag = None         # (x0,y0) 原图坐标
+        self.hover = None        # 当前鼠标原图坐标
+        self.win = "lie-label"
+        cv2.namedWindow(self.win, cv2.WINDOW_AUTOSIZE)
+        cv2.setMouseCallback(self.win, self.on_mouse)
+        self.load()
+
+    # ---------- 文件 ----------
+    def label_path(self, sp: str, img_path: str) -> str:
+        stem = os.path.splitext(os.path.basename(img_path))[0]
+        return os.path.join(self.root, "labels", sp, stem + ".txt")
+
+    def load(self):
+        sp, p = self.items[self.i]
+        self.img = imread_u(p)
+        if self.img is None:
+            raise SystemExit("读不到图：%s" % p)
+        self.h, self.w = self.img.shape[:2]
+        self.boxes = []
+        lp = self.label_path(sp, p)
+        if os.path.exists(lp):
+            for line in open(lp, encoding="utf-8"):
+                f = line.split()
+                if len(f) != 5:
+                    continue
+                _, cx, cy, bw, bh = f
+                cx, cy, bw, bh = float(cx) * self.w, float(cy) * self.h, float(bw) * self.w, float(bh) * self.h
+                self.boxes.append((cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2))
+
+    def save(self):
+        sp, p = self.items[self.i]
+        lp = self.label_path(sp, p)
+        os.makedirs(os.path.dirname(lp), exist_ok=True)
+        with open(lp, "w", encoding="utf-8") as f:
+            for x1, y1, x2, y2 in self.boxes:
+                cx, cy = (x1 + x2) / 2 / self.w, (y1 + y2) / 2 / self.h
+                bw, bh = abs(x2 - x1) / self.w, abs(y2 - y1) / self.h
+                if bw < 1e-4 or bh < 1e-4:
+                    continue
+                f.write("0 %.6f %.6f %.6f %.6f\n" % (cx, cy, bw, bh))
+
+    def goto(self, d: int):
+        self.save()
+        self.i = max(0, min(len(self.items) - 1, self.i + d))
+        self.load()
+
+    # ---------- 事件 ----------
+    def to_img(self, x, y):
+        return x / self.scale, y / self.scale
+
+    def on_mouse(self, ev, x, y, flags, _):
+        ix, iy = self.to_img(x, y)
+        self.hover = (ix, iy)
+        if ev == cv2.EVENT_LBUTTONDOWN:
+            self.drag = (ix, iy)
+        elif ev == cv2.EVENT_MOUSEMOVE and self.drag is not None:
+            pass
+        elif ev == cv2.EVENT_LBUTTONUP and self.drag is not None:
+            x0, y0 = self.drag
+            self.drag = None
+            x1, y1, x2, y2 = min(x0, ix), min(y0, iy), max(x0, ix), max(y0, iy)
+            if (x2 - x1) >= 3 and (y2 - y1) >= 3:
+                self.boxes.append((x1, y1, x2, y2))
+                self.save()
+        elif ev == cv2.EVENT_RBUTTONUP:
+            for k in range(len(self.boxes) - 1, -1, -1):
+                x1, y1, x2, y2 = self.boxes[k]
+                if x1 <= ix <= x2 and y1 <= iy <= y2:
+                    self.boxes.pop(k)
+                    self.save()
+                    break
+
+    # ---------- 渲染 ----------
+    def draw(self):
+        sc = self.scale
+        vis = cv2.resize(self.img, (int(self.w * sc), int(self.h * sc)),
+                         interpolation=cv2.INTER_NEAREST)
+        for x1, y1, x2, y2 in self.boxes:
+            a = (int(x1 * sc), int(y1 * sc))
+            b = (int(x2 * sc), int(y2 * sc))
+            cv2.rectangle(vis, a, b, (0, 255, 0), 2)
+            cv2.putText(vis, "0", (a[0] + 2, max(12, a[1] - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1, cv2.LINE_AA)
+        if self.drag and self.hover:
+            x0, y0 = self.drag
+            x1, y1 = self.hover
+            cv2.rectangle(vis, (int(min(x0, x1) * sc), int(min(y0, y1) * sc)),
+                          (int(max(x0, x1) * sc), int(max(y0, y1) * sc)), (0, 200, 255), 1)
+        sp, p = self.items[self.i]
+        done = sum(1 for s, q in self.items
+                   if os.path.getsize(self.label_path(s, q)) > 0)
+        hud = ("[%d/%d] %s/%s   boxes=%d   x%.2g   labeled=%d   "
+               "(L-drag=box  R-click=del  a/d=prev/next  +/-=zoom  u=undo  c=clear  q=quit)"
+               % (self.i + 1, len(self.items), sp, os.path.basename(p),
+                  len(self.boxes), sc, done))
+        cv2.rectangle(vis, (0, 0), (vis.shape[1], 26), (32, 32, 32), -1)
+        cv2.putText(vis, hud, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.46,
+                    (0, 255, 255), 1, cv2.LINE_AA)
+        cv2.imshow(self.win, vis)
+
+    def run(self):
+        while True:
+            self.draw()
+            k = cv2.waitKey(20) & 0xFF
+            if k in (ord('q'), 27):
+                self.save()
+                break
+            elif k in (ord('d'), 3, 32):
+                self.goto(1)
+            elif k in (ord('a'), 2):
+                self.goto(-1)
+            elif k in (ord('+'), ord('=')):
+                self.si = min(len(SCALES) - 1, self.si + 1)
+                self.scale = SCALES[self.si]
+            elif k in (ord('-'), ord('_')):
+                self.si = max(0, self.si - 1)
+                self.scale = SCALES[self.si]
+            elif k == ord('u'):
+                if self.boxes:
+                    self.boxes.pop()
+                    self.save()
+            elif k == ord('c'):
+                self.boxes = []
+                self.save()
+        cv2.destroyAllWindows()
+        self.save()
+        print("已保存。标注结果：%s/labels/{train,val}" % self.root)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default="logs/lie_yolo_try")
+    a = ap.parse_args()
+    Labeler(a.root).run()
+
+
+if __name__ == "__main__":
+    main()
