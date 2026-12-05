@@ -1,19 +1,16 @@
-"""实测 track 寿命与「速度先验有没有着力点」（只读）。
+"""实测 track 寿命（只读）。
 
-背景：第 26 局给 [03] 匈牙利指派加了速度先验（V_PRIOR=105px/s 软约束），
-结果 err 189.64，比第 24 局基线 92.11 差一倍。单局不能定论（历史 err 跨 92~493），
-所以先查一个更根本的问题：**速度先验只在「同一 track 的连续两帧」之间起作用**。
-若 track 大多活不过 2 帧（每帧重建），这刀根本没有着力点，改它注定无效。
+背景：第 26 局给 [03] 匈牙利指派加过速度先验（V_PRIOR，软约束），本探针对照后
+`W_V=0.6` 与 `W_V=0` 在 331 帧上 best 位置一个像素都不差 —— 因为 track 基本活不过
+2 帧（每帧重建），先验没有着力点。该约束已从 `tracker.py` 删除（137d0f1 结论 +
+回退提交），本探针只保留「寿命分布」这一项，用于后续查起轨行为。
 
 输出：
   * track 寿命分布（帧数）、单帧短命轨占比
-  * 被选为 best 的那条轨，寿命分布
-  * W_V=0 与 W_V=V_PRIOR_W 的对照（同帧序列，单变量）
-  * 两模式选出的 best 位置差、跳变次数
+  * 被选为 best 的那条轨，寿命分布、跳变次数、速度分位
 
 用法：
   PYTHONPATH=. python tools/lie/probe_track_life.py --dir logs/live26/rec_124358
-  PYTHONPATH=. python tools/lie/probe_track_life.py --dir logs/live26/rec_124358 --wv 0,0.6
 """
 
 import argparse
@@ -21,7 +18,6 @@ import glob
 import math
 import os
 import re
-from collections import Counter, defaultdict
 
 import cv2
 import numpy as np
@@ -30,7 +26,6 @@ from core.lie.detector import DiscMatchDetector
 from core.lie.pipeline import ContinuityScorer
 from core.lie.stabilizer import Stabilizer
 from core.lie.tracker import DiscTracker2
-import core.lie.tracker as TK
 
 NAME = re.compile(r"^(\d+)_([\d.]+)\.jpg$")
 
@@ -45,9 +40,8 @@ def frames(d):
     return out
 
 
-def run(d, wv, period_sec):
+def run(d, period_sec):
     """跑一遍完整 [02b]->[01]->[03]->[04]，记 track 寿命与 best 轨迹。"""
-    TK.W_V = float(wv)
     fr = frames(d)
     if not fr:
         return None
@@ -128,39 +122,16 @@ def describe(tag, r):
             np.percentile(st, 50), np.percentile(st, 90)))
 
 
-def compare(d, wvs, period_sec):
-    res = {}
-    for wv in wvs:
-        res[wv] = run(d, wv, period_sec)
-    keys = [w for w in wvs if res[w] is not None]
-    for wv in keys:
-        describe("W_V = %.2f" % wv, res[wv])
-    if len(keys) == 2:
-        a, b = res[keys[0]], res[keys[1]]
-        n = min(len(a["best_xy"]), len(b["best_xy"]))
-        dif = []
-        for i in range(n):
-            p, q = a["best_xy"][i], b["best_xy"][i]
-            if p is None or q is None:
-                continue
-            dif.append(math.hypot(p[0] - q[0], p[1] - q[1]))
-        if dif:
-            dif = np.array(dif)
-            print("\n--- 两模式 best 位置差（同帧序列，石盘坐标）---")
-            print("  差 >60px 的帧占比 %.1f%%  p50 %.1f  p90 %.1f  max %.0f"
-                  % (100.0 * (dif > 60).mean(), np.percentile(dif, 50),
-                     np.percentile(dif, 90), dif.max()))
-            print("  → 若占比极低，说明这刀在实际数据里几乎没改变任何指派")
+def compare(d, period_sec):
+    describe("寿命概况", run(d, period_sec))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True)
-    ap.add_argument("--wv", default="0,0.6", help="逗号分隔的 W_V 值")
     ap.add_argument("--period-sec", type=float, default=6.2667)
     a = ap.parse_args()
-    wvs = [float(x) for x in a.wv.split(",") if x.strip()]
-    compare(a.dir, wvs, a.period_sec)
+    compare(a.dir, a.period_sec)
 
 
 if __name__ == "__main__":

@@ -26,12 +26,6 @@ MISS_MAX = 2           # 连续丢帧多久后放弃这条轨
 VEL_EMA = 0.35         # 速度平滑，压单帧跳动
 SEED_RADIUS = 40.0     # 起轨点离 seed 多近算"种子命中"
 
-# 速度先验（软约束）：15 局服务端真值 speed 95~121（均值 109），取 105。
-# 单位一律 px/s —— 实机常跑 30fps 而非 60fps，按"px/帧"算会整体错一倍。
-V_PRIOR = 105.0        # px/s
-V_TOL = 25.0           # px/s，图像 omega 反推 v 的误差量级（6~23%）
-W_V = 0.6              # 速度先验权重，0 = 退回纯距离指派（现役行为）
-
 
 class _Tr:
     __slots__ = ("tid", "qx", "qy", "vx", "vy", "n", "miss", "seed_hit")
@@ -95,20 +89,10 @@ class DiscTracker2:
         if nt and nc:
             cost = np.full((nt, nc), 1e6, np.float64)
             for i, (px, py) in enumerate(pred):
-                tr = self.tracks[i]
                 for j, (cx, cy) in enumerate(cs):
                     d = float(np.hypot(px - cx, py - cy))
-                    if d > gate:
-                        continue
-                    # 用"上一帧实测位置 -> 本帧候选"的真实位移算速度，
-                    # 不是到预测点的残差：漏帧时 qx/qy 已被预测推进，dt 仍是
-                    # 单帧间隔，两者同尺度，不会把 v_obs 除歪。
-                    if dt > 1e-6:
-                        v_obs = float(np.hypot(cx - tr.qx, cy - tr.qy)) / dt
-                        dev = min(abs(v_obs - V_PRIOR) / V_TOL, 3.0)
-                    else:
-                        dev = 0.0
-                    cost[i, j] = d + W_V * V_TOL * dev
+                    if d <= gate:
+                        cost[i, j] = d
             pairs = [(i, j) for i, j in hungarian(cost)]
 
         used_t = {i for i, _ in pairs}
