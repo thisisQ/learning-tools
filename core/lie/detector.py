@@ -133,11 +133,12 @@ class DiscMatchDetector:
                  store_bgr: bool = False,
                  period_sec: float = 0.0,
                  lag_tol: float = 0.20,
-                 edge_margin: int = 55) -> None:
+                 edge_margin: int = 55, top_margin: int = 75) -> None:
         self.period = int(period)
         self.period_sec = float(period_sec)
         self.lag_tol = float(lag_tol)
         self.edge_margin = int(edge_margin)
+        self.top_margin = int(top_margin)
         self.ksize = int(ksize)
         self.blank_r = int(blank_r)
         self.nms_r = int(nms_r)
@@ -409,14 +410,21 @@ class DiscMatchDetector:
         work = resp.copy()
         # 边界禁峰：`boxFilter` 的 BORDER_CONSTANT 让贴边的 `den` 偏小，
         # `res/den` 被抬高成假峰（第 6/10/12 局的首个 lock 全部落在画面边缘，
-        # 一旦被选中就靠外推自锁 6s）。真值目标距画面边 <55px 的帧只占 0.6%
-        # （x 53..694 / y 80..442，半径 p99 323），禁掉这一圈几乎不丢真身。
+        # 一旦被选中就靠外推自锁 6s）。
+        # 真值实测（rec_success 1085 帧，弹窗 750x500 坐标）x 53..695 / y 81..443：
+        #   * 左右/底部只能禁 55 —— 底部弧线真值距边仅 57px，全向拉到 70 会切掉
+        #     下边缘 4.24% + 左右 3.50% 的真值帧（probe_res_scan --mode edge）；
+        #   * 顶部可以单独加深到 75 —— 真值 y 最小 81，顶部零损失，而实机 327 帧
+        #     的 423 个峰里有 40 个（9.5%）假峰挤在 y≈60（(700,60)/(620,60)/(600,60)），
+        #     正是第 20 局 lock 卡 x=694、第 17 局首锁 (174,55) 的来源。
         e = self.edge_margin
+        t = self.top_margin
         if e > 0:
             work[:, :e] = 0.0
             work[:, -e:] = 0.0
-            work[:e, :] = 0.0
             work[-e:, :] = 0.0
+        if t > 0:                       # 单独判，不能并进 e：e=0 时切片会清整张图
+            work[:t, :] = 0.0
         out = []
         for _ in range(self.topk):
             _, sc, _, loc = cv2.minMaxLoc(work)
