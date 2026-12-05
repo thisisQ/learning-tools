@@ -3,7 +3,7 @@
 import math
 from typing import Callable, Optional
 
-from .schema import TrackState
+from .schema import TargetLock, TrackState
 
 
 def _default_scorer(tracks, *_args, **_kw):
@@ -86,11 +86,15 @@ class LiePipeline:
         self._clicked_confirm = False
         self._in_done = False
         self.last_lock = None
+        self._trk_t0 = None       # 进 TRACK 的时刻（盲区兜底的计时起点）
+        self._seed_px = None      # COUNT 段白光质心（盘内坐标）
 
     def reset(self) -> None:
         self._clicked_confirm = False
         self._in_done = False
         self.last_lock = None
+        self._trk_t0 = None
+        self._seed_px = None
         if self.beam is not None:
             self.beam.reset()
         if self.servo is not None:
@@ -116,7 +120,9 @@ class LiePipeline:
         if out.phase == "COUNT":
             self._in_done = False
             self._clicked_confirm = False
+            self._trk_t0 = None      # 跳过 DONE 直接重开的局也不串上局计时
             if out.seed is not None:
+                self._seed_px = out.seed
                 if self.tracker is not None:
                     self.tracker.set_seed(out.seed)
                 # 选轨器的历史在石盘坐标里，种子给的是盘内坐标，先换到同一套
@@ -134,6 +140,8 @@ class LiePipeline:
             # 每帧全量 reset 会把结算期间的 det 历史反复清空。
             if not self._in_done:
                 self._in_done = True
+                self._trk_t0 = None
+                self._seed_px = None
                 if self.beam is not None:
                     self.beam.reset()
                 if self.servo is not None:
@@ -162,6 +170,20 @@ class LiePipeline:
         tracks = self.tracker.update(t, out.arena_bgr, cands, self.stab)
         best: Optional[TrackState] = self.scorer(tracks, t)
         lock = self.beam.update(t, best, self.stab) if self.beam is not None else None
+
+        # 盲区兜底：`hist` 要攒满整周期 P 才出残差，TRACK 开头这半个周期物理上没输出。
+        # 真身从盘心 seed 起步、3s 内不出 40px（rec_success 1085 帧实测 @40 22.9%，
+        # 0.5P 之后 0%），所以只补前 0.5P，锁死起点就是这段唯一能拿分的动作。
+        if self._trk_t0 is None:
+            self._trk_t0 = t
+        blind_fill = False
+        if (lock is None or lock.mode == "LOST") and self._seed_px is not None:
+            per = float(getattr(self.det, "period_sec", 6.2667) or 6.2667)
+            if (t - self._trk_t0) < 0.5 * per:
+                lock = TargetLock(float(self._seed_px[0]), float(self._seed_px[1]),
+                                  "LOCK", 0.5)
+                blind_fill = True
+
         # [05] 先跑：跳变门在 servo 里，它判为毛刺的 lock 不能回灌 hist
         jumped = False
         if lock is not None and self.servo is not None:
@@ -170,7 +192,9 @@ class LiePipeline:
         # 闭环回传：[04] 的输出就是「P 秒后该抹掉的鬼影位置」，没有它破不了对称性。
         # 但错锁写进 hist = 下一周期抹错洞，鬼影残留成最强峰 → 自引用连锁。
         # `servo is None`（离线回归不带控鼠）时 jumped 恒 False，行为不变。
-        if lock is not None and lock.mode != "LOST" and not jumped:
+        # `blind_fill` 是补出来的起点，不是 [01] 看到的东西，回灌会把错位置
+        # 当成「P 秒前真身」写进抹洞表，下一周期连锁抹偏。
+        if lock is not None and lock.mode != "LOST" and not jumped and not blind_fill:
             feed = getattr(self.det, "feed_lock", None)
             if feed is not None:
                 feed((lock.x, lock.y))
