@@ -193,6 +193,13 @@ class _Tee:
                 pass
 
 
+def _wall():
+    """墙钟 `HH:MM:SS.mmm`，与 server.log 的时间戳同精度（毫秒）。"""
+    now = time.time()
+    return "%s.%03d" % (time.strftime("%H:%M:%S", time.localtime(now)),
+                        int(now * 1000) % 1000)
+
+
 def _arena_rect(stage, frame):
     """当前石盘裁切框；定位器没命中就用帧心 750x500。
 
@@ -389,12 +396,21 @@ def run(a) -> int:
                        lock_mode=a.lock_mode, blind_sec=blind)
 
     calib_fps = 0.0
-    if a.det == "yolo" and a.fps <= 0:
-        print("带载标定：%d 帧真实负担（阶段机+[02b]+[01]+[03][04]%s）…"
+    if a.det == "yolo":
+        # 预热**永远**要跑，不只是要测速时才跑：YOLO 的模型加载（实测 1.6s）+ 首次推理
+        # （实测 1.5s，之后每帧 13ms）是一次性成本，`_measure_loaded` 顺手就把它付掉了。
+        # 第三局用 `--fps 20` 跳过了这一段，代价是那 3 秒多全砸在 TRACK 第一帧上
+        # —— trace 里 n=4004(t=72.130) → n=4005(t=77.298) 一帧跨 5.17s，
+        # 服务端 18s 判定窗口因此有 5.17s 鼠标停在 seed 上。
+        print("带载预热：%d 帧真实负担（阶段机+[02b]+[01]+[03][04]%s）…"
               % (a.calib_frames, "" if a.send else "+[05]"))
         f50, f90, ms, first_ms = _measure_loaded(
             pipe, q, stop, int(a.calib_frames), include_servo=not a.send)
-        if f50 is None:
+        if a.fps > 0:
+            calib_fps = float(a.fps)
+            print("  预热完成（首帧含预热 %.0fms）；帧率按 --fps 指定 %.1f，不采纳测速"
+                  % (first_ms or 0.0, calib_fps))
+        elif f50 is None:
             calib_fps = 30.0
             print("  样本不足（%d 帧）→ 退回 30fps；可用 --fps 手动覆盖" % len(ms))
         else:
@@ -413,10 +429,6 @@ def run(a) -> int:
         det.set_fps(calib_fps)
         if a.smooth_win > 0:
             det.set_smooth(a.smooth_win)
-    elif a.det == "yolo":
-        calib_fps = float(a.fps)
-        det.set_fps(calib_fps)
-        print("帧率用 --fps 指定 %.1f（跳过标定）" % calib_fps)
     if a.det == "yolo":
         print("  YOLO 折算：lags %s  min_len %d  max_gap %d  smooth_win %d"
               "  blind %.2fs"
@@ -435,6 +447,8 @@ def run(a) -> int:
     states = Counter()
     saved = set()
     seen_track = False
+    seen_count = False
+    first_lock = False
     trk = []
     trk_t0 = None
     lock_seq = []     # (t, x, y) 只在 LOCK 帧追加，结算时算速度
@@ -521,12 +535,19 @@ def run(a) -> int:
             dts.append(dtf)
 
             phase = stage.phase
+            # 墙钟对齐：server.log 只有「封包 / 回执」两个时刻 + elapsed=18.01s，
+            # 第三局靠 24.955s 与 18.01s 的差值反推「服务端 18s 窗口起点 ≈ 我们进 COUNT」，
+            # 差 0.1s 结论就可能翻。这三行把 COUNT / TRACK / 首个 LOCK 的绝对时刻打出来，
+            # 下一局直接和 server.log 对，不用再反推。
+            if phase == "COUNT" and not seen_count:
+                seen_count = True
+                print("  >>> 进 COUNT  墙钟 %s（t=%.2fs）" % (_wall(), t))
             if phase == "TRACK":
                 trk.append(dtf)
                 if not seen_track:
                     seen_track = True
                     trk_t0 = t
-                    print("  >>> 进 TRACK（t=%.2fs）开始跟" % t)
+                    print("  >>> 进 TRACK（t=%.2fs）开始跟  墙钟 %s" % (t, _wall()))
 
             # COUNT 全录（[01] 的 hist 源头，没有它复算不了）；TRACK 每 3 帧 1 张。
             # 第 14 局是「逐帧写盘 + servo 大步阻塞」叠加才把 TRACK 拖到 17.2fps；
@@ -602,6 +623,9 @@ def run(a) -> int:
                 states[servo.last_state] += 1
                 if out.mode == "LOCK":
                     lock_seq.append((t, out.x, out.y))
+                    if not first_lock:
+                        first_lock = True
+                        print("  >>> 首个 LOCK（t=%.2fs）墙钟 %s" % (t, _wall()))
 
             if dump and phase in ("COUNT", "TRACK", "DONE") and phase not in saved:
                 saved.add(phase)
