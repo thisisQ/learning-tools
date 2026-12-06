@@ -467,7 +467,8 @@ def run(a) -> int:
     if a.trace:
         trace_fh = open(a.trace, "w", encoding="utf-8", buffering=1 << 16)
         trace_fh.write("n,t,phase,ox,oy,seed_x,seed_y,ax,ay,cands,tracks,"
-                       "best_tid,lock_x,lock_y,lock_mode\n")
+                       "best_tid,lock_x,lock_y,lock_mode,"
+                       "mdx,mdy,cur_x,cur_y,st\n")
 
         def _trace(t_, cs, trks, best, lock, ox_, oy_, seed_px, arena_xy):
             # `Cand` 只有 conf（没有 score）；[03] 的判真分挂在 track 上。
@@ -478,12 +479,17 @@ def run(a) -> int:
             # 而同一批 COUNT 帧离线复算 seed 是 (384,225)，(252,297) 处连一个
             # >210 的白像素都没有 —— 到底是 stage 给了别的值，还是坐标换算错，
             # 只有把 seed 与 arena 原点同时记下来才能二分。
+            # mdx/mdy/cur_x/cur_y/st 是第 5 局要拆「锁↔绿准心 78px」加的：
+            # 本帧实际发给固件的相对位移 + 系统光标换算到盘内 + servo 判到的状态。
+            # 光标这列**可能与盘内准星脱钩**（游戏开 Raw Input），只用来对比
+            # 「发出位移 vs 下一帧绿准心实际位移」，别当盘内鼠标位置直接用。
             sx = seed_px[0] if seed_px is not None else -1.0
             sy = seed_px[1] if seed_px is not None else -1.0
             ax_, ay_ = (arena_xy if arena_xy is not None else (-1, -1))
+            cur = getattr(servo, "last_cursor", None)
             trace_fh.write(
                 "%d,%.3f,TRACK,%.1f,%.1f,%.0f,%.0f,%d,%d,%s,%s,%d,"
-                "%.1f,%.1f,%s\n" % (
+                "%.1f,%.1f,%s,%d,%d,%.1f,%.1f,%s\n" % (
                     n + 1, t_, ox_, oy_, sx, sy, ax_, ay_,
                     "|".join("%.0f %.0f %.2f" % (c.cx, c.cy, c.conf) for c in cs),
                     "|".join("%d %.0f %.0f %.2f %d %d"
@@ -492,7 +498,11 @@ def run(a) -> int:
                     best.tid if best is not None else -1,
                     lock.x if lock is not None else -1.0,
                     lock.y if lock is not None else -1.0,
-                    lock.mode if lock is not None else "NONE"))
+                    lock.mode if lock is not None else "NONE",
+                    getattr(servo, "last_dx", 0), getattr(servo, "last_dy", 0),
+                    cur[0] if cur is not None else -1.0,
+                    cur[1] if cur is not None else -1.0,
+                    getattr(servo, "last_state", "UNKNOWN")))
 
         pipe.on_tick = _trace
         print("逐帧 trace -> %s" % a.trace)

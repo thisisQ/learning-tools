@@ -109,6 +109,14 @@ class MouseServo:
         self._rej_sec = 0.0                # 连续拦截累计时长（s）
         self.last_jump = False             # 本帧 lock 是否被判为跳变毛刺
         self.last_state = "UNKNOWN"
+        # 纯诊断（第 5 局要拆「锁↔绿准心 78px」）：本帧实际发给固件的相对位移，
+        # 以及系统光标换算到盘内的坐标。`step()` 开头清零，没走到发包就是 0/None。
+        # 注意 `driver.position()` 是**系统光标**，游戏开 Raw Input 时可能与盘内准星
+        # 脱钩 —— 所以这两列只用来做「发出位移 vs 下一帧绿准心实际位移」的对比，
+        # 不能直接当盘内鼠标位置用。
+        self.last_dx = 0
+        self.last_dy = 0
+        self.last_cursor: Optional[Tuple[float, float]] = None
 
     def reset(self) -> None:
         self._fx = None
@@ -119,9 +127,15 @@ class MouseServo:
         self._rej_sec = 0.0
         self.last_jump = False
         self.last_state = "UNKNOWN"
+        self.last_dx = 0
+        self.last_dy = 0
+        self.last_cursor = None
 
     def step(self, arena_xy: Tuple[int, int], arena_bgr: np.ndarray,
              lock: TargetLock, t: float = 0.0) -> None:
+        self.last_dx = 0
+        self.last_dy = 0
+        self.last_cursor = None
         if lock.mode == "LOST":
             self.last_jump = False
             return
@@ -161,10 +175,19 @@ class MouseServo:
 
         state, gx, gy = detect_crosshair_or_glove(arena_bgr, self.glove_tpl)
         self.last_state = state
+        # 系统光标只读一次：诊断列要它，非 GREEN 分支的控制也要它。
+        try:
+            sx, sy = self.driver.position()
+            self.last_cursor = (sx - self.origin[0] - arena_xy[0],
+                                sy - self.origin[1] - arena_xy[1])
+        except Exception:
+            sx = sy = None
+            self.last_cursor = None
         if state == "GREEN":
             cx, cy = gx, gy
         else:
-            sx, sy = self.driver.position()
+            if sx is None:
+                return                      # 读不到光标又没准心，这帧不动
             cx = sx - self.origin[0] - arena_xy[0]
             cy = sy - self.origin[1] - arena_xy[1]
 
@@ -174,6 +197,7 @@ class MouseServo:
         dy = max(-self.max_step, min(self.max_step, dy))
         if dx or dy:
             self.driver.move_by(dx, dy)
+        self.last_dx, self.last_dy = dx, dy
 
     def click_at(self, xy: Tuple[int, int]) -> None:
         """DONE 阶段自动点击结算弹窗确认按钮（坐标是**帧内**）。"""
