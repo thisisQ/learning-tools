@@ -483,7 +483,7 @@ def run(a) -> int:
         pipe.on_tick = _trace
         print("逐帧 trace -> %s" % a.trace)
     print("\n>>> 就绪，可以输入 !devtest 了（现在开始盯屏）")
-    print("%5s %7s %-6s %-11s %-22s %-9s %6s" %
+    print("%5s %7s %-6s %-15s %-22s %-9s %6s" %
           ("帧", "t(s)", "phase", "arena", "lock", "state", "rec"))
     last = 0.0
     try:
@@ -610,13 +610,18 @@ def run(a) -> int:
                 print("  dump %s" % p)
 
             if n % a.log_every == 0 or (out is not None and out.mode == "LOCK" and n % 6 == 0):
+                # arena 列打真实值（原来硬编码 "-"）：第二局就是靠 dump 帧才发现
+                # 「arena 定位失败」是误判 —— 实际 score 0.829~0.843、arena 正常，
+                # 只是这列没打出来，白白怀疑了一轮定位器。
+                hit = getattr(stage.locator, "_last", None)
+                ar = ("%d,%d,%dx%d" % hit.arena()) if hit is not None else "-"
                 if out is not None:
-                    print("%5d %7.2f %-6s %-11s (%.0f,%.0f,%-5s) %-9s %6d"
-                          % (n, t, phase, "-", out.x, out.y, out.mode,
+                    print("%5d %7.2f %-6s %-15s (%.0f,%.0f,%-5s) %-9s %6d"
+                          % (n, t, phase, ar, out.x, out.y, out.mode,
                              servo.last_state, rec_n))
                 else:
-                    print("%5d %7.2f %-6s %-11s %-22s %-9s %6d"
-                          % (n, t, phase, "-", "-", servo.last_state, rec_n))
+                    print("%5d %7.2f %-6s %-15s %-22s %-9s %6d"
+                          % (n, t, phase, ar, "-", servo.last_state, rec_n))
 
             # 不再按 60fps 节拍 sleep：现在循环由队列驱动，主线程处理完就取最新帧，
             # 帧率 = min(抓屏, tick) 的瓶颈。加 sleep 只会让帧在队列里白等一轮。
