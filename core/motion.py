@@ -81,7 +81,9 @@ class MotionController:
         # `confirm_sec` 是「起跳后等落定的时长」，不是原来的 grab_hold（按上 150ms 就看）。
         # `grab_lead` 是**起跳前先按住 ↑ 的提前量**：0.03s 只够 2 帧 @60fps，
         # 叠加串口拟人延时后游戏可能还没认成「按着」就收到 jump（2026-12-10 用户指出）。
-        self.c_climb = {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.12,
+        # 用户拍板 0.5s。斜跳单独用 diag_grab_lead —— 那条路人在冲线，等 0.5s 会跑过线。
+        self.c_climb = {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.5,
+                        "diag_grab_lead": 0.12,
                         "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                         "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
                         # 到顶容差：绳爬到平台底沿就顶住（实测脚底距台面 47~52px），
@@ -620,17 +622,28 @@ class MotionController:
         c = self.c_climb
         # 时序必须「先按 ↑、再跳」（2026-12-10 用户明确）：跳起来才按上的话，
         # 人在空中撞到绳也挂不住 —— 客户端要在起跳那一刻就已经认为「按着上」。
-        # 提前量太小（原来 0.03s≈2 帧）时，串口拟人延时一叠加就不成立，
-        # 所以这里把实际间隔打出来，实跑一眼能看出 up 到底提前了多久。
+        # 提前量 0.5s（用户拍板）。副作用是这段时间里人**可能自己就上绳了**
+        # （梯底不悬空、或站得刚好），这时再按跳 = 挂绳按跳，会把人从绳上跳下来。
+        # 所以等完之后先看 y 有没有开始降，已经在爬就不跳。
+        lead = float(c.get("grab_lead", 0.5))
         t_up = _now()
         try:
             self._down("up")
         except Exception as e:
             self.log("[动作] 按 up 失败: %s" % e)
             return False
-        time.sleep(float(c.get("grab_lead", 0.12)))
-        self.log("[动作] 起跳前已按住 up %.0fms（要求 ≥%.0fms）"
-                 % ((_now() - t_up) * 1000.0, float(c.get("grab_lead", 0.12)) * 1000.0))
+        y_wait = self._safe_y(get_y)
+        time.sleep(lead)
+        y_now = self._safe_y(get_y)
+        self.log("[动作] 起跳前已按住 up %.0fms（要求 %.0fms）"
+                 % ((_now() - t_up) * 1000.0, lead * 1000.0))
+        # 注意门限 lead >= 0.15：0.03s 那种短提前量下人不可能真爬出一截，
+        # 这时候的 y 变化只可能是抖动/误读，据此跳过起跳等于白白错过一次抓绳。
+        if (lead >= 0.15 and y_wait is not None and y_now is not None
+                and y_now < y_wait - float(c.get("grab_min_drop", 8.0))):
+            self.log("[动作] 按上就已经在爬了（y %.0f→%.0f），不按跳（挂绳按跳=跳离）"
+                     % (y_wait, y_now))
+            return True
         self._tap_key(self.jump_key, float(c.get("jump_tap", 0.05)))
         return self._await_grab(get_y, y0, stop_event)
 
@@ -771,7 +784,9 @@ class MotionController:
         except Exception as e:
             self.log("[动作] 按 up 失败: %s" % e)
             return False
-        time.sleep(float(c.get("grab_lead", 0.12)))
+        # 这里**不能**用 grab_lead(0.5s)：人是带着方向键冲过起跳线起跳的，
+        # 站线上一等就是 70px/s × 0.5s ≈ 35px，早就跑过线了。
+        time.sleep(float(c.get("diag_grab_lead", 0.12)))
         self._tap_key(self.jump_key, float(c.get("jump_tap", 0.05)))
         time.sleep(float(c.get("diag_release_sec", 0.22)))
         self.release_dir()            # 只松左右，up 保留

@@ -525,8 +525,11 @@ DEFAULTS: dict = {
         #   抓绳要在起跳之前就按上）。原来 0.03s 只够 2 帧 @60fps，串口拟人延时
         #   （random_delay_ms 最多 8ms）一叠加，游戏可能还没把 up 认成「按着」就
         #   收到了 jump —— 跳起来才按上的话，人在空中撞到绳也挂不住。
-        #   0.12s ≈ 7 帧，留足采样余量；抓绳总耗时只多 0.09s。
-        "climb": {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.12,
+        #   用户拍板 0.5s（30 帧），代价是每条 CLIMB 多 0.5s。
+        #   **只用于原地垂直抓**：斜跳时人正带着方向键冲线，等 0.5s 会自己跑过
+        #   起跳线，所以那条路单独用 diag_grab_lead（见下）。
+        "climb": {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.5,
+                  "diag_grab_lead": 0.12,
                   "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                   # grab_retry=0：原地重试位置/朝向/时机全一样，实测等于跳两遍同一个坑
                   "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
