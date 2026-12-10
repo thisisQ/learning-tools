@@ -676,8 +676,31 @@ class MotionController:
             self.release_dir()
         return ok
 
+    def _lead_of(self, hang: Optional[float]) -> float:
+        """横扫的起跳距（视觉口径）：真值 ≈ 悬空高度 × 0.44，再加过冲 pad。
+
+        抓住的条件是「扫过绳身那一刻 y 已经升到绳底以上」（见 c_climb 里 diag_lead
+        的长注释）：竖直上升 ~290px/s、水平 ~128px/s，悬空 72px 的绳要 32px 真值。
+
+        **hang 必须是「平台面 − 梯底 y2」，不能拿黄点 y 算**：黄点比脚底高
+        bias（本图 51px），用它算会把遗迹之墓4 L2 的 76 算成 25，起跳线贴到绳口，
+        人还没加速就跳 —— 反而更抓不住（2026-12-10 差 1px 也走过这个坑）。
+
+        实测这批梯绳：L2 悬空 76→lead 45（和老常量一样，所以这轮卡死**不是** lead
+        的问题，是轴偏了）；L3 悬空 5→18、L10 悬空 69→42 —— 一个常数绑不住两头。
+        拿不到 hang（老调用方、自测）时才退回 diag_lead。
+        """
+        c = self.c_climb
+        if hang is None:
+            return float(c.get("diag_lead", 45.0))
+        k = float(c.get("lead_hang_k", 0.44))
+        pad = float(c.get("lead_pad", 12.0))
+        lo = float(c.get("lead_min", 18.0))
+        hi = float(c.get("lead_max", 60.0))
+        return max(lo, min(hi, max(0.0, float(hang)) * k + pad))
+
     def _diag_grab(self, ladder_x: float, x0: float, get_x, get_y,
-                   platform_bounds, stop_event) -> bool:
+                   platform_bounds, stop_event, lead: Optional[float] = None) -> bool:
         """斜跳抓绳（**文档外补丁**，`diag_grab` 开关控制，默认开）。
 
         05 §4.4 写的是「对齐到梯子 x0 → 起跳抓绳」。但 2026-12-02/03 实测：
@@ -689,9 +712,15 @@ class MotionController:
         靠水平初速度在空中扫过绳身挂上去 —— 容错从「停在 ±3px 绳宽内」变成
         「整段绳身扫过就行」，人也不停。起跳后 `diag_release_sec` 内必须把
         左右摘掉：带着方向键爬到一半会被拽下来（实测横漂 80~190px）。
+
+        2026-12-10 两个修正（用户盯出来的坑）：
+          · **到线后必须把方向键重新朝向梯子**。往回退起跳线时 `walk_to_x` 是
+            `preserve_direction_on_arrival=True`，会把「退回来时那个反方向键」
+            留在手上，直接起跳就一脚背对梯子跳走，扫不到绳身。
+          · lead 可外部传入（按悬空高度算），不再固定 45。
         """
         c = self.c_climb
-        lead = float(c.get("diag_lead", 30.0))
+        lead = float(lead if lead is not None else c.get("diag_lead", 30.0))
         side = 1.0 if float(ladder_x) >= float(x0) else -1.0
         takeoff = float(ladder_x) - side * lead
         # 起跳线不能落到平台外（safe_margin 内），否则会冲下平台
@@ -701,6 +730,13 @@ class MotionController:
             hi = float(platform_bounds[1]) - margin
             if lo <= hi:
                 takeoff = min(max(takeoff, lo), hi)
+        # 人已经在起跳线前（离梯子太近）或在梯子另一侧 → 这一趟是「往回退」。
+        # 原来这种情况被 climb_ladder 的 far_enough 挡掉、直接退回原地直跳，
+        # 于是「差 5px 没进判定区 → 原地跳 8 次全空」死循环。现在照样退回去扫。
+        _back = (float(x0) - takeoff) * side > 0.0
+        if _back:
+            self.log("[动作] 离梯太近（x=%.0f 起跳线=%.0f），先退回起跳线再横扫"
+                     % (float(x0), takeoff))
         # 起跳线在背后（人已经冲过线）时 walk_to_x 会立刻返回，正好等于原地斜跳
         to = max(1.5, abs(takeoff - float(x0)) / max(1.0, self.walk_speed) * 2.0 + 0.6)
         if not self.walk_to_x(takeoff, get_x, tolerance=3,
@@ -710,9 +746,13 @@ class MotionController:
                               platform_bounds=platform_bounds):
             self.log("[动作] 斜跳助跑没到线（%.0f）" % takeoff)
             return False
+        # 方向键必须朝梯子：退回来时手上按的是反方向（见 docstring）。
+        # 同一方向时 _set_dir 是空操作，不额外刷串口。
+        self._set_dir("right" if side > 0 else "left", intent=int(side))
         y0 = self._safe_y(get_y)
-        self.log("[动作] 斜跳 起跳x=%.0f 绳=%.0f 提前量=%.0f 来向=%s"
-                 % (takeoff, float(ladder_x), lead, "右" if side > 0 else "左"))
+        self.log("[动作] 斜跳 起跳x=%.0f 绳=%.0f 提前量=%.0f 来向=%s%s"
+                 % (takeoff, float(ladder_x), lead, "右" if side > 0 else "左",
+                    " 退" if _back else ""))
         try:
             self._down("up")          # 先按住上，挂上绳就是爬
         except Exception as e:
@@ -882,7 +922,8 @@ class MotionController:
                      timeout_sec: Optional[float] = None,
                      direction: str = "up",
                      on_rope: bool = False,
-                     bias: float = 0.0) -> bool:
+                     bias: float = 0.0,
+                     hang: Optional[float] = None) -> bool:
         """对齐 → 抓绳 → 沿绳爬 → 到端翻越。返回是否真的到了目标台面。
 
         direction:
@@ -905,6 +946,11 @@ class MotionController:
           验收 `diff = y_after - target_y` 恒为 -51 < -top_land_tol(12) ——
           **每次必判「没下到台面」**；up 分支的 `翻越后 diff > tol` 反过来因为
           负偏侥幸通过，那条验收从来没真正干过活（2026-12-10 核对）。
+
+        hang:
+          梯底到源平台面的悬空高度（`PlatformEdge.ladder_hang`，建边时按「平台面 −
+          梯底 y2」算好）。横扫的起跳距按它推（见 `_lead_of`）。
+          不传就用 `diag_lead` 固定值（老调用方/自测保持原行为）。
         """
         c = self.c_climb
         down = (direction == "down")
@@ -923,9 +969,13 @@ class MotionController:
         total = 1 + max(0, int(c.get("grab_retry", 0)))
         tries = 0
         grabbed = False
-        # 斜跳优先（见 _diag_grab）：距离够远才有助跑空间，否则退回垂直抓绳。
+        # 斜跳优先（见 _diag_grab）：**不再有「离得近就只能原地直跳」这条路**。
+        # 2026-12-10 实跑：对齐到 -259（差 5px，进了 align_tol=8）之后原地垂直起跳
+        # 连做 8 次全空，而同一根梯子从右边横扫 6/6 中。原 far_enough（>lead+10 才横扫）
+        # 把「已经站在梯口」这种情况判给了原地直跳 —— 恰恰是最抓不住的那一招。
+        # 现在一律先横扫；人到不了起跳线（太近/在另一侧）就由 _diag_grab 退回去。
+        lead = self._lead_of(hang)
         x0 = self._safe_x(get_player_x)
-        lead = float(c.get("diag_lead", 30.0))
         # 已经在绳上：跳过对齐与起跳（见 docstring 的 on_rope）。距离只作为
         # 第二道闸 —— 吸附到绳上说明 x 本来就在绳轴附近，但要防「吸附滞后、
         # 人其实还在隔壁绳」这种情况。
@@ -934,14 +984,12 @@ class MotionController:
             self.log("[动作] 已在绳上 x=%.0f（绳 %.0f），跳过对齐与起跳，直接向%s"
                      % (float(x0), float(ladder_x), "下" if down else "上"))
             grabbed = True
-        far_enough = (x0 is not None
-                      and abs(float(ladder_x) - float(x0)) > lead + 10.0)
         # 斜跳只用于向上抓绳：向下是从台面/绳顶直接滑下去，助跑斜跳毫无意义，
         # 反而会横向漂出去抓空。
         if (not grabbed and not down
-                and bool(c.get("diag_grab", True)) and far_enough):
+                and bool(c.get("diag_grab", True)) and x0 is not None):
             if self._diag_grab(ladder_x, x0, get_player_x, get_player_y,
-                               platform_bounds, stop_event):
+                               platform_bounds, stop_event, lead=lead):
                 grabbed = True
             else:
                 self.log("[动作] 斜跳没抓住，退回垂直抓绳兜底 @x=%.0f" % float(ladder_x))

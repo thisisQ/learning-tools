@@ -782,7 +782,8 @@ class PlatformPatrolFSM:
                                   stop_event=self.owner.stop_event,
                                   direction=("down" if e.action == "CLIMB_DOWN" else "up"),
                                   on_rope=bool(getattr(ws, "climbing", False)),
-                                  bias=float(getattr(ws, "bias", 0.0) or 0.0))
+                                  bias=float(getattr(ws, "bias", 0.0) or 0.0),
+                                  hang=float(getattr(e, "ladder_hang", 0.0) or 0.0))
 
         self.log("[巡航] 未知动作边 %s" % e.action)
         return False
