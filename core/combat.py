@@ -1302,6 +1302,9 @@ class CombatFSM:
         path: List[PlatformEdge] = []
         ei = 0
         fails = 0
+        # 规划次数（首次 + 惩罚后的每次重规划）。deadline 会按路 cost 续期，
+        # 光靠时间兜不住「一直在换路但每段都失败」的情况，次数上限收一口。
+        plans = 0
         # 单次换层导航的时间硬顶。deadline 会按「这条路要多久」自动续期，
         # 但续期不能没有上限：一次爬绳最坏 20s，无限续等于永远不返回。
         hard = time.perf_counter() + 90.0
@@ -1327,6 +1330,13 @@ class CombatFSM:
                 ei = 0
                 if not path:
                     self.log("[换图] P%s → P%s 无路可走" % (cur, pid))
+                    return False
+                plans += 1
+                if plans > 4:
+                    # 连续换路还是到不了：多半这张图的路都走不通（或桩位本身
+                    # 不可达），别在 90s 里空耗，交回定点下一拍再说。
+                    self.log("[换图] 重规划 %d 次仍未到 P%s，本轮放弃"
+                             % (plans - 1, pid))
                     return False
                 # deadline 按这条路重估（2026-12-10 实跑）：原来 20/25s 是死值，
                 # 而遗迹之墓4 从 P1 到 P22 是 10 段、cost 合计 23.2s —— 换向
@@ -1366,7 +1376,10 @@ class CombatFSM:
                 # 直到 goto 的 deadline 到点报「走到 P22 超时」。
                 # 记一次惩罚后，下一拍 find_path 会把这条边的代价抬高，
                 # 换 P4→P2→P6→… 那条路（10 段，最大上跳只 -55）。
+                # 换路之后旧边的连败计数不能带到新路径上，否则第一条边
+                # 败两次就直接被标脏（fails 是跨路径累积的）。
                 self.penalize_edge(e)
+                fails = 0
                 path = []
         self.log("[换图] 走到 P%s 超时" % pid)
         return False
