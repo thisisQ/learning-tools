@@ -44,21 +44,25 @@
 它会一直补到目标为止。2026-12-10 实跑第一局，开局 2 秒光标就已经落在客户区中心
 (1661,670) —— 从鼠标原位置到石盘那一大段是**一帧跳过去**的，肉眼就是瞬移。
 
-改成两段式逼近（2026-12-10 第二版，`--vmax/--approach/--jump`）：
-- **远（dist > approach，默认 60px）**：恒速 `vmax`（默认 900px/s），开局从几百像素外
-  滑过去约 0.5s，是肉眼可见的平滑滑行，不是瞬移；
-- **近（dist ≤ approach）**：1:1 一步到点，贴住它的轨迹不做任何滤波。
+改成连续速度剖面（2026-12-10 第三版，`--vmax / --gain / --dead`）：
 
-为什么不给跟随段也做平滑：平滑就是滞后。它发的点 p50 间距 1px、间隔 8ms（125Hz），
-跟随段任何低通/减速都会让准心永远落在目标后面，测谎是压移动目标，滞后直接掉命中。
-所以只平滑「接近段」，跟随段要求贴紧。
+    v = min(vmax, dist * gain)        # 远处封顶、近处线性减速，全程连续
+    step = v * period                 # 每拍该走多远（浮点）
+    残差累积 → int() 向零截断 → 发 MM
 
-节拍改成绝对时刻累加 + 末段自旋（`_worker`）：`time.sleep(period)` 会漂移，
+- **删掉了 approach 分段**：第二版在 `dist ≤ 60` 时走「1:1 一步到点」，`dist` 从 61 跨到 59
+  那一下步长会从 9px 突跳到 40px（4.4 倍），这就是肉眼看到的「顿挫」，和「平滑滑过去」正好相反。
+- **删掉了 jump**：`vmax*period` 最多 7.5px，永远不会触发 40px 的限制，是死参数。
+- **亚像素残差**：中速 111px/s ÷ 100Hz = 1.11px/步，`round` 会丢成 1,1,1,2 的抖动，
+  改成累加余量后输出是连续整数序列。
+- **代价**：位置环比 1:1 跟随留一点滞后，≈ `目标速度 / gain`（111/40 ≈ 2.8px）。
+  要更紧就把 `--gain` 提到 60（1.9px），上限必须 < hz（`gain*period < 1` 才不震荡）。
+
+节拍是绝对时刻累加 + 末 1ms 自旋（`_worker`）：`time.sleep(period)` 会漂移，
 实测平均只有 54Hz；120Hz 下步长减半（中速 1px、甩盘 3.8px），阶梯感基本消失。
 
-`--jump`（默认 40px/帧）是跳变保险：它偶尔会在单帧吐出 1000+px/s 的跳点，
-超过就按比例缩，避免一帧瞬移。位移比（`ratio`）= 光标实际走的路程 / 我们发出的
-路程，正常应为 1.00；明显小于 1 说明 CDC 缓冲把 MM 合并丢位移了，要把 `--hz` 往回调。
+位移比（`ratio`）= 光标实际走的路程 / 我们发出的路程，正常应为 1.00；明显小于 1
+说明 CDC 缓冲把 MM 合并丢位移了，要把 `--hz` 往回调。
 """
 
 from __future__ import annotations
@@ -124,8 +128,8 @@ class ClientGeometry:
 class Bridge:
     def __init__(self, host: str, port: int, driver, geom: ClientGeometry,
                  dry_run: bool, hz: float, verbose: bool,
-                 vmax: float = 900.0, approach: float = 60.0,
-                 jump: float = 40.0, dead: float = 0.5) -> None:
+                 vmax: float = 900.0, gain: float = 40.0,
+                 dead: float = 0.5) -> None:
         self.host = host
         self.port = port
         self.driver = driver
@@ -134,12 +138,15 @@ class Bridge:
         self.hz = max(1.0, float(hz))
         self.period = 1.0 / self.hz
         self.verbose = verbose
-        # 接近段速度上限（px/s）。远距离每帧步长 = vmax * period，与 hz 解耦：
+        # 速度上限（px/s）。远距离每帧步长 = vmax * period，与 hz 解耦：
         # 改 hz 只改平滑度，不改滑行时长。
         self.vmax = max(10.0, float(vmax))
-        self.approach = max(1.0, float(approach))
-        self.jump = max(1.0, float(jump))
+        # 比例增益（1/s）：v = min(vmax, dist * gain)。决定减速曲线与稳态滞后。
+        # 稳定性要求 gain * period < 1（120Hz 下 gain<120）；滞后 ≈ 目标速度 / gain。
+        self.gain = max(1.0, float(gain))
         self.dead = max(0.0, float(dead))
+        # 亚像素残差：整数像素走不掉的零头留到下一帧，避免低速时被取整丢步
+        self._res = [0.0, 0.0]
 
         self._lock = threading.Lock()
         self._target: Optional[Tuple[int, int]] = None   # 最新目标，覆盖式，不排队
@@ -176,7 +183,7 @@ class Bridge:
 
     # ------------------------------------------------------------ 执行线程
     def _step_toward(self, tgt: Tuple[int, int]) -> None:
-        """朝目标走一步：远距离恒速 vmax，近距离 1:1，单帧不超过 jump。"""
+        """朝目标走一步：连续速度剖面 + 亚像素残差，全程无分段突变。"""
         try:
             cx, cy = self.driver.position()
         except Exception:
@@ -191,18 +198,24 @@ class Bridge:
         dy = float(tgt[1]) - cy
         dist = math.hypot(dx, dy)
         if dist <= self.dead:
-            return                          # 到点：不抖，也不发空包
-        if dist > self.approach:
-            step = self.vmax * self.period  # 远：恒速滑行
-        else:
-            step = dist                     # 近：一步到点，贴住轨迹
-        if step > self.jump:
-            step = self.jump                # 跳变保险：单帧瞬移上限
-        k = step / dist
-        mx = int(round(dx * k))
-        my = int(round(dy * k))
+            self._res[0] = self._res[1] = 0.0   # 到点清残差，别留推力
+            return
+        # v = min(vmax, dist*gain)：远处被 vmax 封顶、近处随距离线性减速，
+        # 全程连续。2026-12-10 第三版：删掉 approach 分段，因为 dist 从 61 跨到 59
+        # 时步长会从 9px 突跳到 40px（4.4 倍），那一下就是肉眼看到的顿挫。
+        step = min(self.vmax, dist * self.gain) * self.period
+        ux = dx / dist
+        uy = dy / dist
+        # 亚像素残差：中速 111px/s ÷ 100Hz = 1.11px/步，round 会把它丢成 1,1,1,2 的抖动，
+        # 累积余量后输出变成连续的整数序列。
+        self._res[0] += ux * step
+        self._res[1] += uy * step
+        mx = int(self._res[0])          # 向零截断，零头自然留在 _res 里
+        my = int(self._res[1])
         if not mx and not my:
-            return                          # round 归零（步长 < 0.5px），不值得发
+            return                      # 这一拍还不够 1px，余量留到下一拍
+        self._res[0] -= mx
+        self._res[1] -= my
         try:
             self.driver.move_by(mx, my)
         except Exception as e:
@@ -342,12 +355,12 @@ class Bridge:
     def run(self) -> None:
         ox, oy, cw, ch = self.geom.get()
         print("[bridge] LISTEN %s:%d  window=%r client=(%d,%d)+%dx%d  driver=%s  "
-              "hz=%.0f (%.0fHz实发/每帧%.1fpx)  vmax=%.0fpx/s  approach=%.0f  "
-              "jump=%.0f  dead=%.1f%s"
+              "hz=%.0f (每帧最多%.1fpx)  vmax=%.0fpx/s  gain=%.0f/s "
+              "(111px/s 目标滞后≈%.1fpx)  dead=%.1f%s"
               % (self.host, self.port, self.geom.title, ox, oy, cw, ch,
                  "dry-run" if self.dry_run else getattr(self.driver, "port", "?"),
-                 self.hz, self.hz, self.vmax * self.period, self.vmax,
-                 self.approach, self.jump, self.dead,
+                 self.hz, self.vmax * self.period, self.vmax, self.gain,
+                 111.0 / self.gain, self.dead,
                  "  [DRY-RUN]" if self.dry_run else ""), flush=True)
         if cw <= 0 or ch <= 0:
             print("[bridge] 警告：没找到窗口 %r，坐标将按屏幕坐标原样使用" % self.geom.title, flush=True)
@@ -396,11 +409,10 @@ def main() -> int:
     ap.add_argument("--window", default="北斗")
     ap.add_argument("--hz", type=float, default=120.0, help="执行频率，默认 120Hz")
     ap.add_argument("--vmax", type=float, default=900.0,
-                    help="接近段速度上限 px/s（与 hz 解耦，默认 900）")
-    ap.add_argument("--approach", type=float, default=60.0,
-                    help="多近开始 1:1 贴住（px，默认 60）")
-    ap.add_argument("--jump", type=float, default=40.0,
-                    help="单帧最大位移 px（跳变保险，默认 40）")
+                    help="速度上限 px/s（与 hz 解耦，默认 900）")
+    ap.add_argument("--gain", type=float, default=40.0,
+                    help="比例增益 1/s：v=min(vmax,dist*gain)。越大贴得越紧、越小越柔，"
+                         "需 <hz 才稳定（默认 40，滞后≈111/gain）")
     ap.add_argument("--dead", type=float, default=0.5, help="到点死区 px")
     ap.add_argument("--dry-run", action="store_true", help="只打印换算后的屏幕坐标，不动鼠标")
     ap.add_argument("--verbose", action="store_true")
@@ -420,8 +432,7 @@ def main() -> int:
 
     br = Bridge(args.host, args.listen_port, driver, ClientGeometry(args.window),
                 args.dry_run, args.hz, args.verbose,
-                vmax=args.vmax, approach=args.approach,
-                jump=args.jump, dead=args.dead)
+                vmax=args.vmax, gain=args.gain, dead=args.dead)
     try:
         br.run()
     finally:
