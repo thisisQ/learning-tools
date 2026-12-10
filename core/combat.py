@@ -787,7 +787,8 @@ class CombatFSM:
                  interrupt_check: Optional[Callable[[], bool]] = None,
                  lock_facing: Optional[Callable[..., None]] = None,
                  pos_getter: Optional[Callable[[], Optional[Tuple[float, float]]]] = None,
-                 stop_event=None, hwnd: int = 0) -> None:
+                 stop_event=None, hwnd: int = 0,
+                 rope_off: Optional[Callable[[float], None]] = None) -> None:
         c = (cfg or {}) if isinstance(cfg, dict) else {}
         cb = dict(c.get("combat") or {})
         # 保留配置引用：巡逻的扫屏安全边距要按**当前技能射程**算（attack_reach_x）。
@@ -818,6 +819,10 @@ class CombatFSM:
         self._halt = threading.Event()
         self._pending: Optional[tuple] = None
         self.stop_event = _StopAny(stop_event, self._halt)
+        # 「接下来几秒别判绳」（2026-12-10）：按 Down 人一动不动 = 已经踩实，
+        # 不是悬在绳上。交点交回 WorldCoord，由它让 snap 走纯平台分支。见
+        # WorldCoord.suppress_ladder() 里那串「174 < 175」的死锁推演。
+        self.rope_off = rope_off
 
         self.attack_delay = float(cb.get("attack_delay", 0.35))
         self.lock_sec = float(cb.get("facing_lock_sec", 0.45))
@@ -1083,8 +1088,19 @@ class CombatFSM:
         if getattr(ws, "climbing", False):
             self._hold_log("rope", "[定点] 人在绳上（左右键无效）→ 先按 Down 脱绳",
                            every=1.0)
-            self.motion.slide_down_rope(self.get_player_y,
-                                        stop_event=self.stop_event)
+            moved = self.motion.slide_down_rope(self.get_player_y,
+                                                stop_event=self.stop_event)
+            if not moved:
+                # 按 Down 人一动不动 ⇒ 已经踩实了（或压根没抓住绳），不是「还在
+                # 绳上」。2026-12-10 实跑：人站在 P1 地面、bias 还没标定，脚底被
+                # 少算 51px 刚好沉进 L8 的绳身区间（174 < 175），于是一直判绳、
+                # 一直按 Down 却永远不动，同时把平台吸附和 bias 反推一起堵死。
+                # 这里不猜阈值，直接按物理证据翻案：让 WorldCoord 关掉绳判定
+                # 一小段，把「人在哪一层」交还给平台吸附。
+                if self.rope_off is not None:
+                    self.rope_off(1.8)
+                self._hold_log("rope_off", "[定点] 按 Down 不动（人已落地）"
+                               "→ 关掉绳判定 1.8s，等平台吸附", every=3.0)
             return
         # cur 读不到时不拿它否定桩位（吸附失败会让人永远在走位里打转）
         wrong_floor = (pid is not None and cur is not None and int(cur) != int(pid))

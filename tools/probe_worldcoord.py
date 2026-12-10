@@ -227,6 +227,53 @@ def main() -> int:
            "真跳变（+500）仍然重置并清零速度",
            (wc1.motion.x - before, wc1.motion.vx))
 
+    print("\n--- 4b. 绳判定抑制期：bias 未标定时别死锁在假绳上（2026-12-10）---")
+    # 15:45 实跑现场（遗迹之墓4）：人已经站上 P1（平台面 225），黄点 raw_y=174，
+    # bias 还是 0（起手没标定）→ snap 收到的脚底是 174，残差 51 > ladder_prefer 24
+    # 说明"不在平台上"，可 174 < 199-24=175 又落进「绳身中段」里 —— 就差 1px，
+    # 于是永远判 ladder。死锁链：判绳 → 平台吸附永不成立 → 站立样本永不喂标定 →
+    # bias 永远 0 → 永远判绳。实机表现是每帧按 Down 但人不动（已经在地面），
+    # 日志刷「脱绳下滑 y=174→174 没下滑」，回位永远开不了头。
+    # 修法不调阈值（174 与 175 差 1px，调了只是把坑挪给下一张图），靠物理证据：
+    # 按 Down 不动 = 已踩实 → suppress_ladder() 关掉绳判定一小段，让平台吸附接手。
+    if md is not None:
+        md_s = mapdata.load(101030108)      # 现场那张图，别用本文件的 MAPID
+        nx_s = (784.0 + md_s.center_x) / float(md_s.world_w)
+        ny_s = (174.0 + md_s.center_y) / float(md_s.world_h)
+        wcs = worldcoord.WorldCoord(md_s, cfg)
+        t_s = 1.0
+
+        def _feed(n):
+            nonlocal t_s
+            wp = None
+            for _ in range(n):
+                t_s += 0.02
+                wp = wcs.solve(TrackerResult(is_detected=True,
+                                             norm_pos=(nx_s, ny_s),
+                                             inner_box=(0, 0, VW, VH),
+                                             timestamp=t_s),
+                               frame=None, now=t_s)
+            return wp
+
+        wp_s = _feed(60)
+        ck(wp_s is not None and wp_s.snap == "ladder",
+           "抑制前：bias 未标定 + 人站在 P1 → 被误判成绳上（复现死锁）",
+           None if wp_s is None else (wp_s.snap, round(wcs.bias_world, 1)))
+
+        wcs.suppress_ladder(2.0)
+        wp_s = _feed(60)
+        ck(wp_s is not None and wp_s.snap == "platform"
+           and wp_s.platform_id == 1 and abs(wcs.bias_world - 51.0) < 2.0,
+           "抑制后：平台吸附接手，人吸回 P1 且 bias 反推成 51",
+           None if wp_s is None else (wp_s.snap, wp_s.platform_id,
+                                      round(wcs.bias_world, 1)))
+
+        wcs._sup_lad_until = 0.0          # 手动让抑制过期，模拟 1.8s 之后
+        wp_s = _feed(30)
+        ck(wp_s is not None and wp_s.snap == "platform",
+           "抑制过期后不会又判回绳上（bias 正确了，脚底就落在台面上）",
+           None if wp_s is None else wp_s.snap)
+
     print("\n--- 5. 可信度缓存：成功永久、失败 1 秒后重试 ---")
     # 原先失败也永久缓存，首帧一旦低于门槛（小地图被对话框挡住等），
     # confident 就永远 False，engine 的 cache["pos"] 永远 None ——
