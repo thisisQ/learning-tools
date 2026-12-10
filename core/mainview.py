@@ -163,12 +163,28 @@ def read_arrow_keys() -> Optional[str]:
 
 def _match_template(img: np.ndarray, tpl: np.ndarray,
                     mask: Optional[np.ndarray] = None) -> np.ndarray:
-    """统一入口：有掩膜走 CCORR（CCOEFF 不支持 mask），无掩膜走 CCOEFF。"""
+    """统一入口：有掩膜走 CCORR（CCOEFF 不支持 mask），无掩膜走 CCOEFF。
+
+    **dtype 必须一致**：`FacingEngine._load_templates` 为了 alpha 加权把模板统一成
+    float32，而调用方传的 gray 是 uint8。OpenCV 会直接抛
+    `(depth == CV_8U || depth == CV_32F) && type == _templ.type()`，
+    这个异常被 detect 的 try 吞掉，表现出来就是「朝向 confidence 恒 0.00」，
+    日志里还显示「朝向模板 左1右1」，看着一切正常。
+    """
+    t = np.ascontiguousarray(tpl)
+    if t.dtype != img.dtype:
+        img = np.ascontiguousarray(img.astype(np.float32))
+        t = t.astype(np.float32)
     if mask is None:
-        r = cv2.matchTemplate(img, np.ascontiguousarray(tpl), cv2.TM_CCOEFF_NORMED)
+        r = cv2.matchTemplate(img, t, cv2.TM_CCOEFF_NORMED)
     else:
-        t = np.ascontiguousarray((tpl - float(tpl[mask > 0].mean())) * (mask > 0))
-        r = cv2.matchTemplate(img, t, cv2.TM_CCORR_NORMED, mask=mask)
+        # CCORR 不归一化均值，得手动去均值；mask 固定 uint8（OpenCV 只认 8U/32F）
+        m = np.ascontiguousarray(mask if mask.dtype == np.uint8
+                                 else mask.astype(np.uint8))
+        img = img.astype(np.float32)
+        t = np.ascontiguousarray((t.astype(np.float32)
+                                  - float(t[m > 0].mean())) * (m > 0))
+        r = cv2.matchTemplate(img, t, cv2.TM_CCORR_NORMED, mask=m)
     return _nan_to_neg1(np.asarray(r, dtype=np.float32))
 
 
