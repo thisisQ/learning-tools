@@ -530,25 +530,37 @@ class MotionController:
             time.sleep(min(0.45, timeout))
             return True                       # 没有坐标源，只能按下发成功算
         t0 = _now()
-        best = y0
+        best = y0                  # 观测到的最低点（y 越大越往下）
+        first = None               # y0 缺失时的替代基准
         ok = False
         while _now() - t0 < timeout:
             y = self._safe_y(get_y)
             if y is not None:
                 if best is None:
                     best = y
-                if y - best >= drop_min:
+                    first = y
+                # 两处顺序/口径都必须这么写（2026-12-10 用户抓出来的 bug）：
+                # ① **先更新 best、再判**。原来是 `if y - best >= drop_min: ok=True; break`
+                #    写在 `best = max(best, y)` 前面，一次跳变就成功的帧会直接 break，
+                #    best 还停在旧值 —— 日志打字「下跳 y=109→109（0px，需 40）成功」，
+                #    判据其实没问题、只是日志少更新了一拍，但它把人骗去查错地方。
+                # ② **按「相对基准的总落差」判，不能按逐帧差**。逐帧判时 best 会一路
+                #    追着人往下跑（109→130→155），单步差永远凑不够 40px，
+                #    真掉下去了反而报失败。
+                best = max(best, y)
+                ref = y0 if y0 is not None else first
+                if ref is not None and best - ref >= drop_min:
                     ok = True
                     break
-                best = max(best, y)
             time.sleep(0.02)
         # 原来这里一行日志都没有：下跳到底掉没掉、掉了多少，日志里查不到，
         # 只能从「下一段又变成 CLIMB_UP」反推失败。2026-12-10 补上。
+        ref = y0 if y0 is not None else first
+        drop = (best - ref) if (best is not None and ref is not None) else 0.0
         self.log("[动作] 下跳 y=%s→%s（%.0fpx，需 %.0f）%s"
-                 % ("?" if y0 is None else "%.0f" % y0,
+                 % ("?" if ref is None else "%.0f" % ref,
                     "?" if best is None else "%.0f" % best,
-                    ((best - y0) if (best is not None and y0 is not None) else 0.0),
-                    drop_min, "成功" if ok else "失败"))
+                    drop, drop_min, "成功" if ok else "失败"))
         return ok
 
     # ---------------------------------------------------------------- §4.4 爬绳

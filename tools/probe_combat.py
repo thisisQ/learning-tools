@@ -372,6 +372,29 @@ def _test_down_jump(ck: Check) -> None:
     ck(not ok2, "Y 没下落时返回 False（不许谎报成功）")
     p.frozen = False
 
+    # 一次跳变 60px：判成功，且日志里的落差必须是真实值 60。
+    # 旧代码把 `break` 写在 `best = max(best, y)` 前面，日志会打成「109→109（0px）成功」，
+    # 人看着像判据出错，其实只是 best 少更新了一拍（2026-12-10 用户抓出来）。
+    logs = []
+    it = iter([400.0, 460.0])
+    ok3 = MotionController(d, cfg, log=logs.append)._verify_drop(
+        lambda: next(it, 460.0), 400.0, 40.0, 0.6)
+    ck(ok3, "一次跳变 60px 判成功")
+    ck(bool(logs) and "（60px" in logs[-1],
+       "日志落差按真实值打（不能是 0px）", logs[-1:] if logs else None)
+
+    # 分段下降：每帧只掉 25px、累计 75px。旧代码用「逐帧差」判，best 一路追高
+    # （400→425→450），单步差永远凑不够 40，真掉下去了反而报失败。
+    vals = [400.0, 425.0, 450.0, 475.0]
+    i2 = {"n": -1}
+
+    def _gy2():
+        i2["n"] += 1
+        return vals[min(i2["n"], len(vals) - 1)]
+
+    ok4 = MotionController(d, cfg)._verify_drop(_gy2, 400.0, 40.0, 0.8)
+    ck(ok4, "分段下降累计 75px 判成功（按总落差判，不是逐帧差）")
+
 
 def _test_climb(ck: Check) -> None:
     print("\n§4.4 梯绳对齐与攀爬 climb_ladder")
