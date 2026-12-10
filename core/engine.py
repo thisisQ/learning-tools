@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import Dict, Optional, Tuple
@@ -40,6 +41,29 @@ from .motion import MotionController
 
 # 首帧等待：全库怪物扫描 470ms + 模型加载，6 秒没结果基本就是窗口不对
 READY_TIMEOUT = 6.0
+
+
+def _miss_text(tag: str, frames: int, miss: int, why: dict) -> str:
+    """一行人物丢失统计的正文（写文件与发日志共用，保证两边数字一致）。"""
+    dist = " ".join("%s:%d" % (k, v) for k, v in
+                    sorted(why.items(), key=lambda kv: -kv[1]))
+    return "%s 帧 %d 丢 %d (%.1f%%) 原因 {%s}" % (
+        tag, frames, miss, 100.0 * miss / max(1, frames), dist or "无")
+
+
+def _dump_miss(path: str, tag: str, frames: int, miss: int, why: dict) -> None:
+    """同步追加一行人物丢失统计。
+
+    不走 log 回调：GUI 的 log 是 `sig_log.emit` → 主线程 on_log 才落盘，
+    而 stop_vision() 里主线程正阻塞在 worker.wait(2000)，排队信号在关窗口时
+    被丢弃，总账就跟着队列一起消失（2026-12-10 实跑验证）。
+    """
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%H:%M:%S"),
+                                 _miss_text(tag, frames, miss, why)))
+    except Exception:
+        pass
 
 
 class NoopDriver:
@@ -299,6 +323,26 @@ class VisionEngine:
     def _loop(self) -> None:  # noqa: C901
         cnt = 0
         t_fps = time.perf_counter()
+        # 人物丢失统计（纯观测，不改 mainview 判据）。
+        # 注意：这里才是真正在跑的视觉循环 —— ui/hud.py 的 VisionWorker 是
+        # 没有界面入口的旁路（_start_readonly），点「启动」走的是本类的 _loop。
+        miss_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "logs", "human_miss.log")
+        miss_run = 0        # 连续未找到帧数
+        miss_total = 0      # 未找到总帧数
+        frame_total = 0     # 出图总帧数，丢失率的分母
+        miss_why: dict = {}  # 拒检原因（含 zone 标志）→ 帧数
+        t_report = time.perf_counter()
+        try:
+            os.makedirs(os.path.dirname(miss_path), exist_ok=True)
+            with open(miss_path, "a", encoding="utf-8") as _f:
+                _f.write("%s === 启动 ===\n" % time.strftime("%H:%M:%S"))
+            _miss_state = "ok"
+        except Exception as _e:
+            _miss_state = "失败(%s)" % _e
+        self.log("[人] 统计 %s → %s" % (_miss_state, miss_path))
+
         while not self.stop_ev.is_set():
             frame = self.cap.grab()
             if frame is None:
@@ -311,6 +355,31 @@ class VisionEngine:
                 self.log("[视] 人物识别异常: %s" % e)
                 time.sleep(0.05)
                 continue
+            # 人物丢失：连续 5 帧（≈0.5s）才报一条，避免单帧刷屏。
+            # 原因键带上 zone 兜底标志：zone=0 = 粗搜票数已凑够、跳过了六分区
+            # 兜底 → 「假簇凑 2 票锁错位置」；zone=1 = 真跑过兜底。两类修法不同。
+            frame_total += 1
+            if not res.player_found:
+                miss_run += 1
+                miss_total += 1
+                _rj = res.reject or "无诊断"
+                _why = _rj.split()[0]
+                _zp = _rj.split("zone=")
+                _key = ("%s(zone=%s)" % (_why, _zp[1][:1])) if len(_zp) > 1 else _why
+                miss_why[_key] = miss_why.get(_key, 0) + 1
+                if miss_run == 5:
+                    self.log("[人] 连续 %d 帧未找到：%s" % (miss_run, _rj))
+            else:
+                if miss_run >= 5:
+                    self.log("[人] 恢复，本次连续丢失 %d 帧" % miss_run)
+                miss_run = 0
+            # 每 10 秒落一次快照（文件 + 日志双写），不管丢没丢都写：
+            # 否则「零丢失」和「视觉线程没跑」在文件里长得一样。
+            if t - t_report >= 10.0:
+                t_report = t
+                _dump_miss(miss_path, "快照", frame_total, miss_total, miss_why)
+                self.log("[人] " + _miss_text("快照", frame_total,
+                                              miss_total, miss_why))
             if getattr(self.mv, "last_reload", ""):
                 self.log("[模] " + self.mv.last_reload)
                 self.mv.last_reload = ""
@@ -419,6 +488,11 @@ class VisionEngine:
             if t - t_fps >= 1.0:
                 self.cache["fps"] = cnt / max(1e-3, t - t_fps)
                 cnt, t_fps = 0, t
+
+        if frame_total:
+            _dump_miss(miss_path, "总账", frame_total, miss_total, miss_why)
+            self.log("[人] " + _miss_text("总账", frame_total,
+                                          miss_total, miss_why))
 
 
 class CombatEngine:
