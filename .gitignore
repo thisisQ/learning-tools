@@ -31,3 +31,6 @@ data/lie_webgl/native_atlas.png
 data/lie_webgl/cursor.png
 # 真机底图（与 shapes_sim_assets/rock_texture_90x60.png 逐字节相同，可由 tools/lie_unity_probe.py 重新解出）
 data/lie_webgl/Lie_detector_bg_tile_0.png
+
+# 启动器每次生成的随机名解释器副本（运行时产物，不提交）
+.rt/

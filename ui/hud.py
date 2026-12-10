@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -74,6 +75,11 @@ STATE_FPS = 5.0       # 右侧数值刷新率
 # 5Hz 够用：提示图在公告段持续 2.6s（实测 g9 帧 0~135），有 13 次机会。
 LIE_POLL_DT = 0.2     # 检测间隔（秒）
 LIE_HOLD_MAX = 40.0   # 兜底：提示 2.6s + 测谎 18~22s + 结果框，40s 一定够
+
+# 测谎程序（UnifiedMonitor）。它启动后自己加载 11s 模型，然后作为客户端连 24910；
+# 路径放盘上共享资源目录，不复制进仓库（版本会更新，两处不同步更麻烦）。
+DEFAULT_UNIMONITOR = (r"C:/Users/43432/Desktop/冒险岛资源/"
+                      r"UnifiedMonitor_v1.3.2_win64/UnifiedMonitor/UnifiedMonitor.exe")
 
 GREEN = (110, 220, 110)
 RED = (90, 90, 235)
@@ -1742,8 +1748,11 @@ class HudWindow(QMainWindow):
     RUN_LOG_PATH: Optional[str] = None
 
     def __init__(self, cfg: dict, hw: int, mapid: Optional[int] = None,
-                 resolver=None):
+                 resolver=None, win_title: Optional[str] = None):
         super().__init__()
+        # 窗口标题由启动器给（随机化的伪装名）；直接跑 hud.py 时退回中性文案，
+        # 不再写项目名 —— 标题是进程枚举里最先被看到的东西。
+        self._win_title = win_title or "设置"
         self.cfg = cfg
         self.hw = hw
         self.mapid = mapid
@@ -1760,6 +1769,12 @@ class HudWindow(QMainWindow):
         self._lie_next_t = 0.0               # 下一次检测时刻（5Hz 节流）
         self._lie_deadline = 0.0             # 等测谎结束的兜底时刻
         self._lie_score = 0.0                # 最近一次匹配分，日志里好对账
+        # 内嵌桥接：打开控制台就把测谎链路拉起来（用户 2026-12-10）
+        self._driver = None                  # 打怪与测谎共用的 InputDriver（提前打开 COM5）
+        self._bridge = None                  # core.liebridge.Bridge 实例
+        self._lie_watcher = None             # 桥接的确认框检测（负责按 ESC）
+        self._lie_wait: Optional[QTimer] = None    # 等 UnityMonitor 连上
+        self._lie_ticks = 0
         self._labels: Dict[str, QLabel] = {}
         self._view_img = None                # 最近一帧（原始像素），贴图时按控件尺寸缩放
         self._cur_map: Optional[int] = None
@@ -1781,12 +1796,17 @@ class HudWindow(QMainWindow):
         except Exception:
             pass
 
-        self.setWindowTitle("newtools 控制台（只读）")
+        self.setWindowTitle(self._win_title)
         # 用户 2026-12-02 解除钉死：原来 720×750 是按截图量的死尺寸，现在给出
         # 最小预算 + 初始尺寸，可以拉大（屏幕逻辑 2048×1100，够用）。
         # 下限卡住的是「tabs 272 + 地图 250 + 日志 72 之后还剩得下预览窗」。
         self.setMinimumSize(WIN_MIN_W, WIN_MIN_H)
         self.resize(WIN_W, WIN_H)
+
+        # 打开控制台就把测谎链路拉起来（用户 2026-12-10：不用等点「启动」）。
+        # 延 200ms 是为了让窗口先画出来 —— 开串口 + 握手有 0.2~0.5s 阻塞，
+        # 摆在构造函数里会让双击到出窗口之间有一段无响应的空窗。
+        QTimer.singleShot(200, self._bootstrap_bridge)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -2288,6 +2308,140 @@ class HudWindow(QMainWindow):
         self._start_combat()
 
     # ------------------------------------------------------------------ 控制
+    # -------------------------------------------------------------- 测谎链路
+    def _bootstrap_bridge(self) -> None:
+        """打开控制台就把测谎链路拉起来：开串口 → 起桥接 → 拉起测谎程序 → 等它连上。
+
+        为什么放在窗口打开时（用户 2026-12-10）：UnityMonitor 光加载模型就要 11s，
+        等点「启动」才起的话，测谎弹出来时它可能还没加载完，接管不了。
+
+        为什么必须内嵌（不能起独立进程）：一块 Pico 只有一个 COM5，打怪要写、测谎
+        控鼠也要写，两边必须是同一个 InputDriver 实例。代价是**控制台一开就独占
+        COM5** —— 刷固件、开串口监视器之前得先把控制台关掉。
+        """
+        if self._bridge is not None:
+            return
+        lie = dict(self.cfg.get("lie") or {})
+        if not lie.get("bridge", True):
+            self.on_log("[测谎] 配置里关掉了内嵌桥接（lie.bridge=false）")
+            return
+        try:
+            from core.liebridge import (Bridge, ClientGeometry, ConfirmWatcher,
+                                        DEFAULT_ESC_TPL, port_in_use)
+        except Exception as e:
+            self.on_log("[测谎] 桥接模块载入失败：%s" % e)
+            return
+
+        host = lie.get("bridge_host", "127.0.0.1")
+        port = int(lie.get("bridge_port", 24910))
+        if port_in_use(host, port):
+            self.on_log("[测谎] %s:%d 已被占用（外部桥接在跑？）本次不内嵌" % (host, port))
+            return
+
+        self._open_driver()
+        dry = self._driver is None
+
+        geom = ClientGeometry(lie.get("window", "北斗"))
+        watcher = None
+        if not lie.get("no_esc", False):
+            watcher = ConfirmWatcher(
+                geom, self._driver, lie.get("esc_template") or DEFAULT_ESC_TPL,
+                dry, thr=float(lie.get("esc_thr", 0.03)),
+                hz=float(lie.get("esc_hz", 5.0)),
+                cooldown=float(lie.get("esc_cooldown", 3.0)))
+        try:
+            br = Bridge(host, port, self._driver, geom, dry,
+                        float(lie.get("hz", 120.0)), False,
+                        vmax=float(lie.get("vmax", 900.0)),
+                        gain=float(lie.get("gain", 40.0)),
+                        dead=float(lie.get("dead", 0.5)), watcher=watcher)
+        except OSError as e:
+            self.on_log("[测谎] 桥接监听 %s:%d 失败：%s" % (host, port, e))
+            return
+        threading.Thread(target=br.run, daemon=True, name="lie-bridge").start()
+        self._bridge, self._lie_watcher = br, watcher
+        self.on_log("[测谎] 桥接已就绪 %s:%d（窗口 %r，%s）"
+                    % (host, port, geom.title,
+                       "只记录不动鼠标" if dry
+                       else "Pico " + str(getattr(self._driver, "port", "?"))))
+        self._spawn_unimonitor(lie)
+        self._lie_wait = QTimer(self)
+        self._lie_wait.timeout.connect(self._poll_bridge_link)
+        self._lie_wait.start(1000)
+
+    def _open_driver(self) -> None:
+        """提前开 COM5，给打怪和测谎共用。失败不拦：界面照开，桥接挂 dry-run。"""
+        if self._driver is not None:
+            return
+        inp = dict(self.cfg.get("input") or {})
+        port = inp.get("port") or "COM5"
+        try:
+            from core.input_driver import InputDriver
+            d = InputDriver(port=port,
+                            baudrate=inp.get("baudrate", 115200),
+                            timeout=inp.get("timeout", 0.5),
+                            random_delay_ms=inp.get("random_delay_ms", 8),
+                            log=self.sig_log.emit)
+        except Exception as e:
+            self.on_log("[测谎] 打开串口 %s 失败：%s" % (port, e))
+            return
+        if not getattr(d, "verified", False):
+            self.on_log("[测谎] %s 上没有 Pico 握手（没插板子/固件没跑）："
+                        "桥接先只记录不动鼠标" % port)
+            try:
+                d.close()
+            except Exception:
+                pass
+            return
+        self._driver = d
+        self.on_log("[测谎] Pico 就绪：%s（打怪与测谎共用这一个串口）" % d.port)
+
+    def _spawn_unimonitor(self, lie: dict) -> None:
+        exe = os.path.normpath(lie.get("unimonitor_exe") or DEFAULT_UNIMONITOR)
+        if not os.path.isfile(exe):
+            self.on_log("[测谎] 找不到测谎程序：%s" % exe)
+            return
+        if (self._proc_running("UnifiedMonitorCore.exe")
+                or self._proc_running("UnifiedMonitor.exe")):
+            self.on_log("[测谎] 测谎程序已在运行，不重复启动")
+            return
+        try:
+            subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
+        except Exception as e:
+            self.on_log("[测谎] 启动测谎程序失败：%s" % e)
+            return
+        self.on_log("[测谎] 已启动测谎程序（模型加载约 11s，加载完会自己连 24910）")
+
+    @staticmethod
+    def _proc_running(name: str) -> bool:
+        """按映像名查进程。tasklist 带 CREATE_NO_WINDOW，pythonw 下不会闪黑框。"""
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq " + name, "/NH"],
+                capture_output=True, text=True, timeout=6,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return name.lower() in (out.stdout or "").lower()
+        except Exception:
+            return False
+
+    def _poll_bridge_link(self) -> None:
+        """1Hz 看 UnityMonitor 连上没有：n_conn>0 且收到过包（它每 2s 一条 ping）。"""
+        br = self._bridge
+        if br is None:
+            if self._lie_wait is not None:
+                self._lie_wait.stop()
+            return
+        if br.n_conn > 0 and br.n_rx > 0:
+            self.on_log("[测谎] UnityMonitor 已连上桥接（rx=%d）：测谎一弹就能接管"
+                        % br.n_rx)
+            self._lie_wait.stop()
+            return
+        self._lie_ticks += 1
+        if self._lie_ticks >= 25:
+            self.on_log("[测谎] 等测谎程序连接超时（25s）：可能还在加载或没开，"
+                        "挂机不受影响")
+            self._lie_wait.stop()
+
     def start_vision(self) -> None:
         """点「启动」先只识别地图，**不操作角色**（用户 2026-12-03）。
 
@@ -2374,7 +2528,7 @@ class HudWindow(QMainWindow):
 
         self.eng = CombatEngine(self.cfg, self.hw, mapid=self.mapid or 0,
                                 send=True, log=self.sig_log.emit,
-                                resolver=self.resolver)
+                                resolver=self.resolver, driver=self._driver)
         if not self.eng.start_identify():
             self.on_log("[启] 识别启动失败：Pico 未就绪 / 抓屏不可用（没板子不启动）")
             try:
@@ -2386,6 +2540,17 @@ class HudWindow(QMainWindow):
             self.btn_start.setEnabled(True)
             self.btn_stop.setEnabled(False)
             return
+        # 先开控制台、后插板子：引擎在这儿才建出真的 driver，回填给桥接，
+        # 否则桥接会一直挂着 dry-run（只记坐标不动鼠标）。
+        if self._driver is None:
+            d = getattr(self.eng, "driver", None)
+            if d is not None and getattr(d, "port", ""):
+                self._driver = d
+                if self._bridge is not None:
+                    self._bridge.driver = d
+                    if self._lie_watcher is not None:
+                        self._lie_watcher.driver = d
+                    self.on_log("[测谎] 桥接已接管后插上的 Pico（%s）" % d.port)
         self._combat_map = None
         self._eng_stop.clear()
         # GUI 只读轮询：直接读 vision.cache，识别阶段没有战斗线程也照样出画面
@@ -2589,6 +2754,30 @@ class HudWindow(QMainWindow):
 
     def closeEvent(self, ev) -> None:
         self.stop_vision()
+        # 测谎链路收尾：停桥接 → 关共享串口（顺着把指针加速还原）。
+        # **不杀 UnityMonitor**：它加载模型要 11s，下次开控制台还要用。
+        if self._lie_wait is not None:
+            self._lie_wait.stop()
+            self._lie_wait = None
+        if self._bridge is not None:
+            try:
+                self._bridge.stop()
+            except Exception:
+                pass
+            self._bridge = None
+        if self._lie_watcher is not None:
+            try:
+                self._lie_watcher.stop()
+            except Exception:
+                pass
+            self._lie_watcher = None
+        if self._driver is not None:
+            try:
+                self._driver.release_all()
+                self._driver.close()
+            except Exception:
+                pass
+            self._driver = None
         if self._hk is not None:
             try:
                 self._hk.stop()
@@ -2754,6 +2943,7 @@ def main(argv) -> int:
     from core.window import find_by_keyword
 
     mapid = None
+    title = None
     for i, a in enumerate(argv):
         if a == "--map" and i + 1 < len(argv):
             try:
@@ -2765,6 +2955,10 @@ def main(argv) -> int:
                 mapid = int(a.split("=", 1)[1])
             except Exception:
                 pass
+        elif a == "--title" and i + 1 < len(argv):
+            title = argv[i + 1]
+        elif a.startswith("--title="):
+            title = a.split("=", 1)[1]
 
     cfg = config.load()
 
@@ -2781,7 +2975,7 @@ def main(argv) -> int:
         print("找不到游戏窗口（标题含「冒险岛」）。先把游戏开起来再运行本程序。")
 
     app = QApplication(sys.argv[:1])
-    win = HudWindow(cfg, hw or 0, mapid, resolver=resolver)
+    win = HudWindow(cfg, hw or 0, mapid, resolver=resolver, win_title=title)
     win.show()
     # 不自动开跑：一点开就是待启动状态，由用户点「启动」才开始抓屏识别。
     if hw:
