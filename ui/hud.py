@@ -306,14 +306,15 @@ class MapThumb(QLabel):
             p.setPen(QPen(QColor(90, 230, 140), 2))
             p.drawLine(int(mx) - 5, int(my), int(mx) + 5, int(my))
             p.drawLine(int(mx), int(my) - 5, int(mx), int(my) + 5)
-        # 人物点最后画：和桩位重合时（正好站在桩位上）要能看见青点，
+        # 人物点最后画：和桩位重合时（正好站在桩位上）要能看见黄十字，
         # 被绿十字盖住的话会让人以为「人物没识别到」。
+        # 2026-12-10 用户要求：从青色实心圆改成黄色小十字，和桩位的绿十字
+        # 靠颜色区分（黄 vs 绿），尺寸比桩位十字小一号（±4 vs ±5）。
         if self.player is not None:
             sx, sy = self._w2s(self.player[0], self.player[1])
-            p.setPen(QPen(QColor(20, 20, 20), 1))
-            p.setBrush(QColor(60, 220, 240))
-            p.drawEllipse(int(sx) - 3, int(sy) - 3, 7, 7)
-            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(255, 214, 0), 2))
+            p.drawLine(int(sx) - 4, int(sy), int(sx) + 4, int(sy))
+            p.drawLine(int(sx), int(sy) - 4, int(sx), int(sy) + 4)
 
     def _pick(self, wx: float, wy: float) -> Optional[int]:
         best, bestd = None, 1e18
