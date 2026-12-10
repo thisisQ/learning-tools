@@ -860,6 +860,11 @@ class CombatFSM:
 
         self.attack_delay = float(cb.get("attack_delay", 0.35))
         self.lock_sec = float(cb.get("facing_lock_sec", 0.45))
+        # 转身后等多久再按攻击键（2026-12-10）。原来写死 0.04s：`face()` 只是
+        # `tap(方向键, hold=turn_tap)`，客户端还要播转身动作，40ms 经常没翻完
+        # 就吃到了攻击键 —— 表现是「明明转了却没转」「背对着怪打」。0.07 给足
+        # 两帧 @30fps 的余量，代价是每刀多 30ms（只在需要转身时）。
+        self.turn_wait = float(cb.get("turn_wait", 0.07))
         # ---- 补刀驻留（2026-12-10 用户拍板）
         # 用户口径：「打一下就走开了」。实测日志里 `攻击歼灭 → 巡逻中` 每分钟 14 次，
         # 其中一半连 `[打击] 出框` 都没有 —— `fresh_target()` 一断档就静默退回巡逻，
@@ -869,7 +874,12 @@ class CombatFSM:
         # 窗口的刷新点**只有 `can_reach()` 真命中**（用户 2026-12-10 特别交代）：
         # 驻留补刀本身不续期，否则目标彻底没了还在原地无限空挥。
         # 切出 ATTACKING 时在 `enter()` 里归零，免得下次进攻击态吃到残留窗口。
-        self.attack_hold_sec = float(cb.get("attack_hold_sec", 0.40))
+        #
+        # 0.40 → **0.25**（2026-12-10 第二轮，用户实测「怪死了仍空挥」）：
+        # `attack_max_age=0.8` 期间怪死后靠速度外推照样 `can_reach()`，那 0.8s
+        # 已经在空挥了；驻留再叠 0.4 → 最坏 1.2s（attack_delay 0.35 → 多打 2~3 刀）。
+        # 0.25 只兜「一批检测的间隙 + 一拍抖动」，不再承担存活判定的职责。
+        self.attack_hold_sec = float(cb.get("attack_hold_sec", 0.25))
         # 「贴边」容差：锚点是外推出来的，观测滞后 0.4~0.5s，怪走两步就漂出盒
         # 3~29px（日志实测）。这种距离刀光够得着，判「贴边」继续打比退状态划算。
         # 超过这个量就是真·离远了（日志里有溢出 639px 的），必须走位。
@@ -1335,31 +1345,48 @@ class CombatFSM:
         return "right" if getattr(t, "relative_direction", "right") == "right" else "left"
 
     def _strike(self, ws: WorldState, t, want: str, hold: bool = False) -> bool:
-        """转身 → 锁朝向 → 按攻击键（受后摇冷却节流）。
+        """出手：**冷却判断 → 转身 → 攻击 → 锁朝向**，顺序是硬要求。
 
-        原来这段逻辑内联在 `_t_attack` 里、且**一次出手都不记日志**：整个
-        run.log 的 `[打击]` 全是「出框」失败尝试，改完驻留窗口也没法验证到底
-        打了几刀。抽出来顺手补 `[出手]`（2026-12-10）。
+        原来（以及 2026-12-10 抽出 `_strike` 时原样保留的）顺序是
+        `face()` / `lock_facing()` 写在冷却判断**前面**，用户实测「怪在背面也打」，
+        链路是三步：
+
+          ① 上一刀还在僵直/冷却时进来，先发了 `face(want)` —— 游戏正在播攻击
+             动作，这次转身键被吞掉，人物实际没转；
+          ② 紧跟着的 `lock_facing(want)` 把视觉朝向**直接改写**成 want
+             （mainview.FacingEngine.lock → `current_facing = facing`，且锁定期内
+             `arbitrate()` 一律返回它、`visual_used=False`）；
+          ③ 下一拍 `ws.facing` 报的就是 want → `want == have` → 跳过 `face()` 直接
+             `attack()`，人其实还朝旧方向 → 背对着怪挥空气。
+
+        现在：冷却期直接返回，**一个朝向相关的键都不发**；真到出手那一拍才转身、
+        等 `turn_wait` 让客户端翻过来、再攻击，最后才锁朝向（锁只保护**这一刀**的
+        动作期，不该预告下一次转身）。
         """
+        now = time.perf_counter()
+        if now < self.attack_cd_until:
+            return False
         have = "right" if ws.facing >= 0 else "left"
         if want != have:
             self.motion.face(want)
-            time.sleep(0.04)
+            time.sleep(self.turn_wait)
+        self.motion.attack()
+        self.attack_cd_until = time.perf_counter() + self.attack_delay
         if self.lock_facing is not None:
             try:
                 self.lock_facing(want, self.lock_sec)
             except Exception:
                 pass
-        now = time.perf_counter()
-        if now < self.attack_cd_until:
-            return False
-        self.motion.attack()
-        self.attack_cd_until = now + self.attack_delay
         self._strikes += 1
-        self.log("[出手] #%d 轨迹%s 距%d 朝%s%s"
+        # 观测年龄要打出来：`attack_max_age=0.8` 期间怪死后靠速度外推照样
+        # `can_reach()`，这刀可能是对着 0.6~0.8s 前的旧位置挥的。
+        # 没有它就分不清「这一刀打的是活怪」还是「补刀打在尸体上」。
+        age = ("-" if t is None else
+               "%.2fs前" % max(0.0, now - float(getattr(t, "last_update_ts", now))))
+        self.log("[出手] #%d 轨迹%s 距%d 朝%s 观测%s%s"
                  % (self._strikes, getattr(t, "track_id", "-") or "-",
                     int(float(getattr(t, "distance", 0.0) or 0.0)),
-                    "右" if want == "right" else "左",
+                    "右" if want == "right" else "左", age,
                     " 驻留补刀" if hold else ""))
         return True
 
