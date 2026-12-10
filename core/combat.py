@@ -860,6 +860,24 @@ class CombatFSM:
 
         self.attack_delay = float(cb.get("attack_delay", 0.35))
         self.lock_sec = float(cb.get("facing_lock_sec", 0.45))
+        # ---- 补刀驻留（2026-12-10 用户拍板）
+        # 用户口径：「打一下就走开了」。实测日志里 `攻击歼灭 → 巡逻中` 每分钟 14 次，
+        # 其中一半连 `[打击] 出框` 都没有 —— `fresh_target()` 一断档就静默退回巡逻，
+        # 人走开。根源是检测一批 257~536ms（7 种怪），tracker 靠速度外推补帧，
+        # 目标在「新鲜 / 过期」之间抖，状态机每抖一次就断一次刀。
+        #
+        # 窗口的刷新点**只有 `can_reach()` 真命中**（用户 2026-12-10 特别交代）：
+        # 驻留补刀本身不续期，否则目标彻底没了还在原地无限空挥。
+        # 切出 ATTACKING 时在 `enter()` 里归零，免得下次进攻击态吃到残留窗口。
+        self.attack_hold_sec = float(cb.get("attack_hold_sec", 0.40))
+        # 「贴边」容差：锚点是外推出来的，观测滞后 0.4~0.5s，怪走两步就漂出盒
+        # 3~29px（日志实测）。这种距离刀光够得着，判「贴边」继续打比退状态划算。
+        # 超过这个量就是真·离远了（日志里有溢出 639px 的），必须走位。
+        self.attack_hold_dx = float(cb.get("attack_hold_dx", 40.0))
+        self.attack_hold_dy = float(cb.get("attack_hold_dy", 20.0))
+        self._atk_alive_until = 0.0     # 只有 can_reach() 命中才刷新
+        self._atk_last_dir = "right"    # 驻留补刀时目标断档 → 朝上次方向挥
+        self._strikes = 0               # 出手计数（[出手] 日志用）
         # 逼近的「到位」容差。原来是 80 世界 px（5 格）——走到离怪还有 80px 就判定
         # 到位返回 True，下一拍又从当前位置重新算一遍，于是每拍只挪一点、永远不靠近，
         # 直到 3s 超时。真正的停止条件是 `interrupt_check`（怪进攻击框就打断），
@@ -987,6 +1005,11 @@ class CombatFSM:
         if st is not self.state:
             self.counters["state_changes"] += 1
             self.log("[状态] %s → %s" % (self.state.value, st.value))
+        # 切出攻击态就丢掉驻留窗口（2026-12-10）。否则「在别处走位走了几秒、
+        # 再回到 ATTACKING」时窗口还是旧的：一进来就打不到，白吃 0.4s 空挥。
+        # 窗口只该活在**同一次连续攻击**里。
+        if st is not BotState.ATTACKING:
+            self._atk_alive_until = 0.0
         self.state = st
         self.state_since = time.perf_counter()
 
@@ -1262,6 +1285,25 @@ class CombatFSM:
             interrupt=None, timeout_sec=to, stop_event=self.stop_event)
         self._watch_stuck(ws, want_move=True)
 
+    @staticmethod
+    def _gap_of(ws: WorldState, t) -> Tuple[float, float]:
+        """怪锚点相对**前盒**的溢出量 (dx, dy)，盒内就是 (0, 0)。
+
+        锚点缺失（0,0）时退回 bbox 中心。`ws.attack_rect` 为空返回 (-1, -1)，
+        调用方据此判「没盒可判」。抽出来是因为 `_log_no_reach` 和驻留分档
+        必须用**同一个**口径 —— 两处各算一遍，改一处忘一处就会出现
+        「日志说溢出 3px、闸门说 300px」这种查一天的问题。
+        """
+        a = getattr(t, "anchor", None)
+        if not a or (int(a[0]) == 0 and int(a[1]) == 0):
+            a = getattr(t, "center", (0, 0))
+        ax, ay = float(a[0]), float(a[1])
+        rect = ws.attack_rect
+        if not rect:
+            return (-1.0, -1.0)
+        x0, y0, x1, y1 = [float(v) for v in rect]
+        return (max(x0 - ax, ax - x1, 0.0), max(y0 - ay, ay - y1, 0.0))
+
     def _log_no_reach(self, ws: WorldState, t) -> None:
         """攻击态因「两个盒子里都没有它」退出时说话（2026-12-03）。
 
@@ -1282,33 +1324,23 @@ class CombatFSM:
         if not a or (int(a[0]) == 0 and int(a[1]) == 0):
             a = getattr(t, "center", (0, 0))
         ax, ay = float(a[0]), float(a[1])
+        ox, oy = self._gap_of(ws, t)
         rect = ws.attack_rect
-        if rect:
-            x0, y0, x1, y1 = [float(v) for v in rect]
-            ox = max(x0 - ax, ax - x1, 0.0)
-            oy = max(y0 - ay, ay - y1, 0.0)
-            box = "前盒(%d,%d,%d,%d)" % (x0, y0, x1, y1)
-        else:
-            ox = oy = -1.0
-            box = "无盒"
+        box = ("前盒(%d,%d,%d,%d)" % tuple(rect)) if rect else "无盒"
         age = now - float(getattr(t, "last_update_ts", now))
         self.log("[打击] 出框 | 怪锚(%d,%d) %s 溢出 x%.0f y%.0f | 观测%.2fs前 朝%s"
                  % (ax, ay, box, ox, oy, age, "右" if ws.facing >= 0 else "左"))
 
-    def _t_attack(self, ws: WorldState) -> None:
-        t = ws.fresh_target()
-        if t is None:
-            self.enter(BotState.PATROLLING)
-            return
-        # 范围失守要立刻退出（2026-12-03）。怪被击退、或者自己走动把怪甩出了
-        # attack_box / rear_attack_box 时，`t` 仍然是新鲜的（没过期），只判 `t is None`
-        # 会一直对着空气按攻击键 —— 实战表现是「怪已经跑开，人还在原地连挥」。
-        if not ws.can_reach():
-            self._log_no_reach(ws, t)
-            self.enter(BotState.APPROACHING if self._should_approach(ws)
-                       else BotState.PATROLLING)
-            return
-        want = "right" if getattr(t, "relative_direction", "right") == "right" else "left"
+    def _dir_of(self, t) -> str:
+        return "right" if getattr(t, "relative_direction", "right") == "right" else "left"
+
+    def _strike(self, ws: WorldState, t, want: str, hold: bool = False) -> bool:
+        """转身 → 锁朝向 → 按攻击键（受后摇冷却节流）。
+
+        原来这段逻辑内联在 `_t_attack` 里、且**一次出手都不记日志**：整个
+        run.log 的 `[打击]` 全是「出框」失败尝试，改完驻留窗口也没法验证到底
+        打了几刀。抽出来顺手补 `[出手]`（2026-12-10）。
+        """
         have = "right" if ws.facing >= 0 else "left"
         if want != have:
             self.motion.face(want)
@@ -1319,9 +1351,47 @@ class CombatFSM:
             except Exception:
                 pass
         now = time.perf_counter()
-        if now >= self.attack_cd_until:
-            self.motion.attack()
-            self.attack_cd_until = now + self.attack_delay
+        if now < self.attack_cd_until:
+            return False
+        self.motion.attack()
+        self.attack_cd_until = now + self.attack_delay
+        self._strikes += 1
+        self.log("[出手] #%d 轨迹%s 距%d 朝%s%s"
+                 % (self._strikes, getattr(t, "track_id", "-") or "-",
+                    int(float(getattr(t, "distance", 0.0) or 0.0)),
+                    "右" if want == "right" else "左",
+                    " 驻留补刀" if hold else ""))
+        return True
+
+    def _t_attack(self, ws: WorldState) -> None:
+        t = ws.fresh_target()
+        now = time.perf_counter()
+        # 1) 真能打 → 出手，并把驻留窗口续到 now+hold（**全流程唯一的刷新点**）
+        if t is not None and ws.can_reach():
+            self._atk_alive_until = now + self.attack_hold_sec
+            self._atk_last_dir = self._dir_of(t)
+            self._strike(ws, t, self._atk_last_dir)
+            return
+        # 2) 打不到 → 先看是不是「贴边/刚断档」，在驻留窗口内就继续补
+        ox, oy = self._gap_of(ws, t) if t is not None else (-1.0, -1.0)
+        # 溢出量 -1 = 这一拍没有攻击盒，不能当「贴边」（否则无盒时会一路空挥）
+        near = (t is None) or (0.0 <= ox <= self.attack_hold_dx
+                               and 0.0 <= oy <= self.attack_hold_dy)
+        if now < self._atk_alive_until and near:
+            # 目标断档（t is None）→ 朝上次方向挥；有新目标（只是贴边出盒）
+            # → 让新目标的方向接过去，别背对着怪朝旧方向挥空气。
+            want = self._dir_of(t) if t is not None else self._atk_last_dir
+            self._atk_last_dir = want
+            self._strike(ws, t, want, hold=True)
+            return
+        # 3) 窗口外 / 真的离远了 → 原逻辑（05 §2：范围失守立刻退出）
+        self._atk_alive_until = 0.0
+        if t is None:
+            self.enter(BotState.PATROLLING)
+            return
+        self._log_no_reach(ws, t)
+        self.enter(BotState.APPROACHING if self._should_approach(ws)
+                   else BotState.PATROLLING)
 
     def _t_approach(self, ws: WorldState) -> None:
         t = ws.fresh_target()
@@ -1363,7 +1433,20 @@ class CombatFSM:
             interrupt=self.interrupt_check,
             timeout_sec=self.patrol._walk_timeout(target_wx))
         if self.motion.last_walk_priority_interrupted:
-            self.enter(BotState.ATTACKING)
+            # 打断 ≠ 现在能打（2026-12-10，实跑日志挖出来的竞态）。
+            # `interrupt_check`(=can_hit) 是 walk_to_x 每 10ms 轮询的，它读的是
+            # `cache["ws"]`；返回 True 用的是**视觉帧 A**（盒里有怪）。等走位真的
+            # return、下一拍 `_read()` 拿到的可能已经是**帧 B** —— tracker 重排后
+            # 目标换成 600px 外那只。原来这里无条件 `enter(ATTACKING)`，于是
+            # 「进攻击 → `[打击] 出框 溢出 x639` → 退出」空转一整轮。
+            # 用**当拍** ws 再确认一次：真能打才进，否则本拍原地结束（下拍重来）。
+            ws2 = self._read() or ws
+            if ws2 is not None and ws2.can_reach():
+                self.enter(BotState.ATTACKING)
+            else:
+                self._hold_log("approach_race",
+                               "[逼近] 打断与当拍目标不一致（跨帧换人），本拍不进攻击态",
+                               every=3.0)
             return
         self._watch_stuck(ws, want_move=True)
         if self.state is BotState.APPROACHING and not ok:
