@@ -1313,6 +1313,79 @@ def _key_label(k: str) -> str:
     return k.upper() if len(k) == 1 else k
 
 
+def combo_key(cb: QComboBox) -> str:
+    """可输入按键框 → 规范键名。
+
+    **不能直接 `currentData() or currentText()`**（2026-12-10 实测的坑）：
+    editable 框里手打一个不在列表里的键时，index 仍停在上一项，
+    `currentData()` 会顽固返回**旧键** —— 于是「攻击键手打成 shift，存下来还是 ctrl」。
+    判据：当前文本就是选中项的显示名 → 用 itemData（规范名，如 ctrl / Ctrl）；
+    对不上 → 用户手打的，以文本为准。
+    """
+    txt = cb.currentText().strip().lower()
+    data = str(cb.currentData() or "").lower()
+    if not txt:
+        return data
+    return data if txt == _key_label(data).lower() else txt
+
+
+def apply_key(cb: QComboBox, key) -> None:
+    """把键名灌进可输入按键框（构造时的默认值 和 config 载入 共用这一份）。
+
+    三种情况必须分开处理，少一种就会显示错：
+      · 列表里有这个名字  → 选中它（`findData`，itemData 是真正的键名）
+      · 有值但不在列表里  → 手打过的键，直接写文本（不能硬塞进列表）
+      · 空                → 回到「未选」（index=-1 + placeholder），
+                            不能停在列表第一项，那看着像已经配好了
+    """
+    k = str(key or "").strip().lower()
+    i = cb.findData(k) if k else -1
+    if i >= 0:
+        cb.setCurrentIndex(i)
+        return
+    if k:
+        cb.setCurrentText(k)
+        return
+    cb.setCurrentIndex(-1)
+    le = cb.lineEdit()
+    if le is not None:
+        le.setPlaceholderText("选键")
+
+
+def patch_config(section: str, value, log=None) -> dict:
+    """读-改-写 `config.json` 的一段，**不碰别的段**，返回合并后的这一段。
+
+    为什么不直接 `config.save(cfg)`：那会把 DEFAULTS 里几百个默认值全铺进
+    config.json，用户手改的那几行就被埋了（现在文件里只留真正覆盖过的键）。
+    所以要读写文件本身，只替换目标段；`section` 内部是 dict 时按 key 合并，
+    免得把同一段里别人写的字段抹掉。
+    """
+    from core import config as _c
+    fp = getattr(_c, "CONF_FILE", "")
+    data = {}
+    if fp and os.path.exists(fp):
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                data = json.load(f) or {}
+        except Exception:
+            data = {}
+    old = data.get(section)
+    if isinstance(old, dict) and isinstance(value, dict):
+        merged = dict(old)
+        merged.update(value)
+    else:
+        merged = value
+    data[section] = merged
+    if fp:
+        try:
+            with open(fp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            if log:
+                log("[配置] 写 %s 失败：%s" % (section, e))
+    return merged
+
+
 def make_key_combo(default: str = "") -> QComboBox:
     """可输入 + 下拉的按键框。下拉候选 = `_GAME_KEYS`（游戏里绑了功能的键，只显示键名）；
     仍允许手打输入其它键 —— 只要在 `core.input_driver.HID` 里，Pico 就发得出去。"""
@@ -1331,17 +1404,9 @@ def make_key_combo(default: str = "") -> QComboBox:
         cb.setItemData(cb.count() - 1, "游戏内：%s" % fn, Qt.ToolTipRole)
     cb.setToolTip("候选＝游戏内已绑定功能的键（Esc ` 1~5 Tab QWERTYIOP[]\\ SGHKL;' ZXCBM "
                   "Ctrl Alt Shift），也可以直接打字输入其它键")
-    if default:
-        i = cb.findData(str(default).lower())
-        if i >= 0:
-            cb.setCurrentIndex(i)
-        else:
-            cb.setCurrentText(str(default))
-    else:
-        cb.setCurrentIndex(-1)                  # 没给默认就不预选，避免看着像已配好
-        le = cb.lineEdit()
-        if le is not None:
-            le.setPlaceholderText("选键")
+    # 预选和 config 载入走同一份实现（见 apply_key）：默认值不在列表里也能显示，
+    # 没给默认就留「选键」占位，不预选第一项免得看着像已配好。
+    apply_key(cb, default)
     comp = cb.completer()
     if comp is not None:                        # 「输几个字母就能匹配全键盘」
         comp.setCaseSensitivity(Qt.CaseInsensitive)
@@ -1416,6 +1481,10 @@ class AutoActionPanel(QWidget):
         self.val: Dict[str, object] = {}
         self.key: Dict[str, QComboBox] = {}
         self.fixed: Dict[str, QComboBox] = {}
+        # 载入配置期间要把「控件变动 → 保存」这条线掐掉，否则灌回时会
+        # 立刻反手写一次盘（还会把 setCurrentIndex(-1) 的空值写进去）。
+        self._loading = False
+        self._on_change = None
 
         # 左列：常驻动作键（不带勾选，一直生效）。默认按游戏里现有绑定给
         for row, (k, name, dkey) in enumerate((("atk", "攻击", "ctrl"),
@@ -1436,8 +1505,11 @@ class AutoActionPanel(QWidget):
         lab.setFixedWidth(24)
         grid.addWidget(lab, 3, 0)
         self.skill = make_skill_combo()
-        self.skill.currentIndexChanged.connect(
-            lambda _i: self.skill_changed.emit(str(self.skill.currentData() or "")))
+        # 连 currentTextChanged 而不是 currentIndexChanged：技能框也是 editable，
+        # 手打一个技能全名时 index 不动、索引信号不发 → 手打永远不生效（2026-12-10）。
+        # 只在ID真的变了才 emit，否则每敲一个字符都会打一行 [技] 日志 + 触发保存。
+        self._emitted_sid = ""
+        self.skill.currentTextChanged.connect(self._on_skill_text)
         grid.addWidget(self.skill, 3, 1)
         grid.setColumnMinimumWidth(2, 8)        # 左列与右列之间的竖缝
 
@@ -1494,6 +1566,94 @@ class AutoActionPanel(QWidget):
         lay.addLayout(grid)
         lay.addStretch(1)
 
+    def skill_id(self) -> str:
+        """当前技能框 → 技能ID。
+
+        按**文本**在列表里反查：下拉点选和手打全名都能命中。不能读 currentData
+        （editable 框手打时 index 停在上一项，会把上一个技能报上去）。
+        """
+        txt = self.skill.currentText().strip()
+        for i in range(self.skill.count()):
+            if self.skill.itemText(i) == txt:
+                return str(self.skill.itemData(i) or "")
+        return ""
+
+    def _on_skill_text(self, _txt: str = "") -> None:
+        sid = self.skill_id()
+        if sid == self._emitted_sid:
+            return
+        self._emitted_sid = sid
+        self.skill_changed.emit(sid)
+
+    def load_state(self, d: Optional[dict] = None, skill_id: str = "") -> None:
+        """把 config 里的 `action` 段灌回控件（用户 2026-12-10：每次开脚本都要重填）。
+
+        `skill_id` 单独传：技能是**攻击盒几何**的唯一真值，存在 `skills.active`
+        段（不是 action 段），这里只负责把下拉框摆到那一项上，不复制一份。
+        **必须在连 skill_changed / wire_change 之前调用**，否则 setCurrentIndex
+        会立刻回调出去（构造期 self.log 还没建出来，会 AttributeError）。
+        """
+        d = d or {}
+        self._loading = True
+        try:
+            fixed = d.get("fixed") or {}
+            for k, cb in self.fixed.items():
+                apply_key(cb, fixed.get(k))
+
+            if skill_id:
+                i = self.skill.findData(str(skill_id))
+                if i >= 0:
+                    self.skill.setCurrentIndex(i)
+
+            for k in self.chk:
+                item = d.get(k) or {}
+                self.chk[k].setChecked(bool(item.get("on")))
+                v = item.get("value")
+                w = self.val[k]
+                if isinstance(w, QComboBox):
+                    if v is not None:
+                        i = w.findData(int(round(float(v))))
+                        if i >= 0:
+                            w.setCurrentIndex(i)
+                elif v is not None:
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        fv = 0.0
+                    # 0 是「输入框被清空」的上报值，不是合法间隔（validator 0.1~600），
+                    # 载入时跳过，保留构造时的默认值。
+                    if fv > 0:
+                        w.setText("%.1f" % fv)
+                apply_key(self.key[k], item.get("key"))
+        finally:
+            self._loading = False
+        # 载入后的技能就是「已发出」的基准值，否则第一次文本变化会白发一次信号
+        self._emitted_sid = self.skill_id()
+
+    def wire_change(self, cb) -> None:
+        """任何控件一动就回调 `cb`（由主窗做 400ms 防抖后落盘）。
+
+        可输入按键框必须连 `currentTextChanged` 而不是只连 `currentIndexChanged`：
+        `setEditable(True)` 下手打一个不在列表里的键，索引根本不变，
+        只连索引的话自定义键永远存不下来（用户 2026-12-10 点出的坑）。
+        """
+        self._on_change = cb
+        for cbx in self.fixed.values():
+            cbx.currentTextChanged.connect(self._notify)
+        for k in self.chk:
+            self.chk[k].toggled.connect(self._notify)
+            w = self.val[k]
+            if isinstance(w, QComboBox):
+                w.currentIndexChanged.connect(self._notify)
+            else:
+                w.textChanged.connect(self._notify)
+            self.key[k].currentTextChanged.connect(self._notify)
+
+    def _notify(self, *_a) -> None:
+        if self._loading or self._on_change is None:
+            return
+        self._on_change()
+
     def state(self) -> Dict[str, dict]:
         """给以后接逻辑用：{'hp': {'on': True, 'value': 70.0, 'key': '3'}, ...
         'fixed': {'atk': 'ctrl', 'jump': 'alt', 'dash': ''}}"""
@@ -1509,19 +1669,9 @@ class AutoActionPanel(QWidget):
                     v = 0.0                 # 输入框被清空时按 0 上报，接逻辑时必须判掉
             out[k] = {"on": self.chk[k].isChecked(),
                       "value": v,
-                      "key": str(self.key[k].currentData()
-                                 or self.key[k].currentText()).lower()}
-        out["fixed"] = {k: str(cb.currentData() or cb.currentText()).lower()
-                        for k, cb in self.fixed.items()}
-        # 技能：currentData 优先；手打全名（没从下拉点）时按名字反查
-        sid = self.skill.currentData()
-        if not sid:
-            txt = self.skill.currentText().strip()
-            for i in range(self.skill.count()):
-                if self.skill.itemText(i) == txt:
-                    sid = self.skill.itemData(i)
-                    break
-        out["skill"] = str(sid or "")
+                      "key": combo_key(self.key[k])}
+        out["fixed"] = {k: combo_key(cb) for k, cb in self.fixed.items()}
+        out["skill"] = self.skill_id()
         return out
 
 
@@ -1886,14 +2036,13 @@ class HudWindow(QMainWindow):
 
         # 右：自动动作（回血 / 回蓝 / 4 个连发）—— 目前只有界面，不接逻辑
         self.auto = AutoActionPanel()
-        # 先摆好选中项**再**连信号：构造期 self.log 还没建出来，
-        # 先连会在 setCurrentIndex 时回调 _on_skill_changed → AttributeError。
-        _sid = str((self.cfg.get("skills") or {}).get("active") or "")
-        if _sid:
-            _i = self.auto.skill.findData(_sid)
-            if _i >= 0:
-                self.auto.skill.setCurrentIndex(_i)
+        # 灌回配置必须在连信号**之前**：构造期 self.log 还没建出来，
+        # setCurrentIndex 会立刻回调 _on_skill_changed → AttributeError。
+        # action 段存按键/回血回蓝/连发；技能走 skills.active（只灌下拉，不复制值）。
+        self.auto.load_state(self.cfg.get("action") or {},
+                             skill_id=str((self.cfg.get("skills") or {}).get("active") or ""))
         self.auto.skill_changed.connect(self._on_skill_changed)
+        self.auto.wire_change(self._on_action_changed)
         hstate.addWidget(self.auto, 0)
         self.tabs.addTab(page_state, "状态")
 
@@ -2867,6 +3016,44 @@ class HudWindow(QMainWindow):
         except Exception:
             pass
 
+    def _debounce(self, name: str, fn) -> None:
+        """按名字共用一个 400ms 单次定时器，到点执行 `fn`。
+
+        防抖是必须的：按键/技能都是**可输入下拉**，手打「ctrl」会一个字触发一次
+        textChanged，不合并就会连写四五次 config.json。
+        """
+        timers = getattr(self, "_cfg_timers", None)
+        if timers is None:
+            timers = {}
+            self._cfg_timers = timers
+        t = timers.get(name)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(400)
+            t.timeout.connect(fn)
+            timers[name] = t
+        t.start()
+
+    def _on_action_changed(self) -> None:
+        """自动动作面板动了 → 400ms 防抖后落盘。"""
+        self._debounce("action", self._save_action)
+
+    def _save_action(self) -> None:
+        """把「自动动作」整段写回 config.json（读-改-写，不碰别的段）。"""
+        try:
+            st = self.auto.state()
+        except Exception as e:
+            self.on_log("[配置] 自动动作读取失败：%s" % e)
+            return
+        act = {k: v for k, v in st.items() if k not in ("fixed", "skill")}
+        act["fixed"] = st["fixed"]
+        self.cfg["action"] = patch_config("action", act, log=self.on_log)
+
+    def _save_skill(self) -> None:
+        sid = str((self.cfg.get("skills") or {}).get("active") or "")
+        self.cfg["skills"] = patch_config("skills", {"active": sid}, log=self.on_log)
+
     def _on_skill_changed(self, sid: str) -> None:
         """技能只影响攻击盒几何：写进 cfg，视觉层下一帧按 key 变化自动重算
         （mainview.attack_geometry 的 _geo_key），不用重启。"""
@@ -2878,6 +3065,9 @@ class HudWindow(QMainWindow):
             sk["active"] = str(sid or "")
         except Exception:
             return
+        # 落盘（2026-12-10）：原来只写内存，重启回「未选」——config.json 里
+        # 根本没有 skills 段。落盘走防抖（手打技能名是逐字触发信号的）。
+        self._debounce("skill", self._save_skill)
         try:
             from core import skills as _sk
             self.on_log("[技] " + _sk.describe(self.cfg))
