@@ -24,6 +24,7 @@
   "patrol": {
     "platforms": [],
     "mode": "hold",
+    "autostart": false,
     "hold": {
       "k": 1.0
     }
