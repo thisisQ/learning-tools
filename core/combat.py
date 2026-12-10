@@ -1493,18 +1493,13 @@ class CombatFSM:
         n = self.platform_node(pid)
         if n is None:
             return None
-        # 窄平台两端内缩（2026-12-10）。
-        # 遗迹之墓4 的 P4 只有 110px 宽，起跳线 -212.5 距右端 22.5px，而走位实测
-        # 误差 ±14px —— 贴着边缘起跳有一半概率直接站在平台外。宽 < 150 的短板
-        # 两端各让出 pad，取 min(20, 宽*0.2)：P4 让 20、只剩 70px 可走；
-        # 六七十宽的超短板只让 12~14，不至于把可走区间挤没。
-        # 注意：walk_to_x 内部还有一套 safe_margin（默认 25），两者是**叠加**的。
-        # 实测盯 [走位] 的「目标」：如果被 clamp 到离起跳线超过 30px，说明这段要
-        # 把该次 walk 的 safe_margin 传 0，否则人站得太靠里、跳跃弧线够不到目标。
-        w = float(n.x_max) - float(n.x_min)
-        if w < 150.0:
-            pad = min(20.0, w * 0.2)
-            return (float(n.x_min) + pad, float(n.x_max) - pad)
+        # 2026-12-10 撤销过「窄平台两端内缩 20px」：本意是防踩空，实测反而有害。
+        # P4 只有 110px 宽，内缩后 bounds=[-280,-210]，walk_to_x 内部还有一套
+        # safe_margin=25 会再缩一次 → 可走区只剩 [-255,-235]，起跳线 -212.5 被
+        # clamp 到 -235。实跑日志是「走位 目标-235 实到-211 差-24 | 0.60s 到达」：
+        # 人根本没到 -235，停在 -211，离右边缘只剩 21px，比不内缩时更靠边 ——
+        # 防踩空的目的完全没达到，还把起跳点推到了够不着的位置。
+        # walk_to_x 的 safe_margin 已经承担了同一件事，不该叠第二层。
         return (n.x_min, n.x_max)
 
     def _mob_feet(self, t) -> Optional[float]:

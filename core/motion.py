@@ -71,7 +71,7 @@ class MotionController:
                        # 左右反复切键，原地抖。|dx| 小于它就保持当前方向。
                        "dir_hyst": 12.0}
         self.c_walk.update(cb.get("walk") or {})
-        self.c_jump = {"run_delay": 0.02, "hold": 0.06, "land_wait": 0.45, "nudge": 0.04}
+        self.c_jump = {"run_delay": 0.02, "hold": 0.06, "land_wait": 0.85, "nudge": 0.04}
         self.c_jump.update(cb.get("jump") or {})
         self.c_dj = {"hold_down": 0.06, "hold_alt": 0.08, "gap": 0.08,
                      "drop_min": 40, "timeout": 1.2}
@@ -436,10 +436,21 @@ class MotionController:
         return ok
 
     def wait_land(self, get_player_y=None, is_grounded=None,
-                  max_sec: float = 0.45) -> bool:
-        """等落地：有 is_grounded 就信它，没有就看 Y 不再变化。"""
+                  max_sec: float = 0.85) -> bool:
+        """等落地：有 is_grounded 就信它，没有就看 Y 不再变化。
+
+        2026-12-10 修掉两个「空中就判落地」的出口（实机 P4→P5 历史 1 成 32 败）：
+          1) 原来只要 >0.12s 且相邻两帧 |Δy|<1.0 就 return True。黄点一格 16.09px，
+             起跳初段 y 本来就不动，0.12s 时人还在上升期 —— 而 jump_step 拿到 True
+             立刻 release_dir()，半空松方向键，水平速度当场清零，跑跳飞不到对面。
+          2) 循环超时后无条件 return True（只要给了 get_player_y）。跳跃滞空实机
+             0.6~0.7s，而 land_wait 只给 0.45s，必然走这个出口，等于「永远提前松键」。
+        现在：连续 3 帧不动（约 60ms，跨过一格量化）且已过 0.30s 才认落地；
+        超时返回 False 让上层知道没等到，而不是假装成功。
+        """
         t0 = _now()
         last_y: Optional[float] = None
+        still = 0
         while _now() - t0 < max_sec:
             if is_grounded is not None:
                 try:
@@ -453,12 +464,15 @@ class MotionController:
                 except Exception:
                     y = None
                 if y is not None:
-                    if last_y is not None and abs(y - last_y) < 1.0 and _now() - t0 > 0.12:
-                        return True
+                    if last_y is not None and abs(y - last_y) < 1.0:
+                        still += 1
+                        if still >= 3 and _now() - t0 > 0.30:
+                            return True
+                    else:
+                        still = 0
                     last_y = y
             time.sleep(0.02)
-        # 超时：有 Y 回调时「没动」也算落地（可能是顶到天花板），没有回调只能赌
-        return get_player_y is not None
+        return False
 
     # ---------------------------------------------------------------- §4.3 下跳
     def down_jump(self, get_player_y: Optional[Callable[[], Optional[float]]] = None,
