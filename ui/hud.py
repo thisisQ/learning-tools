@@ -1524,6 +1524,25 @@ class AutoActionPanel(QWidget):
         return out
 
 
+def _dump_miss(path: str, tag: str, frames: int, miss: int, why: dict) -> None:
+    """同步追加一行人物丢失统计。
+
+    刻意不走 Qt 信号：stop_vision() 里主线程阻塞在 worker.wait(2000)，
+    排队中的 emit 在关窗口时不会被处理，整条总账跟着队列一起消失
+    （2026-12-10 实跑验证：60 秒跑完，[人] 总账 0 条）。
+    直接写文件，点停止、关窗口、强杀都不会丢。
+    """
+    try:
+        dist = " ".join("%s:%d" % (k, v) for k, v in
+                        sorted(why.items(), key=lambda kv: -kv[1]))
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%s %s 帧 %d 丢 %d (%.1f%%) 原因 {%s}\n"
+                    % (time.strftime("%H:%M:%S"), tag, frames, miss,
+                       100.0 * miss / max(1, frames), dist or "无"))
+    except Exception:
+        pass
+
+
 class VisionWorker(QThread):
     """只读视觉线程。产出：标注好的画面 + 一份状态字典 + 换图时的一次地图信息。"""
 
@@ -1639,7 +1658,15 @@ class VisionWorker(QThread):
         miss_run = 0        # 连续未找到帧数
         miss_total = 0      # 未找到总帧数
         frame_total = 0     # 出图总帧数，丢失率的分母
-        miss_why: dict = {}  # 拒检原因 → 帧数
+        miss_why: dict = {}  # 拒检原因（含 zone 标志）→ 帧数
+        from core.config import LOGS
+        miss_path = os.path.join(LOGS, "human_miss.log")
+        t_report = time.perf_counter()
+        try:
+            with open(miss_path, "a", encoding="utf-8") as f:
+                f.write("%s === 启动 ===\n" % time.strftime("%H:%M:%S"))
+        except Exception:
+            pass
 
         while not self._stop:
             frame = cap.grab()
@@ -1665,7 +1692,12 @@ class VisionWorker(QThread):
                 miss_run += 1
                 miss_total += 1
                 rj = res.reject or "无诊断"
-                key = rj.split()[0]
+                why = rj.split()[0]
+                # 原因键带上 zone 兜底标志：zone=0 = 粗搜票数已凑够、跳过了
+                # 六分区兜底 → 「假簇凑 2 票锁错位置」；zone=1 = 真跑过兜底。
+                # 不拆开这两类，事后算不出「代价超限里多少是假簇」。
+                zp = rj.split("zone=")
+                key = ("%s(zone=%s)" % (why, zp[1][:1])) if len(zp) > 1 else why
                 miss_why[key] = miss_why.get(key, 0) + 1
                 if miss_run == 5:
                     self._log("[人] 连续 %d 帧未找到：%s" % (miss_run, rj))
@@ -1673,6 +1705,12 @@ class VisionWorker(QThread):
                 if miss_run >= 5:
                     self._log("[人] 恢复，本次连续丢失 %d 帧" % miss_run)
                 miss_run = 0
+
+            # 每 10 秒落一次快照，不管丢没丢都写：否则「零丢失」和
+            # 「视觉线程根本没跑」在文件里长得一样。
+            if t - t_report >= 10.0:
+                t_report = t
+                _dump_miss(miss_path, "快照", frame_total, miss_total, miss_why)
 
             mmres = None
             wpos = None
@@ -1751,11 +1789,7 @@ class VisionWorker(QThread):
                 self.frame_ready.emit(img, state)
 
         if frame_total:
-            dist = " ".join("%s:%d" % (k, v) for k, v in
-                            sorted(miss_why.items(), key=lambda kv: -kv[1]))
-            self._log("[人] 丢帧 %d/%d (%.1f%%) 原因 {%s}"
-                      % (miss_total, frame_total,
-                         100.0 * miss_total / max(1, frame_total), dist or "无"))
+            _dump_miss(miss_path, "总账", frame_total, miss_total, miss_why)
 
         resolver.close()
         try:
