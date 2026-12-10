@@ -1197,7 +1197,7 @@ def _test_walk_speed(ck: Check) -> None:
     ck(went == [12], "层不对 → 先去 P12 换层", went)
     ck(not calls, "换层失败 → 本拍不横走（否则死循环：走到假桩位→又换层）", calls)
 
-    # ---- 抓绳：默认斜跳（远距离一次性全速冲线），关掉后退回「全速 + 点按」
+    # ---- 抓绳：顺序是「先对齐原地跳，全没中才横扫兜底」（2026-12-10 反转）
     d2 = FakeDriver()
     m2 = MotionController(d2, cfg)
     recs = []
@@ -1210,26 +1210,33 @@ def _test_walk_speed(ck: Check) -> None:
     m2.climb_ladder(1000.0, 0.0, get_player_x=lambda: 700.0,
                     get_player_y=lambda: 400.0)
     _lead = float(m2.c_climb["diag_lead"])
-    ck(len(recs) >= 1 and abs(recs[0][3] - (1000.0 - _lead)) < 1e-6
-       and recs[0][4] is True,
-       "远距离默认斜跳：起跳线设在绳前 %.0fpx，过线不松方向键" % _lead, recs[:1])
-    ck(len(recs) >= 1 and recs[0][2] in (None, 1.0),
-       "斜跳助跑全程全速（不点按）", recs[:1])
+    # get_player_y 恒定 400 → 原地跳永远判不出「抓住」，所以整条链一定走到兜底斜跳
+    ck(len(recs) >= 2 and abs(recs[-1][3] - (1000.0 - _lead)) < 1e-6
+       and recs[-1][4] is True,
+       "原地跳全没中 → 最后才横扫兜底：起跳线设在绳前 %.0fpx，过线不松方向键" % _lead,
+       recs[-1:])
+    ck(len(recs) >= 2 and recs[-1][2] in (None, 1.0),
+       "横扫兜底全程全速（不点按）", recs[-1:])
+    ck(len(recs) >= 2 and abs(float(recs[0][0]) - 1000.0) < 1e-6,
+       "横扫之前先试过原地对齐（第一段走位目标是绳 x，不是起跳线）", recs[:1])
 
     d3 = FakeDriver()
     m3 = MotionController(d3, cfg)
-    m3.c_climb["diag_grab"] = False     # 兜底路径：退回垂直抓绳 +
+    m3.c_climb["diag_grab"] = False     # 关掉兜底：只剩「对齐 + 原地跳」
     m3.c_climb["confirm_sec"] = 0.0
     m3.c_climb["grab_retry"] = 0
     recs2 = []
     m3.walk_to_x = lambda tx, gx=None, **kw: (
-        recs2.append((tx, kw.get("tolerance"), kw.get("speed_scale"))), True)[1]
+        recs2.append((tx, kw.get("tolerance"), kw.get("speed_scale"),
+                      kw.get("early_takeoff_x"))), True)[1]
     m3.climb_ladder(1000.0, 0.0, get_player_x=lambda: 700.0,
                     get_player_y=lambda: 400.0)
     ck(len(recs2) >= 1 and recs2[0][2] in (None, 1.0),
-       "diag_grab=False 时第一段仍是全速", recs2[:1])
+       "diag_grab=False 时第一段是全速贴近", recs2[:1])
     ck(len(recs2) >= 2 and abs(float(recs2[1][2]) - 0.4) < 1e-6,
-       "diag_grab=False 时最后一段才降到 0.4 点按微调", recs2[1:2])
+       "diag_grab=False 时后面降到 0.4 点按微调", recs2[1:2])
+    ck(all(r[3] is None for r in recs2),
+       "diag_grab=False → 根本不出起跳线（不横扫）", recs2)
 
 
 def _test_replan(ck: Check) -> None:

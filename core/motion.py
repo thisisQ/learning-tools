@@ -718,6 +718,10 @@ class MotionController:
             `preserve_direction_on_arrival=True`，会把「退回来时那个反方向键」
             留在手上，直接起跳就一脚背对梯子跳走，扫不到绳身。
           · lead 可外部传入（按悬空高度算），不再固定 45。
+
+        **已降为兜底**（2026-12-10 晚）：`climb_ladder` 现在先对齐原地跳，全没中
+        才调这里。原因见 `climb_ladder` 里第 1 段注释 —— `ladder_dx` 把轴钉住之后，
+        原地跳一发入魂，而斜跳的起跳线会跟着 trigger_x 一起挪，反而扫空。
         """
         c = self.c_climb
         lead = float(lead if lead is not None else c.get("diag_lead", 30.0))
@@ -961,19 +965,21 @@ class MotionController:
         # get_player_y 是黄点，直接比就差一个 bias（本图 51）。
         ty = None if target_y is None else float(target_y) - float(bias)
 
-        # 1) 对齐 + 起跳抓绳。
+        # 1) 先对齐 + 原地跳抓绳（05 §4.4 原路）。
         #    2026-12-02 实测：原来的「原地重试」是无效动作 —— 位置、朝向、起跳
         #    时机全都一样，`_align_probe` 显示同一个视觉格（669）对应真值 667~698，
         #    两次尝试落在同一片随机区间里，等于同一个坑跳两遍。所以默认不再重试。
         #    要加「偏移重试 / 小步盲扫」得先看停稳对齐之后真值还散多少，再定。
+        #
+        #    顺序为什么是「先垂直、后横扫」（2026-12-10 **反转**，原来是斜跳优先）：
+        #    `action_edges.climb.ladder_dx` 把 trigger_x 直接钉到实测判定轴上之后，
+        #    对齐不再靠猜，原地跳一次就上顶（#2 -276 幅度 157、#5 113 幅度 165，
+        #    都是一发入魂）；而斜跳的起跳线 = trigger_x ∓ lead，轴一挪它整体跟着挪
+        #    12px，扫过真实绳位时高度和速度全错位（#2 幅度 67/83 全灭）。
+        #    斜跳当初只是补「对齐停不稳」的补丁，轴钉住之后它退成兜底。
         total = 1 + max(0, int(c.get("grab_retry", 0)))
         tries = 0
         grabbed = False
-        # 斜跳优先（见 _diag_grab）：**不再有「离得近就只能原地直跳」这条路**。
-        # 2026-12-10 实跑：对齐到 -259（差 5px，进了 align_tol=8）之后原地垂直起跳
-        # 连做 8 次全空，而同一根梯子从右边横扫 6/6 中。原 far_enough（>lead+10 才横扫）
-        # 把「已经站在梯口」这种情况判给了原地直跳 —— 恰恰是最抓不住的那一招。
-        # 现在一律先横扫；人到不了起跳线（太近/在另一侧）就由 _diag_grab 退回去。
         lead = self._lead_of(hang)
         x0 = self._safe_x(get_player_x)
         # 已经在绳上：跳过对齐与起跳（见 docstring 的 on_rope）。距离只作为
@@ -984,20 +990,14 @@ class MotionController:
             self.log("[动作] 已在绳上 x=%.0f（绳 %.0f），跳过对齐与起跳，直接向%s"
                      % (float(x0), float(ladder_x), "下" if down else "上"))
             grabbed = True
-        # 斜跳只用于向上抓绳：向下是从台面/绳顶直接滑下去，助跑斜跳毫无意义，
-        # 反而会横向漂出去抓空。
-        if (not grabbed and not down
-                and bool(c.get("diag_grab", True)) and x0 is not None):
-            if self._diag_grab(ladder_x, x0, get_player_x, get_player_y,
-                               platform_bounds, stop_event, lead=lead):
-                grabbed = True
-            else:
-                self.log("[动作] 斜跳没抓住，退回垂直抓绳兜底 @x=%.0f" % float(ladder_x))
-                self._up("up")
+        aligned = True
         while not grabbed and tries < total:
             tries += 1
             if not self._align_ladder(ladder_x, get_player_x, platform_bounds, stop_event):
-                return False
+                # 对齐走位超时：原地跳没戏，但横扫还有一次机会（它用全速冲线，
+                # 不是点按微调），所以**别在这里 return**，交给下面第 2 步兜底。
+                aligned = False
+                break
             # 起跳前把左右清干净：带着方向键起跳会横向漂 80~190px，抓不住绳
             self.release_dir()
             if down:
@@ -1019,6 +1019,27 @@ class MotionController:
                      % ("向下" if down else "向上",
                         "按 Down 后没下滑" if down else "跳完落回",
                         float(ladder_x), tries, total))
+
+        # 2) 兜底：垂直抓全没中（或对齐走位超时），才退回横扫。
+        #    向下不横扫 —— 绳从台面穿下去，助跑斜跳毫无意义，只会横向漂出去抓空。
+        #    `diag_grab=False` 可一键退回「只会原地跳」的老行为。
+        if not grabbed and not down and bool(c.get("diag_grab", True)):
+            # x 必须**重新读**：上面几轮 _align_ladder 可能已经把人挪过，
+            # 拿进函数前的旧 x0 判来向会歪（2026-12-10 用户盯出来的坑）。
+            x1 = self._safe_x(get_player_x)
+            if x1 is None:
+                x1 = x0
+            if x1 is not None:
+                self.log("[动作] 垂直抓绳%s（%d 次），改横扫兜底 @x=%.0f（绳 %.0f）"
+                         % ("没对齐" if not aligned else "全没中",
+                            tries, float(x1), float(ladder_x)))
+                if self._diag_grab(ladder_x, x1, get_player_x, get_player_y,
+                                   platform_bounds, stop_event, lead=lead):
+                    grabbed = True
+                else:
+                    # _diag_grab 失败时 up 还按着（_await_grab 只在抓住时 release_dir），
+                    # 不带出函数 —— 否则后面走位/换层全在「up 一直按着」下做。
+                    self._up("up")
         if not grabbed:
             self.log("[动作] %s抓绳失败（试了 %d 次）@x=%.0f"
                      % ("向下" if down else "向上", tries, float(ladder_x)))
