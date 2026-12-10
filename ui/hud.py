@@ -1838,13 +1838,16 @@ class VisionWorker(QThread):
                     dr = worker.poll()
                     if dr is not None and not dr.error:
                         tracker.step(dr.detections, ts=dr.ts,
-                                     full_scan=(ids is None))
+                                     full_scan=(ids is None), out_ts=t)
                         if not mob_logged and dr.detections:
                             mob_logged = True
                             self._log("[怪] 本图 %d 种%s → 命中 %d 只 / %.0fms"
                                       % (len(ids or ()),
                                          "" if ids else "（无怪种数据，扫全库）",
                                          len(dr.detections), dr.total_ms))
+                    else:
+                        # 无新检测的帧也把框推到此刻（同 engine，防框一格一格跳）
+                        tracker.extrapolate(t)
             except Exception as e:
                 self._log("[视] 怪物检测异常: %s" % e)
 

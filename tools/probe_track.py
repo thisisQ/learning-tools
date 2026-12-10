@@ -104,8 +104,70 @@ def selftest() -> int:
     ck(t.time_since_update_sec > 0.09, "未更新时间在累积",
        "%.3fs" % t.time_since_update_sec)
 
-    # ---------------------------------------------------------------- 4 新鲜度
+    # ------------------------------------------------ 3b 投影到当前时刻（2026-12-10）
+    # 用户实测「识别框跟不上怪」。根因三条：① HUD 画的是最新帧、框坐标却停在
+    # dr.ts（检测提交时刻，300ms 前）；② 判定用的 anchor 根本没跟 predict 动；
+    # ③ anchor 是 int，每帧只推零点几像素会被取整吃掉。
+    print("\n[3b] 投影外推：坐标推到当前时刻、锚点保精度、关联不拿外推态配旧检测")
     tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 600, 300)], ts=0.0)
+    tr.step([det(210100, "绿水灵", 640, 300)], ts=0.10)      # 400px/s
+    t = tr.tracks[0]
+    base_x, base_ax = t._base_cx, t.anchor_f[0]
+
+    # ① 幂等：任意顺序/次数调到同一时刻，结果一致（否则每帧多推一点会越跑越偏）
+    t.extrapolate_to(0.40)
+    x_once = t.cx
+    t.extrapolate_to(0.20)
+    t.extrapolate_to(0.40)
+    ck(abs(t.cx - x_once) < 1e-6, "extrapolate_to 幂等（先退后进结果相同）",
+       "%.4f vs %.4f" % (x_once, t.cx))
+    ck(t.cx > base_x + 8.0, "无新观测也能推到 0.40s 的位置",
+       "%.1f → %.1f" % (base_x, t.cx))
+
+    # ② 锚点跟着走，且保留小数：锚点位移必须与中心位移逐 px 一致
+    ax0 = t.anchor_f[0]
+    cx0 = t.cx
+    t.extrapolate_to(0.401)
+    ck(abs((t.anchor_f[0] - ax0) - (t.cx - cx0)) < 1e-6,
+       "锚点位移与中心位移完全一致（float 传导，无取整损失）",
+       "锚点 %.3f / 中心 %.3f" % (t.anchor_f[0] - ax0, t.cx - cx0))
+    a_before = t.anchor_f[0]
+    t.extrapolate_to(0.406)          # +5ms ≈ 0.26px，int 锚点根本推不动
+    ck(t.anchor_f[0] - a_before > 0.2, "5ms 的亚像素位移也累积进 float 锚点",
+       "%.3f → %.3f" % (a_before, t.anchor_f[0]))
+    ck(abs(t.anchor[0] - round(t.anchor_f[0])) <= 1, "对外 anchor 仍是取整值",
+       "%s vs %.2f" % (t.anchor, t.anchor_f[0]))
+
+    # ③ last_update_ts 不被投影污染：obs_age / attack_max_age 门控只认真实观测
+    lu = t.last_update_ts
+    t.extrapolate_to(0.80)
+    ck(t.last_update_ts == lu, "投影不改 last_update_ts（不骗过攻击新鲜度门控）",
+       "%.3f" % t.last_update_ts)
+
+    # ④ step(out_ts=...) 返回的位置已经在当前时刻，而不是检测时刻
+    tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 600, 300)], ts=0.0)
+    tr.step([det(210100, "绿水灵", 640, 300)], ts=0.10, out_ts=0.40)
+    t = tr.tracks[0]
+    ck(t.cx > 640.0, "out_ts 把返回坐标推到 0.40s（HUD 画的是最新帧）",
+       "cx=%.1f（检测给的是 640）" % t.cx)
+    ck(tr.stats.get("out_lag", 0) > 0.29, "stats 记录 out_lag",
+       "%.3f" % tr.stats.get("out_lag", 0))
+
+    # ⑤ 关联口径：先被 extrapolate 一路推到 2.0s（远超前），再喂 0.20s 的新检测。
+    #    正确实现从基准态(0.10) 算位移 → 速度仍为正；
+    #    若拿外推态去配旧检测，残差会变成负的，vx 直接翻负（这就是要防的坑）。
+    tr = MobTracker(cfg)
+    tr.step([det(210100, "绿水灵", 600, 300)], ts=0.0)
+    tr.step([det(210100, "绿水灵", 640, 300)], ts=0.10)
+    tr.extrapolate(2.00)
+    tr.step([det(210100, "绿水灵", 660, 300)], ts=0.20)     # 0.10→0.20 走 20px
+    ck(tr.tracks[0].vx > 1.0,
+       "关联按检测时刻的基准态算，速度不被外推态带偏",
+       "vx=%.2f（拿外推态关联会翻负）" % tr.tracks[0].vx)
+
+    # ---------------------------------------------------------------- 4 新鲜度    tr = MobTracker(cfg)
     ma = float(tr.max_age)
     # 03 §6.2 的文档值是 0.50s；2026-12-03 因为「死怪外推还在补刀」压到 0.30
     # （config.mot.attack_max_age）。断言按 tr.max_age 现算，改参数不用再改测试。
