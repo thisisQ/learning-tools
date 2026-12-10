@@ -108,11 +108,23 @@ class TopologyGraph:
         hs = float(pf.get("heuristic_speed", 400.0))
         self.heuristic_speed = hs if hs > 1e-6 else 0.0   # 0 = 关掉启发式，退化成 Dijkstra
 
+        # 起跳点人工覆盖（配置级逃生门，默认空）：键 "from->to"，值 = 起跳 x。
+        # 只改 takeoff_x 是无效的 —— combat._run_edge 优先读 takeoff_x_range
+        # （`_mid(range) if range else takeoff_x`），所以两者必须一起改。
+        self.takeoff_override: Dict[str, float] = {}
+        for k, v in (ae.get("takeoff_override") or {}).items():
+            try:
+                self.takeoff_override[str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+        self.unmatched_overrides: List[str] = []
+
         self.pg = pg
         self.edges: List[PlatformEdge] = []
         self.out: Dict[int, List[PlatformEdge]] = defaultdict(list)
         self._by_id: Dict[int, PlatformNode] = {p.id: p for p in pg.platforms}
         self.build()
+        self._apply_takeoff_override()
 
     @classmethod
     def of(cls, pg: PlatformGraph, cfg: Optional[dict] = None) -> "TopologyGraph":
@@ -157,6 +169,41 @@ class TopologyGraph:
         if e.from_id == e.to_id:
             return
         self.edges.append(e)
+
+    def _apply_takeoff_override(self) -> None:
+        """按配置改写指定边的起跳点（takeoff_x 与 takeoff_x_range 一起改）。
+
+        为什么需要这个逃生门：起跳点由 `a.x_max - 22.5` 这种**纯几何**规则算出，
+        对「目标比源平台高、落点又窄」的情形会算得偏右 —— 起跳点越靠目标，
+        落到目标高度时横向已经飞过目标右缘。实测（遗迹之墓4 P4→P5，+72px）：
+        几何起跳点 -212.5 被 safe_margin 夹到 -215，落到 P5 高度时 x≈-166，
+        落地后方向键还在按，108px 内滑过 P5 右缘 -103 掉回 P1，历史 1 成 32 败；
+        人工挪到 -265 后实测落 P5 -210.7、脚底 -4.0、pid=5，稳站 0.56s。
+
+        不改进建边算法而是做逐边覆盖，是因为这条几何规则对大部分边是好的
+        （宽平台上早就验证过），一处失败就改规则会连带改坏全库 332 张图的路径。
+        命中不了的键记进 `unmatched_overrides`，方便探针核对是不是写错了编号。
+        """
+        if not self.takeoff_override:
+            return
+        for k, vx in self.takeoff_override.items():
+            try:
+                a_s, b_s = k.split("->")
+                a_id, b_id = int(a_s.strip()), int(b_s.strip())
+            except ValueError:
+                self.unmatched_overrides.append(k)
+                continue
+            hits = [e for e in self.out.get(a_id, [])
+                    if e.to_id == b_id and e.action in ("JUMP_LEFT", "JUMP_RIGHT")]
+            if not hits:
+                self.unmatched_overrides.append(k)
+                continue
+            for e in hits:
+                old = e.takeoff_x
+                e.takeoff_x = vx
+                e.takeoff_x_range = (vx, vx)
+                e.description += "（起跳点人工覆盖 %+.0f→%+.0f）" % (
+                    float(old) if old is not None else 0.0, vx)
 
     # ---------------------------------------------------------------- §4.1 下跳
     def _build_down(self, ps: Sequence[PlatformNode]) -> None:

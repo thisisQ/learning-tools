@@ -11,6 +11,9 @@
   "action_edges": {
     "jump": {
       "rise_max": 76
+    },
+    "takeoff_override": {
+      "4->5": -265
     }
   },
   "capture": {
