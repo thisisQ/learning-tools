@@ -651,6 +651,9 @@ class MainViewDetector:
         self.w_center = float(cost.get("w_center", 0.15))
         self.cost_max = float(cost.get("max", 0.72))
         self.key_reader = key_reader if key_reader is not None else read_arrow_keys
+        # 上一帧成功位置（名牌左上角）。只在粗搜失败出口用：紫光脉动那几帧真身
+        # 在 0.45x 粗搜里掉到 0.27，候选池里根本没有真身（2026-12-10 实测）。
+        self._last_ok: Optional[Tuple[int, int]] = None
 
         ab = dict(mc.get("attack_box") or {})
         self.reach_x = int(ab.get("reach_x", 240))
@@ -683,6 +686,7 @@ class MainViewDetector:
             self.last_reload = "名字牌重载失败：%s" % e
             return self.last_reload
         self.facing = FacingEngine(self._fcfg, self._fdir)
+        self._last_ok = None       # 换了模板，旧坐标不再可信
         n = len(self.facing.tpl_left), len(self.facing.tpl_right)
         if not self.facing.has_visual:
             tail = "；朝向视觉模板只有单侧，视觉模态不启用"
@@ -811,13 +815,18 @@ class MainViewDetector:
         return clusters
 
     def _fine_score(self, gray: np.ndarray, p: _Part,
-                    x: int, y: int) -> Tuple[float, int, int]:
-        """在原图小 ROI 里精检一块部件，返回 (score, 名牌左上角 x, y)。"""
+                    x: int, y: int, pad: Optional[int] = None) -> Tuple[float, int, int]:
+        """在原图小 ROI 里精检一块部件，返回 (score, 名牌左上角 x, y)。
+
+        `pad` 默认走 `self.fine_pad`（8px，纠正粗搜量化误差）；
+        上一帧位置兜底要覆盖 ±24px 的位移，调用方显式传 24。
+        """
+        _pad = self.fine_pad if pad is None else int(pad)
         H, W = gray.shape[:2]
-        x0 = max(0, x - self.fine_pad)
-        y0 = max(0, y - self.fine_pad)
-        x1 = min(W, x + p.w + self.fine_pad)
-        y1 = min(H, y + p.h + self.fine_pad)
+        x0 = max(0, x - _pad)
+        y0 = max(0, y - _pad)
+        x1 = min(W, x + p.w + _pad)
+        y1 = min(H, y + p.h + _pad)
         if x1 - x0 < p.w or y1 - y0 < p.h:
             return -1.0, x, y
         roi = gray[y0:y1, x0:x1]
@@ -916,7 +925,7 @@ class MainViewDetector:
             self.last_reject = {"why": "无候选", "votes": 0, "score": 0.0,
                                 "ratio": 0.0, "cost": 0.0, "zone": int(zone_used),
                                 "parts": ""}
-            return None
+            return self._fallback_prev(frame, gray, cx_screen, cy_screen, diag)
         if best["cost"] > self.cost_max:
             # 02 §3.4 的判据就是这一条：总代价超门限才判否。留诊断给人看，
             # 以后不用再靠猜「为什么找不到人」。
@@ -924,9 +933,55 @@ class MainViewDetector:
                                 "score": best["score"], "ratio": best["ratio"],
                                 "cost": best["cost"], "zone": int(zone_used),
                                 "parts": "+".join(best["parts"])}
-            return None
+            return self._fallback_prev(frame, gray, cx_screen, cy_screen, diag)
         self.last_reject = None
         return best
+
+    def _fallback_prev(self, frame: np.ndarray, gray: np.ndarray,
+                       cx_screen: float, cy_screen: float,
+                       diag: float) -> Optional[dict]:
+        """粗搜失败出口的兜底：在上一帧成功位置 ±24px 做 1:1 局部精检。
+
+        为什么必须单独做这一层：紫光脉动的那几帧，真身名字牌在 0.45x 粗搜里
+        只有 0.27（part_gate 0.55），一票都拿不到 —— 候选池里根本没有真身，
+        调 cost_max 或追加六分区都救不回来（2026-12-10 实测 129/1951 帧丢失，
+        87.6% 是假簇凑够 2 票锁到别人的牌子上）。
+        §7.3 允许找不到人时沿用上一帧状态，这里把位置也沿用一次；最后照样过
+        cost_max，所以不会在旧位置硬凑出误检。
+        """
+        if self._last_ok is None:
+            return None
+        nm = self.nametag
+        H, W = gray.shape[:2]
+        bx = max(0, min(W - nm.w, int(self._last_ok[0])))
+        by = max(0, min(H - nm.h, int(self._last_ok[1])))
+        # 先整块，不过 single_gate 再依次补半边和六分区。局部 ROI 只有几十像素，
+        # 一次 matchTemplate 零点几毫秒，而且只有失败帧才走这条路。
+        order = ([nm.full_part] if nm.full_part is not None else [])
+        order += [p for p in nm.parts if p is not nm.full_part]
+        score, sx, sy = -1.0, bx, by
+        for p in order:
+            v, gx, gy = self._fine_score(gray, p, bx + p.ox, by + p.oy, pad=24)
+            if v > score:
+                score, sx, sy = v, gx, gy
+            if score >= self.single_gate:
+                break
+        if score < 0.30:          # 连碎片都算不上，别在旧位置硬认
+            return None
+        x = max(0, min(W - nm.w, sx))
+        y = max(0, min(H - nm.h, sy))
+        patch = frame[y:y + nm.h, x:x + nm.w]
+        ratio = nm.color_ratio(patch) if patch.size else 0.0
+        (pcx, pcy), _bbox, _feet = nm.geometry(x, y)
+        dist = float(np.hypot(pcx - cx_screen, pcy - cy_screen)) / max(1.0, diag)
+        cost = (self.w_score * (1.0 - min(1.0, max(0.0, score)))
+                + self.w_color * (1.0 - ratio)
+                + self.w_center * dist)
+        if cost > self.cost_max:
+            return None
+        self.last_reject = None
+        return {"box": (x, y, nm.w, nm.h), "score": score, "ratio": ratio,
+                "cost": cost, "votes": 0, "parts": ("prev",), "zone": 1}
 
     # ---------------- 主入口
     def detect(self, frame: np.ndarray, now: Optional[float] = None) -> MainViewResult:
@@ -962,6 +1017,8 @@ class MainViewDetector:
             return res
 
         pos, bbox, feet = self.nametag.geometry(found["box"][0], found["box"][1])
+        # 记名牌左上角（不是 player_pos）：兜底精检的坐标口径就是它
+        self._last_ok = (int(found["box"][0]), int(found["box"][1]))
         self.facing.observe_position(pos, t)
 
         try:
