@@ -128,6 +128,10 @@ class WorldState:
     # 抓绳/爬绳的起手判据要用它，不能只看 x 距离：站在台面上、或者刚走到绳底
     # 还没起跳时，x 也可能落在绳轴附近，那两种情况下按 up/down 都不会动。
     climbing: bool = False
+    # 黄点高出脚底的世界像素（WorldCoord.bias_world）。动作层拿它把「台面 y」
+    # 折算成黄点口径，否则 climb_ladder 的下绳/翻越验收恒差一个 bias
+    # （遗迹之墓4 实测 51，见 2026-12-10 的下绳假失败）。
+    bias: float = 0.0
 
     # ---- 便捷判定
     def fresh_target(self):
@@ -704,7 +708,8 @@ class PlatformPatrolFSM:
                                           platform_bounds=bounds,
                                           stop_event=self.owner.stop_event,
                                           direction="down",
-                                          on_rope=bool(getattr(ws, "climbing", False)))
+                                          on_rope=bool(getattr(ws, "climbing", False)),
+                                          bias=float(getattr(ws, "bias", 0.0) or 0.0))
             if tx is None:
                 return False
             if not m.walk_to_x(tx, getx, tolerance=18, platform_bounds=bounds,
@@ -743,7 +748,8 @@ class PlatformPatrolFSM:
                                   platform_bounds=bounds,
                                   stop_event=self.owner.stop_event,
                                   direction=("down" if e.action == "CLIMB_DOWN" else "up"),
-                                  on_rope=bool(getattr(ws, "climbing", False)))
+                                  on_rope=bool(getattr(ws, "climbing", False)),
+                                  bias=float(getattr(ws, "bias", 0.0) or 0.0))
 
         self.log("[巡航] 未知动作边 %s" % e.action)
         return False
@@ -1069,6 +1075,17 @@ class CombatFSM:
         ax = float(a["x"])
         pid = a.get("pid")
         cur = self.platform_of(ws)
+        # 人在绳上：左右键在客户端里无效，`_hold_return` 的横走必然超时。
+        # 2026-12-10 实跑就是这条：开场挂在 L8 绳顶（x=784），定点要横走到
+        # x=622，3 次「走位 目标+622 实到+784 | 3.71s 超时」→ 卡死脱困随机跳
+        # → 人从绳顶直接摔到 P1（y 225），一步跨完整张图，后面才被迫去硬刚
+        # P4→P5 那 21 次连跳。所以先脱绳，落地后下一拍再正常判层。
+        if getattr(ws, "climbing", False):
+            self._hold_log("rope", "[定点] 人在绳上（左右键无效）→ 先按 Down 脱绳",
+                           every=1.0)
+            self.motion.slide_down_rope(self.get_player_y,
+                                        stop_event=self.stop_event)
+            return
         # cur 读不到时不拿它否定桩位（吸附失败会让人永远在走位里打转）
         wrong_floor = (pid is not None and cur is not None and int(cur) != int(pid))
         if pid is not None and cur is None:
@@ -1097,6 +1114,17 @@ class CombatFSM:
                 else:
                     self._hold_log("floor", "[定点] 在 P%s，桩位在 P%s → 先换层"
                                    % (cur, pid), every=8.0)
+            # 层判定不出来时**不许横走**（2026-12-10）：
+            # 吸附没恢复就按 x 走，人可能正悬空/在绳上（snap 掉了一两帧），
+            # 迈一步就是掉层。这里和下面「x 到位但层未知 → 先等吸附恢复」
+            # 是同一条规矩的另一半。
+            # **topo 为 None 要留口子**：那种图 cur 永远是 None，堵掉横走等于
+            # 让人原地站桩，永远回不到桩位。
+            if cur is None and self.topo is not None and pid is not None:
+                self._hold_log("nocur_walk",
+                               "[定点] 层未知（吸附没恢复）→ 不横走，等判定",
+                               every=5.0)
+                return
             self._hold_return(ws, ax, pid)
             return
         if pid is not None and cur is None:

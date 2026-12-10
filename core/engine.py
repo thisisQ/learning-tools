@@ -506,6 +506,8 @@ class VisionEngine:
                 platform_id=(wpos.platform_id if wpos is not None else None),
                 player_found=res.player_found,
                 climbing=(wpos is not None and getattr(wpos, "snap", "") == "ladder"),
+                bias=(float(getattr(wpos, "bias_world", 0.0) or 0.0)
+                      if wpos is not None else 0.0),
                 facing=1 if res.facing_direction == "right" else -1,
                 attack_rect=to_rect(res.attack_box), target=tgt)
             self.frame = frame
