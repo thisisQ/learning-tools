@@ -181,6 +181,16 @@ class WorldCoord:
         # （见 solve() 里那条 else if）。2026-12-10 14:33:31 就是兜底把 53 改成 85。
         self._bias_ok = False
         self.bias_locked_tol = float(s.get("bias_locked_tol_world", 22.0))
+        # 偏移的物理下限：offset = 黄点高出脚底的距离，角色身高 55 起，
+        # 小于 30 的候选只可能是读数错了。射手训练场Ⅰ（实测 8）要单独配 0。
+        # 它同时是「bias 已知」的判据：bias_world < dot_offset_min 就说明这张图的
+        # bias 还没标定出来，此后的 snap 结果一概不可信（见 solve）。
+        self.dot_offset_min = float(s.get("dot_offset_min_world", 30.0))
+        self.max_offset = float(s.get("max_offset_world", 130.0))
+        self._bias_logged = False
+        # 连续失配计时（_bias_ok 之后给兜底开逃生门用）
+        self._miss_t0: Optional[float] = None
+        self.bias_rescue_sec = float(s.get("bias_rescue_sec", 1.5))
         self.ladder_prefer = float(s.get("ladder_prefer_world", 24.0))
         self.ladder_tol = float(s.get("ladder_tol_world", 24.0))
         self.calibrator = FootBiasCalibrator(cfg)
@@ -305,6 +315,7 @@ class WorldCoord:
         # 「bias 已确认」属于这张图。非重建式的切图（旧图重进、临时丢图）
         # 走的是 reset()，不清就会带着上一张图的结论把兜底永久关死。
         self._bias_ok = False
+        self._miss_t0 = None
         if self.motion is not None:
             self.motion.reset()
 
@@ -359,6 +370,14 @@ class WorldCoord:
         snap_mode, snap_dy, pid, y = "none", 0.0, None, raw_y
         if self.graph is not None and confident:
             bias = self.bias_world
+            # 起手 bias 必须留一行：14:42 那轮整段日志里从来没出现过这个数，
+            # 靠反推平台几何（P4 面 68 / P2 面 25.6）才定位到「起手是 0」。
+            if not self._bias_logged and self.log is not None:
+                self._bias_logged = True
+                self.log("[吸附] 起始 bias=%.1f（%s，物理下限 %.0f）"
+                         % (bias,
+                            "已给定" if bias >= self.dot_offset_min else "未知→等兜底反推",
+                            self.dot_offset_min))
             sr = self.graph.snap(x, raw_y + bias, bias=bias,
                                  climbing=climbing,
                                  y_tol=self.stand_tol,
@@ -374,24 +393,40 @@ class WorldCoord:
             # 兜底：按「人站在这个平台上」反推候选（平台面 - 黄点 = 候选偏移）。
             # 只取 x 覆盖当前站位、且离 raw_y 不超过 160 的平台。
             #
-            # 候选顺序按「离当前 bias 最近」排，不再让 0.0 无条件排第一。
-            # 旧写法 `cands = [(0.0, "按0")]` + 平台按距离追加，导致只要 0.0 能吸附
-            # 就把 bias 直接拉成 0：实测 t=143.08 出现 50.90→0.00→51.20 的三点振荡，
-            # 那一跳完全是「按0 优先」造成的，跟平台远近无关。
-            # 现在 0.0 和平台候选一起按 |cand - bias| 排：bias 估计得越准，修正越小。
-            # 门限是「最近 0.8 秒真的没动」：跳跃（黄点上下摆 16/32/48）和走动
-            # （raw_x 每帧 2px）都过不了，只有真站着才允许改 bias。
-            # `not self._bias_ok`：本图 bias 已经被标定器确认过，就**禁止兜底再改**。
-            # 理由：能走进这个分支说明 `snap` 失败，即 `|raw_y + bias - 平台面| > stand_tol(28)`
-            # 对所有覆盖当前 x 的平台成立；而候选 cand 满足 `cand = p.y - raw_y`，
-            # 于是 `|cand - bias| = |p.y - raw_y - bias| > 28`。也就是说兜底能给的值
-            # 一定偏离 28 以上 —— 那不是 bias 变了，是黄点读数错了。
-            # 2026-12-10 14:33:31 黄点 y 读偏 2 格（32px），兜底把 53 改成 85，
-            # 之后判层全错（P2 判成 P5、P6 判成 P5），A* 每拍给不同起点，
-            # plans 4 次瞬间耗尽，26 秒一次都没到 P22。确认后直接关掉最省事。
-            if (not sr.snapped and climbing is not True and self._stable_ok
-                    and not self._bias_ok):
-                cands = [(0.0, "按0", abs(raw_y))]
+            # 候选**只**来自「平台面 - 黄点」，没有 0 这个候选。
+            # 旧写法 `cands = [(0.0, "按0")]` 让 0 永远能吸附、把 bias 直接拉成 0：
+            # 实测 t=143.08 出现 50.90→0.00→51.20 的三点振荡。而且 offset 是黄点
+            # 高出脚底的距离、角色身高 55 起，物理上不可能小于 dot_offset_min。
+            #
+            # 什么时候允许走这里（三个入口，见下面的 or 链）：
+            #  1) bias 还没标定（bias_world < dot_offset_min，起手 0）：普通 snap 会
+            #     把 P4(raw_y=15) 吸到 P2(面 25.6)，|0+15-25.6|=10.6 < stand_tol 28，
+            #     **吸附成功**，兜底根本没机会跑，人一直被判成层=P2。所以这种时候
+            #     先把 snap 结果整体作废（sr=None），强制走兜底从平台反推真 bias。
+            #  2) 普通 snap 失败、_bias_ok 还没锁 —— 正常自校正路径。
+            #  3) 普通 snap 失败、_bias_ok 已锁，但**站稳且连续失配**超过
+            #     bias_rescue_sec —— 逃生门。14:42 那轮 bias 被锁死在 9（错的，
+            #     它来自 P2 那个假吸附），人掉到 P1 差 42，兜底一次都不跑，
+            #     20 次「解不出当前平台」。瞬时读偏 2 格只持续一两帧，过不了这道门。
+            unknown_bias = bias < self.dot_offset_min - 1e-6
+            if unknown_bias and not (sr is not None and sr.mode == "ladder"):
+                # bias 不可信时宁可不判层，也不要把人按到错层上（错的层会带着
+                # A* 从错起点规划、往假平台的边界走、一脚踩空掉下去）。
+                # 绳吸附例外：它给的是「x 锁绳轴 + 人在绳上」，这两个判断不依赖
+                # bias（y 会差一个 bias，但那是原来就有的问题，不比整个丢掉更差）。
+                sr = None
+            # 连续失配计时：只统计「站稳 + 没吸上」，走动/跳跃/吸附成功都清零。
+            if self._stable_ok and (sr is None or not sr.snapped):
+                if self._miss_t0 is None:
+                    self._miss_t0 = t
+            else:
+                self._miss_t0 = None
+            miss_long = (self._miss_t0 is not None
+                         and (t - self._miss_t0) >= self.bias_rescue_sec)
+            if (climbing is not True and self._stable_ok
+                    and (sr is None or not sr.snapped)
+                    and (unknown_bias or not self._bias_ok or miss_long)):
+                cands = []
                 for p in self.graph.platforms:
                     if abs(p.y - raw_y) > 160 or not p.covers(x, 16):
                         continue
@@ -399,7 +434,7 @@ class WorldCoord:
                     # 黄点画在角色身上，偏移有物理上限（≈角色身高）。
                     # 超出这个范围只可能是「人在空中/正在坠落」时脚底根本不贴
                     # 平台面，这种候选不能采纳 —— 否则会把人按到随便哪一层去。
-                    if not (0.0 <= cand <= 130.0):
+                    if not (self.dot_offset_min <= cand <= self.max_offset):
                         continue
                     cands.append((cand, "平台%d" % p.id, abs(p.y - raw_y)))
                 # 主键：离当前 bias 的距离（保守优先）；次键：平台离黄点的高度差
@@ -429,7 +464,7 @@ class WorldCoord:
                     self.calibrator.reseed(cand)   # 旧样本是错基准收的，作废
                     sr = alt
                     break
-            if sr.snapped:
+            if sr is not None and sr.snapped:
                 snap_mode, snap_dy, pid, y = sr.mode, sr.dy, sr.platform_id, sr.y
                 # 回写粘滞锚点：平台给 id，绳上给 None（爬绳时人不该被锁在某块板上，
                 # 否则刚翻越落地那几帧会被锁回绳下方的平台，判「没上去」）。
@@ -443,15 +478,18 @@ class WorldCoord:
             # 站立样本喂标定：只有「平台吸附成立 + 0.8 秒内真的没动」才是有效观测。
             # 用逐帧判据的话，走一格停一瞬、跳跃落地那一瞬都会被当成站立样本：
             # 实测 45 秒基线里 13 次 bias 平滑全部来自这种瞬间。
-            if (sr.mode == "platform" and sr.surface is not None
+            if (sr is not None and sr.mode == "platform" and sr.surface is not None
                     and self._stable_ok):
                 res = sr.surface - raw_y
-                # 确认之后只收「一格以内」的精修样本：22 落在 (16.09, 25) 窗口里。
-                # 16.09 是黄点一格的量化步长，门限写 16 会把正常的一格样本
-                # （16.09 > 16）误拒；25 是遗迹之墓4 阶梯木板的最小层距，
-                # 吸错一层的残差必须拦在门外。calibrator 自己的 max_dev 是 48，
-                # 比 32（这次的污染值）还宽，光靠它挡不住。
-                if self._bias_ok and abs(res - self.bias_world) > self.bias_locked_tol:
+                # 样本先过物理下限：offset 小于 dot_offset_min 只可能是读数错了
+                # （14:42 那轮就是这样被锁进 9 的）。再确认之后只收「一格以内」
+                # 的精修样本：22 落在 (16.09, 25) 窗口里 —— 16.09 是黄点一格的
+                # 量化步长，门限写 16 会把正常的一格样本（16.09 > 16）误拒；
+                # 25 是遗迹之墓4 阶梯木板的最小层距，吸错一层的残差必须拦在门外。
+                # calibrator 自己的 max_dev 是 48，比 32（污染值）还宽，光靠它挡不住。
+                if not (self.dot_offset_min <= res <= self.max_offset):
+                    pass
+                elif self._bias_ok and abs(res - self.bias_world) > self.bias_locked_tol:
                     pass
                 else:
                     newb = self.calibrator.feed(res, self.bias_world, self.ratio_y)
