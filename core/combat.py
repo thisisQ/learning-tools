@@ -1302,6 +1302,9 @@ class CombatFSM:
         path: List[PlatformEdge] = []
         ei = 0
         fails = 0
+        # 单次换层导航的时间硬顶。deadline 会按「这条路要多久」自动续期，
+        # 但续期不能没有上限：一次爬绳最坏 20s，无限续等于永远不返回。
+        hard = time.perf_counter() + 90.0
         while time.perf_counter() < deadline:
             # 热重排（用户点「确定」）要能打断换层：不查这个的话，一次爬绳
             # 最坏 20s，点完等于没反应。返回后下一拍 `_apply_pending` 会按新计划走。
@@ -1325,6 +1328,12 @@ class CombatFSM:
                 if not path:
                     self.log("[换图] P%s → P%s 无路可走" % (cur, pid))
                     return False
+                # deadline 按这条路重估（2026-12-10 实跑）：原来 20/25s 是死值，
+                # 而遗迹之墓4 从 P1 到 P22 是 10 段、cost 合计 23.2s —— 换向
+                # P4→P5 以外的好路也一定在中途超时，白跑一趟还判「换层没成功」。
+                # ×2.5 是给走位/爬绳的实际耗时与抖动留的余量（同 _walk_timeout 口径）。
+                need = sum(x.cost for x in path) * 2.5 + 3.0
+                deadline = min(max(deadline, time.perf_counter() + need), hard)
             e = path[ei]
             self.log("[换图] 第%d/%d段 %s P%s→P%s"
                      % (ei + 1, len(path), e.action, e.from_id, e.to_id))
@@ -1343,8 +1352,21 @@ class CombatFSM:
                     self.penalize_edge(e)
                     fails = 0
                     path = []
+            elif pid2 is None:
+                # 读不到平台：多半是人还在空中（verify_sec 只有 0.25s，跳跃滞空
+                # 比它长），或者吸附还没恢复。这不是这条边的错 —— 惩罚它会把
+                # 正常的跳跃边标脏。只清路，让下一拍按落地后的真实位置重规划。
+                path = []
             else:
-                # 落到第三个平台：位置不可信，整条重规划
+                # 落到第三个平台 = 这条边把人带偏了（不是成功，也不是原地没动）。
+                # 原来只 `path = []` 重规划，什么代价都不记 → A* 每一拍都选出
+                # 同一条最短路，于是死循环：2026-12-10 实跑在 P4→P5（ΔY=-72，
+                # P5 是 P4 右上方悬挑、重叠 25px，起跳线就在悬挑正下方）连跳
+                # 4 次，每次都撞 P5 底面被方向键推出 P4 边缘坠回 P1，26 秒白跑，
+                # 直到 goto 的 deadline 到点报「走到 P22 超时」。
+                # 记一次惩罚后，下一拍 find_path 会把这条边的代价抬高，
+                # 换 P4→P2→P6→… 那条路（10 段，最大上跳只 -55）。
+                self.penalize_edge(e)
                 path = []
         self.log("[换图] 走到 P%s 超时" % pid)
         return False
