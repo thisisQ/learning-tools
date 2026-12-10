@@ -194,6 +194,8 @@ class WorldCoord:
         self.bias_rescue_sec = float(s.get("bias_rescue_sec", 1.5))
         self.ladder_prefer = float(s.get("ladder_prefer_world", 24.0))
         self.ladder_tol = float(s.get("ladder_tol_world", 24.0))
+        # 绳判定的抑制期（墙钟，2026-12-10）。见 suppress_ladder()。
+        self._sup_lad_until = 0.0
         self.calibrator = FootBiasCalibrator(cfg)
         self.graph: Optional[PlatformGraph] = PlatformGraph.of(md, cfg) if md is not None else None
 
@@ -321,6 +323,31 @@ class WorldCoord:
             self.motion.reset()
 
     # ------------------------------------------------------------ 主入口
+    def suppress_ladder(self, sec: float = 1.8) -> None:
+        """接下来 sec 秒内**不许判绳**（2026-12-10，文档外补丁）。
+
+        为什么需要：绳吸附的 y 区间判据是**脚底口径**，而起手 bias 还是 0 时
+        脚底被少算一整个 bias，人会凭空「沉」进绳区间里，于是永远判成爬绳。
+        15:45 那轮实测（遗迹之墓4，bias 未标定）：
+            绳 L8 x=784 y=-13~199；人已站上 P1（面 225），黄点 raw_y=174
+            snap 收到的 y = 174+0 = 174
+            残差 |174-225| = 51 > ladder_prefer 24      → 该判「不在平台上」
+            y < y2-ladder_tol → 174 < 175               → **刚好落进绳身中段**
+            ⇒ 判 ladder，且 unknown_bias 的「绳例外」还放行了它
+        死锁：判绳 ⇒ 平台吸附永不成立 ⇒ 站立样本永不喂标定 ⇒ bias 永远 0
+        ⇒ 永远判绳。按 Down 人已经在地面，当然不动，日志刷「174→174 没下滑」。
+
+        解法不靠几何阈值（174 与 175 只差 1px，调阈值就是把问题挪给下一张图），
+        靠**物理证据**：按 Down 人一动不动 ⇒ 已经踩实了，不是悬在绳上。
+        实战里由 combat._t_hold 调 `slide_down_rope` 拿返回值判定，返回 False 就来
+        这里关掉绳判定一小段，让平台吸附 + bias 反推兜底（0→51）重新跑起来。
+
+        实现上不改 platformgraph：`snap(climbing=False)` 本来就是「只走平台吸附」，
+        直接把传给 snap 的 climbing 置 False 即可，零侵入。
+        """
+        self._sup_lad_until = max(self._sup_lad_until,
+                                  time.time() + float(sec))
+
     def solve(self, res, frame: Optional[np.ndarray] = None,
               now: Optional[float] = None, climbing: Optional[bool] = None) -> Optional[WorldPos]:
         """res 是 TrackerResult。frame 只用于 canvas 可信度校验。
@@ -365,6 +392,12 @@ class WorldCoord:
                 self.motion.quantum = md_w / float(box[2])
             self.motion.predict(t)
             x = self.motion.correct(raw_x, t)
+
+        # ---- 5.5 绳判定抑制期（2026-12-10）----
+        # 只有「外部没指定 climbing」时才让抑制生效：调用方明确说 True/False
+        # （比如 combat 正在爬绳）就尊重它，别越权改别人的判断。
+        if climbing is None and time.time() < self._sup_lad_until:
+            climbing = False
 
         # ---- 6. 拓扑吸附 ----
         # 数据不可信时不许吸附：错的 foothold 比不吸附更坑，会把人生按到别层去。

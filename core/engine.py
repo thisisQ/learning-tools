@@ -317,6 +317,17 @@ class VisionEngine:
     def wpos(self):
         return self.cache.get("wpos")
 
+    def rope_off(self, sec: float = 1.8) -> None:
+        """接下来 sec 秒先别判绳（2026-12-10）。
+
+        给 combat 用的窄接口：它不该知道 WorldCoord 在哪、换图后是哪个对象，
+        只负责在「按 Down 人不动」时说一句「这不是绳」。`self.wc` 每次换图重建，
+        这里现取，所以换图后自动指向新对象。详见 WorldCoord.suppress_ladder()。
+        """
+        wc = self.wc
+        if wc is not None:
+            wc.suppress_ladder(sec)
+
     def fps(self) -> float:
         try:
             return float(self.cache.get("fps") or 0.0)
@@ -592,7 +603,8 @@ class CombatEngine:
                              pos_getter=v.pos,
                              interrupt_check=v.can_hit,
                              lock_facing=(lambda d, s=0.45: v.mv.lock_facing_during_attack(d, s)),
-                             stop_event=v.stop_ev, hwnd=self.hw)
+                             stop_event=v.stop_ev, hwnd=self.hw,
+                             rope_off=v.rope_off)
         self._built = True
         return True
 

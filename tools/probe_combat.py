@@ -1031,6 +1031,34 @@ def _test_topo_backfill(ck: Check) -> None:
        "人在绳上 → 先脱绳，不横走（左右键在绳上无效）",
        (len(rope_calls), walked_e))
 
+    # 7f) 按 Down 一动不动 = 已经踩实 → 关掉绳判定，别再把按键占死（2026-12-10）
+    #     这是 15:45 那轮的死锁：人站在 P1 地面、bias 还没标定（0），脚底被少算
+    #     51px，snap 收到的 174 刚好落进 L8 绳身区间（174 < 199-24=175）→ 一直
+    #     判绳 → 每帧按 Down 却不动 → 平台吸附/标定全被堵死。
+    fsm4f, _b4f, _d4f, _p4f = _mk_fsm(topo=tg, patrol={"mode": "hold"})
+    fsm4f.state = BotState.PATROLLING
+    fsm4f.anchor = {"x": 622.0, "y": -754.0, "pid": 22}
+    rope_off_calls, walked_f = [], []
+    fsm4f.rope_off = lambda sec=0.0: rope_off_calls.append(sec)
+    fsm4f.motion.slide_down_rope = lambda *a, **kw: False   # 按 Down 不动
+    fsm4f.motion.walk_to_x = lambda *a, **kw: walked_f.append(a) or True
+    fsm4f._t_hold(ws_rope)
+    ck(len(rope_off_calls) == 1 and not walked_f,
+       "按 Down 不动（人已落地）→ 关掉绳判定让平台吸附接手，不横走",
+       (rope_off_calls, walked_f))
+
+    # 7g) 真在绳上滑下来了 → 不许动 rope_off，否则下一帧又判回绳上白折腾
+    fsm4g, _b4g, _d4g, _p4g = _mk_fsm(topo=tg, patrol={"mode": "hold"})
+    fsm4g.state = BotState.PATROLLING
+    fsm4g.anchor = {"x": 622.0, "y": -754.0, "pid": 22}
+    rope_off_g = []
+    fsm4g.rope_off = lambda sec=0.0: rope_off_g.append(sec)
+    fsm4g.motion.slide_down_rope = lambda *a, **kw: True    # 真下滑了
+    fsm4g.motion.walk_to_x = lambda *a, **kw: True
+    fsm4g._t_hold(ws_rope)
+    ck(not rope_off_g, "真在绳上滑下来了 → 不关绳判定（否则刚下滑又判回绳上）",
+       rope_off_g)
+
     fsm5, _b5, _d5, _p5 = _mk_fsm(topo=None, patrol={"mode": "hold"})
     fsm5.state = BotState.PATROLLING
     fsm5.anchor = {"x": 0.0, "y": 100.0, "pid": top.id}
