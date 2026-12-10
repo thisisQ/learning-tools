@@ -77,14 +77,70 @@ class TrackedMob:
     pos_alpha: float = 0.75
     vel_decay: float = 3.0
     vel_floor: float = 0.2
+    # ---- 锚点浮点真值（2026-12-10） ----
+    # `anchor` 是 Tuple[int,int]，直接 `int(ax + dx)` 会在每帧外推零点几像素时
+    # 被反复截断归零（用户点出的坑）。真正参与外推的是这里，`anchor` 只做对外接口。
+    anchor_f: Optional[Tuple[float, float]] = None
+    # ---- 基准态（最后一次真实观测时刻的状态，2026-12-10） ----
+    # 外推如果就地累加，同一时刻会因为「走了几步到达」而算出不同结果（不幂等），
+    # 于是 `step()` 拿外推到 now 的位置去关联 300ms 前的 detections 必然放大误差
+    # （用户点出的坑 2）。改成：位置一律由「基准态 + 一次解析位移」算出，
+    # 于是 extrapolate_to(任意 ts) 幂等，关联前投影回 dr.ts 就天然对齐。
+    _base_cx: Optional[float] = None
+    _base_cy: Optional[float] = None
+    _base_anchor: Optional[Tuple[float, float]] = None
+    _base_ts: Optional[float] = None
 
     # ---------------- 03 §5.1 物理预测外推 ----------------
+    def _snap_base(self) -> None:
+        """把当前状态记为「基准态」= 本帧真实观测的时刻与位置。"""
+        self._base_cx = float(self.cx)
+        self._base_cy = float(self.cy)
+        self._base_anchor = self.anchor_f
+        self._base_ts = float(self.last_update_ts)
+
+    def extrapolate_to(self, ts: float) -> None:
+        """把显示/判定坐标投影到 `ts` 时刻（**幂等**：永远从基准态一次算出）。
+
+        为什么不用 `predict()` 就地累加：`step()` 的 `ts` 是检测提交时刻（dr.ts），
+        比当前 `now` 早一个检测周期（300ms 上下）。就地累加后拿「外推到 now 的
+        位置」去和 dr.ts 的检测关联，等于把 300ms 的位移算进残差里，`assoc_dist`
+        一擦线就断联重起号；反过来先回退再推又会让衰减走过不同路径，位置抖动。
+        从基准态一次算，谁调、调几次、什么顺序调，结果都一样。
+
+        单位沿用 03 §5.1：vx/vy 是 px/帧（60fps 归一口径）。
+        """
+        if self._base_cx is None or self._base_ts is None:
+            self._snap_base()
+        dt = float(ts) - float(self._base_ts)          # type: ignore[arg-type]
+        if dt < 0.0:
+            dt = 0.0
+        decay = max(self.vel_floor, 1.0 - dt * self.vel_decay)
+        dx = self.vx * dt * 60.0 * decay
+        dy = self.vy * dt * 60.0 * decay
+        self.cx = float(self._base_cx) + dx            # type: ignore[arg-type]
+        self.cy = float(self._base_cy) + dy            # type: ignore[arg-type]
+        self.bbox = (int(self.cx - self.w / 2), int(self.cy - self.h / 2),
+                     int(self.w), int(self.h))
+        if self._base_anchor is not None:
+            # 锚点跟中心吃同一个位移量，且全程 float —— 每帧只推零点几像素也不会被截断
+            self.anchor_f = (self._base_anchor[0] + dx, self._base_anchor[1] + dy)
+            self.anchor = (int(round(self.anchor_f[0])), int(round(self.anchor_f[1])))
+        self.time_since_update_sec = max(0.0, float(ts) - float(self.last_update_ts))
+        self.last_track_ts = float(ts)
+
     def predict(self, dt_sec: float, now: Optional[float] = None) -> None:
+        """就地累加外推。**线上已不再使用**（`step()` 改走 `extrapolate_to`），
+        保留是因为离线回放/自测脚本直接调它。"""
         if dt_sec <= 0:
             return
         decay = max(self.vel_floor, 1.0 - dt_sec * self.vel_decay)
         self.cx += self.vx * dt_sec * 60.0 * decay
         self.cy += self.vy * dt_sec * 60.0 * decay
+        if self.anchor_f is not None:
+            self.anchor_f = (self.anchor_f[0] + self.vx * dt_sec * 60.0 * decay,
+                             self.anchor_f[1] + self.vy * dt_sec * 60.0 * decay)
+            self.anchor = (int(round(self.anchor_f[0])), int(round(self.anchor_f[1])))
         self.bbox = (int(self.cx - self.w / 2), int(self.cy - self.h / 2),
                      int(self.w), int(self.h))
         self.time_since_update_sec += dt_sec
@@ -99,9 +155,17 @@ class TrackedMob:
         new_cx = det.cx
         new_cy = det.cy
 
+        # 先把当前位置投影到「本次观测时刻」，保证平滑的两端同刻。
+        # 线上这个位置可能已经被 `extrapolate()` 推到 now（比 current_ts 晚），
+        # 不投影就把 300ms 的外推量混进 `inst_vx`，速度会被算高、下一拍外推更冲。
+        self.extrapolate_to(current_ts)
+
         dt = max(0.005, current_ts - self.last_update_ts)
-        inst_vx = (new_cx - self.cx) / (dt * 60.0)
-        inst_vy = (new_cy - self.cy) / (dt * 60.0)
+        # 速度吃「上次观测 → 本次观测」的真实位移，不含外推（基准态才是真观测）
+        from_cx = self._base_cx if self._base_cx is not None else self.cx
+        from_cy = self._base_cy if self._base_cy is not None else self.cy
+        inst_vx = (new_cx - from_cx) / (dt * 60.0)
+        inst_vy = (new_cy - from_cy) / (dt * 60.0)
 
         self.vx = (1.0 - self.ema_alpha) * self.vx + self.ema_alpha * inst_vx
         self.vy = (1.0 - self.ema_alpha) * self.vy + self.ema_alpha * inst_vy
@@ -115,6 +179,9 @@ class TrackedMob:
         self.score = det.score
         self.corr = det.corr
         self.anchor = det.anchor
+        # (0,0) 是「没有锚点」的哨兵，不能当成真坐标参与外推
+        self.anchor_f = ((float(det.anchor[0]), float(det.anchor[1]))
+                         if tuple(det.anchor) != (0, 0) else None)
         self.block = det.block
         self.mob_id = det.mob_id
         self.name = det.name
@@ -123,6 +190,7 @@ class TrackedMob:
         self.last_update_ts = current_ts
         self.last_track_ts = current_ts
         self.consecutive_full_scan_misses = 0
+        self._snap_base()          # 本次观测成为新的基准态
 
     def is_fresh_for_attack(self, now: Optional[float] = None) -> bool:
         """03 §6：只看「真实模板命中」的时间，不看外推。"""
@@ -231,29 +299,45 @@ class MobTracker:
         self.tracks: List[TrackedMob] = []
         self._next_id = 1
         self._last_ts: Optional[float] = None
+        self._last_predict: Optional[float] = None   # 上次投影到的时刻（extrapolate 用）
         self._locked_id: Optional[int] = None
         self._locked_until = 0.0
         self.stats: Dict[str, float] = {}
 
     # ---------------- 主循环 ----------------
     def step(self, detections: Sequence[Detection], ts: Optional[float] = None,
-             full_scan: bool = True, shift: Tuple[float, float] = (0.0, 0.0)
+             full_scan: bool = True, shift: Tuple[float, float] = (0.0, 0.0),
+             out_ts: Optional[float] = None
              ) -> List[TrackedMob]:
+        """喂一批**在 `ts` 时刻**产生的检测。
+
+        `out_ts`（2026-12-10 新增）：这批检测到手时已经是 `out_ts` 了（检测耗时
+        300ms 上下），返回的轨迹需要投影到 `out_ts` 才配得上 HUD 正在画的**最新帧**。
+        不传就停在 `ts`（离线回放/自测的旧行为）。
+        """
         now = time.perf_counter() if ts is None else float(ts)
         dt = 0.0 if self._last_ts is None else max(0.0, now - self._last_ts)
         self._last_ts = now
         # 回收阈值每帧重算（检测耗时浮动时固定值会过时）
         self._buf = self._calc_buffer(dt)
+        self._last_predict = now
 
-        # 1) 预测：所有人都往前推一步（包含相机位移）
+        # 1) 投影到「检测时刻」。注意是**从基准态一次算**（extrapolate_to），
+        #    不是拿上一帧外推到 now 的位置就地累加 —— 那样关联残差里会多出
+        #    一个检测周期的位移（用户 2026-12-10 点出的坑 2）。
         for t in self.tracks:
             t.attack_observation_hard_timeout_sec = self.max_age
-            t.predict(dt, now)
+            t.extrapolate_to(now)
+            # 相机位移补偿：写进基准态，否则下一次 extrapolate_to 会把它抹掉。
+            # **engine 目前不传**（12px 量化的 wpos 算位移噪声太大），
+            # 先用 [怪] 的断联计数看清真实断联率再决定（用户 2026-12-10 拍板）。
             if shift != (0.0, 0.0):
-                t.cx += shift[0]
-                t.cy += shift[1]
-                t.bbox = (int(t.cx - t.w / 2), int(t.cy - t.h / 2),
-                          int(t.w), int(t.h))
+                t._base_cx = (t._base_cx or t.cx) + shift[0]
+                t._base_cy = (t._base_cy or t.cy) + shift[1]
+                if t._base_anchor is not None:
+                    t._base_anchor = (t._base_anchor[0] + shift[0],
+                                      t._base_anchor[1] + shift[1])
+                t.extrapolate_to(now)
 
         # 2) 关联：同类 + (中心距 < 门限 或 IoU > 门限)，贪心取最近
         pairs: List[Tuple[float, float, int, int]] = []
@@ -310,12 +394,36 @@ class MobTracker:
                 t.track_id == self._locked_id for t in self.tracks):
             self._locked_id = None
 
+        # 5) 关联完再把显示/判定坐标推到「当前时刻」。
+        #    HUD 画的是最新帧，框停在 dr.ts 就会拖在怪后面 300ms（用户实测「框跟不上」）。
+        out_lag = 0.0
+        if out_ts is not None and float(out_ts) > now:
+            out_ts = float(out_ts)
+            out_lag = out_ts - now
+            for t in self.tracks:
+                t.extrapolate_to(out_ts)
+
         self.stats = {
             "det": len(detections), "tracks": len(self.tracks),
             "matched": matched, "born": len(born_ids), "dropped": dropped,
-            "dt": dt, "buffer": self._buf,
+            "dt": dt, "buffer": self._buf, "out_lag": out_lag,
         }
         return self.tracks
+
+    def extrapolate(self, now: Optional[float] = None) -> None:
+        """**没有新检测的帧**也要把轨迹推到当前时刻（2026-12-10）。
+
+        检测 3Hz、画面 15fps，中间 4 帧如果不动，框就是一格一格跳，视觉上
+        「跟不上怪」。这里只做投影（不关联、不动 `last_update_ts`），所以
+        `obs_age` / `attack_max_age` 完全不受影响 —— 只是让画出来的位置
+        和判定用的 anchor 都是此刻的。
+        """
+        ts = time.perf_counter() if now is None else float(now)
+        if self._last_predict is not None and ts <= self._last_predict:
+            return
+        self._last_predict = ts
+        for t in self.tracks:
+            t.extrapolate_to(ts)
 
     def _calc_buffer(self, dt: float) -> float:
         """本帧的轨迹回收阈值（秒）。
@@ -349,6 +457,10 @@ class MobTracker:
             ema_alpha=self.ema_alpha, pos_alpha=self.pos_alpha,
             vel_decay=self.vel_decay, vel_floor=self.vel_floor,
         )
+        # 刚建号的轨迹：基准态 = 这一拍检测本身（速度 0，外推不会把它推开）
+        if tuple(det.anchor) != (0, 0):
+            t.anchor_f = (float(det.anchor[0]), float(det.anchor[1]))
+        t._snap_base()
         self._next_id += 1
         return t
 
@@ -360,7 +472,14 @@ class MobTracker:
                  ) -> MonsterTarget:
         cur = time.perf_counter() if now is None else float(now)
         px, py = (player_pos if player_pos else (t.cx, t.cy))
-        ax, ay = t.anchor if t.anchor != (0, 0) else (t.cx, t.cy)
+        # 判定一律吃 float 锚点（外推后带亚像素），否则每帧取整会把 <0.5px 的
+        # 位移全丢掉，框看着在动、距离和盒内外却纹丝不动（用户 2026-12-10 点出）。
+        if t.anchor_f is not None:
+            ax, ay = t.anchor_f
+        elif t.anchor != (0, 0):
+            ax, ay = float(t.anchor[0]), float(t.anchor[1])
+        else:
+            ax, ay = t.cx, t.cy
         dist = ((ax - px) ** 2 + (ay - py) ** 2) ** 0.5
         in_range = True
         needs_turn = False
@@ -378,7 +497,7 @@ class MobTracker:
             track_id=t.track_id, last_update_ts=t.last_update_ts,
             consecutive_full_scan_misses=t.consecutive_full_scan_misses,
             is_fresh_for_attack=t.is_fresh_for_attack(cur),
-            mob_id=t.mob_id, anchor=t.anchor, hits=t.hits,
+            mob_id=t.mob_id, anchor=(int(round(ax)), int(round(ay))), hits=t.hits,
         )
 
     # ---------------- 03 §7 索敌 + 保持 ----------------

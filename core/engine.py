@@ -334,6 +334,41 @@ class VisionEngine:
         except Exception:
             return 0.0
 
+    def _mob_stat(self, dr, now: float) -> None:
+        """`[怪]` 节流统计（2s 一条）。
+
+        原来只有「换图首条」那行（`_mob_logged` 一次性），平时命中几只、检测
+        延迟多少、轨迹被回收多少**全都没有记录** —— 用户问「是不是识别不到怪」时
+        只能靠推理（2026-12-10）。这里补上连续观测量：
+          · 命中/批   检测到的怪数（掉到 0 就是真漏检）
+          · 延迟      从抓帧到结果到手的时间（框滞后的主因）
+          · 回收      轨迹被回收次数（断联重起号的量）
+          · 新号      新建轨迹数（正常进屏也会有，和回收一起看）
+        """
+        st = getattr(self, "_mob_acc", None)
+        if st is None:
+            st = self._mob_acc = {"hit": 0, "n": 0, "drop": 0, "born": 0, "lat": []}
+            self._mob_stat_t = now
+        st["hit"] += len(getattr(dr, "detections", ()) or ())
+        st["n"] += 1
+        try:
+            st["lat"].append((now - float(dr.ts)) * 1000.0)
+        except Exception:
+            pass
+        tr = self.tracker.stats or {}
+        st["drop"] += int(tr.get("dropped") or 0)
+        st["born"] += int(tr.get("born") or 0)
+        t0 = getattr(self, "_mob_stat_t", now)
+        if now - t0 < 2.0:
+            return
+        self._mob_stat_t = now
+        lat = sorted(st["lat"])
+        med = lat[len(lat) // 2] if lat else 0.0
+        self.log("[怪] 2s %d批 命中%.1f/批 池%d 延迟中位%.0fms(最大%.0f) 回收%d 新号%d"
+                 % (st["n"], st["hit"] / max(1, st["n"]), len(self.tracker.tracks),
+                    med, (lat[-1] if lat else 0.0), st["drop"], st["born"]))
+        self._mob_acc = None
+
     def can_hit(self) -> bool:
         """走位中断闸门：只读最近一帧的结果，不重算锁敌。
 
@@ -465,8 +500,11 @@ class VisionEngine:
                     self.worker.submit(frame, t, mob_ids=ids)
                     dr = self.worker.poll()
                     if dr is not None and not dr.error:
+                        # out_ts=t：这批检测是 dr.ts 时刻的，到手时已经过了 300ms，
+                        # 返回的轨迹必须投影到「此刻」才配得上 HUD 正在画的最新帧
+                        # （否则框永远拖在怪后面，用户 2026-12-10 实测）。
                         self.tracker.step(dr.detections, ts=dr.ts,
-                                          full_scan=(ids is None))
+                                          full_scan=(ids is None), out_ts=t)
                         if not self._mob_logged and dr.detections:
                             self._mob_logged = True
                             n_have = len((ids or ()) & {tp.mob_id for tp in self.matcher.templates})
@@ -475,6 +513,12 @@ class VisionEngine:
                                         ("（有模板 %d）" % n_have) if ids else "（无怪种数据，扫全库）",
                                         len(dr.detections),
                                         "%.0fms" % dr.total_ms))
+                        self._mob_stat(dr, t)
+                    else:
+                        # 没有新检测的帧也要把框推到此刻：检测 3Hz、画面 15fps，
+                        # 中间那 4 帧不动就是一格一格跳（视觉上「跟不上」）。
+                        # 只投影不关联，不动 last_update_ts，observation 门控不受影响。
+                        self.tracker.extrapolate(t)
             except Exception as e:
                 self.log("[视] 怪物检测异常: %s" % e)
 
