@@ -81,6 +81,14 @@ class ClientGeometry:
 
     def _find(self) -> Optional[int]:
         h = user32.FindWindowW(None, self.title)
+        if not h and self.title:
+            # 标题精确匹配不上就退化成模糊匹配：客户端换名（北斗 → 冒险岛怀旧服）
+            # 时配置里只写「冒险岛」也能找到，不用改代码。
+            try:
+                from .window import find_by_keyword
+                h = find_by_keyword(self.title) or 0
+            except Exception:
+                h = 0
         self._hwnd = h or None
         return self._hwnd
 

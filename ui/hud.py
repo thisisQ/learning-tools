@@ -2463,10 +2463,11 @@ class HudWindow(QMainWindow):
         """
         if not self.hw:
             from core.window import find_by_keyword
-            hw = find_by_keyword((self.cfg.get("window") or {}).get("title_keyword", "北斗"))
+            kw = (self.cfg.get("window") or {}).get("title_keyword", "冒险岛")
+            hw = find_by_keyword(kw)
             if not hw:
-                self.on_log("[启] 找不到游戏窗口（标题含「北斗」），"
-                            "先把游戏开起来再点「启动」")
+                self.on_log("[启] 找不到游戏窗口（标题含「%s」），"
+                            "先把游戏开起来再点「启动」" % kw)
                 return
             self.hw = hw
             self.on_log("[启] 找到游戏窗口 %d" % hw)
@@ -2995,9 +2996,10 @@ def main(argv) -> int:
     print("[启] 地图字库 %d 张，OCR %s（%.2fs）"
           % (resolver.known_maps(), "就绪" if ok else "不可用", time.perf_counter() - t0))
 
-    hw = find_by_keyword((cfg.get("window") or {}).get("title_keyword", "冒险岛"))
+    kw = (cfg.get("window") or {}).get("title_keyword", "冒险岛")
+    hw = find_by_keyword(kw)
     if not hw:
-        print("找不到游戏窗口（标题含「冒险岛」）。先把游戏开起来再运行本程序。")
+        print("找不到游戏窗口（标题含「%s」）。先把游戏开起来再运行本程序。" % kw)
 
     app = QApplication(sys.argv[:1])
     win = HudWindow(cfg, hw or 0, mapid, resolver=resolver, win_title=title)
