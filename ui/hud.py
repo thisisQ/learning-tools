@@ -1524,6 +1524,14 @@ class AutoActionPanel(QWidget):
         return out
 
 
+def _miss_text(tag: str, frames: int, miss: int, why: dict) -> str:
+    """一行丢失统计的正文（写文件和发日志共用，保证两边数字一致）。"""
+    dist = " ".join("%s:%d" % (k, v) for k, v in
+                    sorted(why.items(), key=lambda kv: -kv[1]))
+    return "%s 帧 %d 丢 %d (%.1f%%) 原因 {%s}" % (
+        tag, frames, miss, 100.0 * miss / max(1, frames), dist or "无")
+
+
 def _dump_miss(path: str, tag: str, frames: int, miss: int, why: dict) -> None:
     """同步追加一行人物丢失统计。
 
@@ -1533,12 +1541,9 @@ def _dump_miss(path: str, tag: str, frames: int, miss: int, why: dict) -> None:
     直接写文件，点停止、关窗口、强杀都不会丢。
     """
     try:
-        dist = " ".join("%s:%d" % (k, v) for k, v in
-                        sorted(why.items(), key=lambda kv: -kv[1]))
         with open(path, "a", encoding="utf-8") as f:
-            f.write("%s %s 帧 %d 丢 %d (%.1f%%) 原因 {%s}\n"
-                    % (time.strftime("%H:%M:%S"), tag, frames, miss,
-                       100.0 * miss / max(1, frames), dist or "无"))
+            f.write("%s %s\n" % (time.strftime("%H:%M:%S"),
+                                 _miss_text(tag, frames, miss, why)))
     except Exception:
         pass
 
@@ -1667,6 +1672,9 @@ class VisionWorker(QThread):
                 f.write("%s === 启动 ===\n" % time.strftime("%H:%M:%S"))
         except Exception:
             pass
+        # 路径也打到日志：文件没出现时能立刻看出写去了哪（2026-12-10 查过一轮
+        # 「代码跑了但文件没有」，单靠猜没法定位）
+        self._log("[人] 统计落盘 → %s" % miss_path)
 
         while not self._stop:
             frame = cap.grab()
@@ -1707,10 +1715,13 @@ class VisionWorker(QThread):
                 miss_run = 0
 
             # 每 10 秒落一次快照，不管丢没丢都写：否则「零丢失」和
-            # 「视觉线程根本没跑」在文件里长得一样。
+            # 「视觉线程根本没跑」在文件里长得一样。文件和 run.log 双写，
+            # 任一路径失效还有另一条能读到。
             if t - t_report >= 10.0:
                 t_report = t
                 _dump_miss(miss_path, "快照", frame_total, miss_total, miss_why)
+                self._log("[人] " + _miss_text("快照", frame_total,
+                                               miss_total, miss_why))
 
             mmres = None
             wpos = None
@@ -1790,6 +1801,8 @@ class VisionWorker(QThread):
 
         if frame_total:
             _dump_miss(miss_path, "总账", frame_total, miss_total, miss_why)
+            self._log("[人] " + _miss_text("总账", frame_total,
+                                           miss_total, miss_why))
 
         resolver.close()
         try:
