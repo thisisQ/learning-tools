@@ -1238,6 +1238,29 @@ def _test_walk_speed(ck: Check) -> None:
     ck(all(r[3] is None for r in recs2),
        "diag_grab=False → 根本不出起跳线（不横扫）", recs2)
 
+    # ---- grab_lead 期间人自己上绳了 → 不许再按跳（挂绳按跳 = 跳离绳索）
+    d4 = FakeDriver()
+    m4 = MotionController(d4, cfg)
+    m4.c_climb["grab_lead"] = 0.2       # 只验逻辑，不真等 0.5s（门槛 0.15 以上）
+    m4.c_climb["confirm_sec"] = 0.0
+    ys = [400.0, 380.0]                 # 按上前 400 → 等完 380（已经在往上爬）
+    jumps = []
+    m4._tap_key = lambda k, h: jumps.append(k)
+    ok4 = m4._grab_ladder(lambda: (ys.pop(0) if ys else 380.0), 400.0, None)
+    ck(ok4 is True and not jumps,
+       "按↑期间已经自己上绳 → 不按跳（挂绳按跳会把人物跳离绳索）", (ok4, list(jumps)))
+
+    # ---- 同一路径，y 没动 → 正常按跳
+    d5 = FakeDriver()
+    m5 = MotionController(d5, cfg)
+    m5.c_climb["grab_lead"] = 0.2
+    m5.c_climb["confirm_sec"] = 0.0
+    jumps5 = []
+    m5._tap_key = lambda k, h: jumps5.append(k)
+    m5._grab_ladder(lambda: 400.0, 400.0, None)
+    ck(len(jumps5) == 1,
+       "按↑期间 y 不动（梯底悬空）→ 照常按跳", list(jumps5))
+
 
 def _test_replan(ck: Check) -> None:
     """运行中改计划（文档外补丁，用户 2026-12-02：换模式不用重启程序）。"""
