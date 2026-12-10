@@ -193,6 +193,21 @@ class VisionEngine:
                              % (len(ov), sorted(ov), len(life or ())))
                 else:
                     self.map_mobs = life
+                # 素材缺口的可见化（用户 2026-12-10）：地图库 life 去重 163 只怪，
+                # 逐帧素材只有 120 只 —— 58 张图至少有一种怪没有模板。那种怪扫不到
+                # 不会有任何报错，现象和「扫描集配错」一模一样：画面上一个框都没有。
+                # 必须放在 switch_map 里，不能放 _loop：_loop 里的统计卡在
+                # `if not self._mob_logged and dr.detections:` 内部，只有缺素材怪的图
+                # 永远命中 0，提示永远不出来。
+                try:
+                    have = ({tp.mob_id for tp in self.matcher.templates}
+                            if self.matcher is not None else set())
+                    missing = sorted(set(self.map_mobs or ()) - have)
+                    if missing:
+                        self.log("[怪] 本图 %d 种中有 %d 种无素材 %s，会漏检"
+                                 % (len(self.map_mobs), len(missing), missing))
+                except Exception as e:
+                    self.log("[怪] 素材缺口检查失败（%s）" % e)
                 if self.mm is not None:
                     self.mm.reset()
                 # 03 §8.2：切图前提交、切图后才有结果的检测批次必须丢；
