@@ -1597,7 +1597,27 @@ class VisionWorker(QThread):
         tracker = MobTracker(cfg)
         mm = MinimapTracker(cfg)
         resolver = self.resolver or MapResolver(cfg, log=self._log)
-        self._log("[启] 人物 %s" % self.mv.info())
+        # 人物丢失统计（纯观测）。路径从 __file__ 直接推，不经过 core.config：
+        # 2026-12-10 实跑出现「[启] 人物 打了、统计行没打、文件也没生成」，
+        # 先排除路径来源与 import 这一层。成败都并进下面那一行，只出现半句
+        # 就说明跑的不是这份源码。
+        _miss_dir = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "logs")
+        miss_path = os.path.join(_miss_dir, "human_miss.log")
+        miss_run = 0        # 连续未找到帧数
+        miss_total = 0      # 未找到总帧数
+        frame_total = 0     # 出图总帧数，丢失率的分母
+        miss_why: dict = {}  # 拒检原因（含 zone 标志）→ 帧数
+        t_report = time.perf_counter()
+        try:
+            os.makedirs(_miss_dir, exist_ok=True)
+            with open(miss_path, "a", encoding="utf-8") as f:
+                f.write("%s === 启动 ===\n" % time.strftime("%H:%M:%S"))
+            _miss_state = "ok"
+        except Exception as _e:
+            _miss_state = "失败(%s)" % _e
+        self._log("[启] 人物 %s | 丢失统计 %s → %s"
+                  % (self.mv.info(), _miss_state, miss_path))
 
         md = None
         wc = None
@@ -1659,22 +1679,6 @@ class VisionWorker(QThread):
         t_fps = time.perf_counter()
         last_emit = 0.0
         t_start = time.perf_counter()
-        # 人物丢失统计（纯观测，不改 core/mainview.py 的判据）
-        miss_run = 0        # 连续未找到帧数
-        miss_total = 0      # 未找到总帧数
-        frame_total = 0     # 出图总帧数，丢失率的分母
-        miss_why: dict = {}  # 拒检原因（含 zone 标志）→ 帧数
-        from core.config import LOGS
-        miss_path = os.path.join(LOGS, "human_miss.log")
-        t_report = time.perf_counter()
-        try:
-            with open(miss_path, "a", encoding="utf-8") as f:
-                f.write("%s === 启动 ===\n" % time.strftime("%H:%M:%S"))
-        except Exception:
-            pass
-        # 路径也打到日志：文件没出现时能立刻看出写去了哪（2026-12-10 查过一轮
-        # 「代码跑了但文件没有」，单靠猜没法定位）
-        self._log("[人] 统计落盘 → %s" % miss_path)
 
         while not self._stop:
             frame = cap.grab()
