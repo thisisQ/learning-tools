@@ -110,6 +110,16 @@ class FootBiasCalibrator:
         self.adopted = round(float(med), 1)
         return self.adopted
 
+    def reseed(self, value: float) -> None:
+        """整段偏移被外部纠正（兜底候选中了）：旧样本全部作废。
+
+        为什么必须清：旧样本是在**错的基准**下收的（比如按 bias=8 探针却吸附到了
+        50.8 那一层），留着会把中位数拉回错误值，而且 MAD 直接超门槛永久拒收。
+        """
+        self.samples.clear()
+        self.adopted = round(float(value), 1)
+        self.rejects = 0
+
     def report(self, ratio: float = 0.0) -> str:
         if not self.samples:
             return "样本 0"
@@ -245,7 +255,9 @@ class WorldCoord:
     def reset(self) -> None:
         """换图必须调：清可信度缓存与运动模型。
 
-        自标定的样本**保留** —— 偏移是世界像素、与地图无关，攒得越多越准。
+        自标定的样本**保留**：同一张图内错过的样本仍然有效。但注意偏移量
+        **不是世界常量**（同客户端实测 8 / 50.8 / 109），换图后若吸附不上，
+        由 solve() 的候选兜底重算并 reseed，不需要在这里清。
         """
         self._verified = None
         self._verify_score = 1.0
@@ -295,24 +307,45 @@ class WorldCoord:
                                  y_tol=self.stand_tol,
                                  ladder_tol=self.ladder_tol,
                                  ladder_prefer=self.ladder_prefer)
-            # ---- 偏移失配兜底（文档外补丁，2026-12-02）----
-            # `dot_offset_world` 是按某一张图标出来的常数，换图/换缩放后可能偏到
-            # y_tol 之外（本机实测：三叉路 56、射手训练场 8，差 48 刚好越过 40）。
-            # 一旦偏出去就是死锁：吸附永远失败 → 标定永远收不到样本 → bias 永远
-            # 改不回来。实机表现是日志刷「[定点] 解不出当前平台」，层判定关闭、
-            # 永远不换层、永远不爬绳。
-            # 兜底：按「黄点≈脚底」再试一次，成功就把 bias 归零重新标定。
-            if not sr.snapped and abs(bias) >= 1.0:
-                alt = self.graph.snap(x, raw_y, bias=0.0, climbing=climbing,
-                                      y_tol=self.stand_tol,
-                                      ladder_tol=self.ladder_tol,
-                                      ladder_prefer=self.ladder_prefer)
-                if alt.snapped:
+            # ---- 偏移失配兜底（文档外补丁，2026-12-02；2026-12-10 重写）----
+            # `dot_offset_world` 是按单张图标出来的常数。同一客户端实测差得很远：
+            # 射手训练场Ⅰ **8** / 遗迹之墓4 **50.8** / 三叉路 **109** —— 它不是世界常量，
+            # 按一张图标的数换图必翻车（差 42.8 刚好越过 stand_tol=40）。
+            # 一旦偏出去就是死锁：吸附失败 → 标定收不到样本 → bias 永远改不回来，
+            # 实机表现是日志刷「[定点] 解不出当前平台」，层判定关闭、永远不换层。
+            # 兜底：按「人站在这个平台上」反推候选（平台面 - 黄点 = 候选偏移），
+            # 只取 x 覆盖当前站位、且离 raw_y 不超过 160 的平台，最近的优先。
+            # standard 里还给 0.0 留一个位置（黄点就画在脚底的情况）。
+            if not sr.snapped and climbing is not True:
+                cands = [(0.0, "按0")]
+                for p in sorted(self.graph.platforms,
+                                key=lambda q: abs(q.y - raw_y)):
+                    if abs(p.y - raw_y) > 160 or not p.covers(x, 16):
+                        continue
+                    cand = round(p.y - raw_y, 1)
+                    # 黄点画在角色身上，偏移有物理上限（≈角色身高）。
+                    # 超出这个范围只可能是「人在空中/正在坠落」时脚底根本不贴
+                    # 平台面，这种候选不能采纳 —— 否则会把人按到随便哪一层去。
+                    if not (0.0 <= cand <= 130.0):
+                        continue
+                    cands.append((cand, "平台%d" % p.id))
+                for cand, how in cands:
+                    if abs(cand - bias) < 1.0:
+                        continue        # 跟当前估计一样就不重复试
+                    alt = self.graph.snap(x, raw_y + cand, bias=cand,
+                                          climbing=climbing,
+                                          y_tol=self.stand_tol,
+                                          ladder_tol=self.ladder_tol,
+                                          ladder_prefer=self.ladder_prefer)
+                    if not alt.snapped:
+                        continue
                     if self.log is not None:
-                        self.log("[吸附] 黄点偏移 %.0f 与当前图不符，本次按 0 起算"
-                                 % bias)
-                    self.bias_world = 0.0
+                        self.log("[吸附] 偏移 %.0f→%.0f（%s），本图按它起算"
+                                 % (bias, cand, how))
+                    self.bias_world = cand
+                    self.calibrator.reseed(cand)   # 旧样本是错基准收的，作废
                     sr = alt
+                    break
             if sr.snapped:
                 snap_mode, snap_dy, pid, y = sr.mode, sr.dy, sr.platform_id, sr.y
                 if sr.mode == "ladder":
