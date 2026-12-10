@@ -48,6 +48,11 @@ FACE_MIN_MARGIN = 0.025
 FACE_IMM_SCORE = 0.75
 FACE_IMM_MARGIN = 0.10
 FACE_CONFIRM = 2
+# 通吃（毒）模板拦截（2026-12-10 文档外补丁，见 FacingEngine.arbitrate）
+# 一侧接近满分、另一侧却很低 —— 真实的方向模板做不到这点（满分＝这块像素就在画面里，
+# 与朝向无关）。典型是裁成了一颗左右对称的正脸：朝左朝右都 1.000。
+FACE_TRAP_SCORE = 0.995
+FACE_TRAP_LOW = 0.60
 
 
 # --------------------------------------------------------------------------- 数据模型
@@ -149,8 +154,33 @@ def imread_any(path: str) -> Optional[np.ndarray]:
     return cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
 
 
-def read_arrow_keys() -> Optional[str]:
-    """02 §4.3：直接读键盘控制器状态。左右同时按下或无按键返回 None。"""
+def foreground_ok(hwnd: Optional[int]) -> bool:
+    """方向键采信的前台校验：`hwnd` 为空 → 不校验（True）；否则要求它是前台窗口，
+    或前台是它的根窗口（客户区常是子窗口，直接比子窗口必然 False）。
+    查不到前台（无桌面会话）也不拦 —— 宁可退化成旧行为，不要静默失效。"""
+    if not hwnd:
+        return True
+    try:
+        u = ctypes.windll.user32
+        fg = int(u.GetForegroundWindow() or 0)
+        root = int(u.GetAncestor(int(hwnd), 2) or 0)      # GA_ROOT=2
+    except Exception:
+        return True
+    return (not fg) or fg in (int(hwnd), root)
+
+
+def read_arrow_keys(hwnd: Optional[int] = None) -> Optional[str]:
+    """02 §4.3：直接读键盘控制器状态。左右同时按下或无按键返回 None。
+
+    `hwnd` 给了就做**前台校验**（抬头注释里承诺的 `key_focus_only`，原来没实现）：
+    用户在别处（浏览器、聊天窗）按左右键时，`GetAsyncKeyState` 一样返回按下，
+    于是朝向被带偏、还会立刻翻转。只认「游戏窗口或其根窗口在前台」时的按键。
+
+    `hwnd` 为空（离线自测、未绑定窗口）→ 不做校验，行为与旧版一致，
+    不能把无窗口的自测/探针拦死。
+    """
+    if not foreground_ok(hwnd):
+        return None
     try:
         u = ctypes.windll.user32
         left = bool(u.GetAsyncKeyState(0x25) & 0x8000)
@@ -392,6 +422,12 @@ class FacingEngine:
         self.key_bonus = float(c.get("key_bonus", 0.12))
         self.vx_min = float(c.get("vx_min", 12.0))    # px/s，低于它当静止
         self.roi_pad = float(c.get("roi_pad", 1.6))
+        # 通吃模板拦截（2026-12-10）：一侧 ≥trap_score 而另一侧 ≤trap_low 的票整票作废
+        self.trap_score = float(c.get("trap_score", FACE_TRAP_SCORE))
+        self.trap_low = float(c.get("trap_low", FACE_TRAP_LOW))
+        self.trap_hits = 0
+        self._trap_log_t = -1e9
+        self.warn_msgs: List[str] = []      # 待外部打印（检测器每帧 pop 走）
 
         self.current_facing = "right"
         self.confidence = 0.0
@@ -449,11 +485,22 @@ class FacingEngine:
             allt = left + right
             self.tpl_w = max(int(t.shape[1]) for t in allt)
             self.tpl_h = max(int(t.shape[0]) for t in allt)
+            # 左右尺寸不一致 → 分数不可比（CCOEFF 的分跟模板尺寸/内容强相关）。
+            # 旧的 facing_left_100 是 35x20、facing_right_100 是 34x24，差 4 行灰度，
+            # 这种模板哪怕内容对，分数也会天然偏低，后面所有门限都白调。
+            sz_l = {(int(t.shape[1]), int(t.shape[0])) for t in left}
+            sz_r = {(int(t.shape[1]), int(t.shape[0])) for t in right}
+            mixed = sz_l != sz_r
             # 02 §4.2 的模板是「面部/帽子/服饰」局部，不是整个人、也不是整屏
             if self.tpl_w > 160 or self.tpl_h > 200:
                 self.tpl_warn = "模板 %dx%d 偏大（应只框脸部/上半身）" % (self.tpl_w, self.tpl_h)
             elif self.tpl_w < 12 or self.tpl_h < 12:
                 self.tpl_warn = "模板 %dx%d 太小，特征不够" % (self.tpl_w, self.tpl_h)
+            if mixed:
+                tail = "左右模板尺寸不一致（左 %s / 右 %s），分数不可比" % (
+                    "/".join("%dx%d" % s for s in sorted(sz_l)),
+                    "/".join("%dx%d" % s for s in sorted(sz_r)))
+                self.tpl_warn = (self.tpl_warn + "；" + tail) if self.tpl_warn else tail
         elif left or right:
             self.tpl_warn = "只有单侧模板（左%d/右%d），视觉模态不启用" % (len(left), len(right))
 
@@ -505,7 +552,28 @@ class FacingEngine:
             self._pending_count = 0
             return self.current_facing, 1.0, False, False
 
+        # §4.2 通吃（毒）模板拦截 —— 必须在加 key_bonus **之前**用原始分判
+        # （0.90 + 0.12 会被抬成 1.02，凭空造出一个「满分」）。
+        trap = False
         if s_left is not None and s_right is not None:
+            sl_raw, sr_raw = float(s_left), float(s_right)
+            trap = (max(sl_raw, sr_raw) >= self.trap_score
+                    and min(sl_raw, sr_raw) <= self.trap_low)
+            if trap:
+                # 整票作废：不翻向、不投视觉票，自然落到下面的「按键 > 运动学 > 保持」
+                self.trap_hits += 1
+                self.confidence = min(self.confidence, 0.35)
+                # 清掉正在攒的翻转票：毒模板攒的 2 帧「确认」也是毒票，
+                # 留着会在视觉恢复后第一帧把朝向带歪。
+                self._pending_dir = None
+                self._pending_count = 0
+                if t - self._trap_log_t >= 5.0:
+                    self._trap_log_t = t
+                    self.warn_msgs.append(
+                        "[朝] 模板通吃 左%.2f/右%.2f，方向信息为零 → 视觉票作废"
+                        "（建议按固定几何重裁左右模板）" % (sl_raw, sr_raw))
+                    del self.warn_msgs[:-6]
+        if s_left is not None and s_right is not None and not trap:
             sl, sr = float(s_left), float(s_right)
             if key_dir == "left":
                 sl += self.key_bonus
@@ -556,6 +624,12 @@ class FacingEngine:
                 self.current_facing = cand
                 self.confidence = 0.5
         return self.current_facing, self.confidence, False, False
+
+    def pop_warnings(self) -> List[str]:
+        """取走待打印的告警（通吃模板等）。FacingEngine 本身没有日志通道，
+        由视觉线程每帧取一次，避免同一条告警刷屏。"""
+        out, self.warn_msgs = self.warn_msgs, []
+        return out
 
     # ---------------- 视觉模态
     def visual_scores(self, gray: np.ndarray,
@@ -615,7 +689,7 @@ class FacingEngine:
 class MainViewDetector:
     """02 主视口检测器：名字牌 → 坐标 → 朝向 → 攻击盒。"""
 
-    def __init__(self, cfg: dict, key_reader=None) -> None:
+    def __init__(self, cfg: dict, key_reader=None, hwnd: int = 0) -> None:
         mc = dict(cfg.get("mainview") or {})
         self.cfg = mc
         self.full_cfg = cfg            # 攻击盒要读 cfg["skills"]（跨节）
@@ -651,7 +725,16 @@ class MainViewDetector:
         self.w_color = float(cost.get("w_color", 0.35))
         self.w_center = float(cost.get("w_center", 0.15))
         self.cost_max = float(cost.get("max", 0.72))
-        self.key_reader = key_reader if key_reader is not None else read_arrow_keys
+        # §4.3 方向键只在游戏窗口前台时才采信（key_focus_only）。
+        # hwnd 为 0（探针/离线）或 key_focus_only 关掉时，退化成旧行为。
+        self.hwnd = int(hwnd or 0)
+        self.key_focus_only = bool(mc.get("key_focus_only", True))
+        if key_reader is not None:
+            self.key_reader = key_reader
+        elif self.key_focus_only:
+            self.key_reader = (lambda: read_arrow_keys(self.hwnd))
+        else:
+            self.key_reader = read_arrow_keys
         # 上一帧成功位置（名牌左上角）。只在粗搜失败出口用：紫光脉动那几帧真身
         # 在 0.45x 粗搜里掉到 0.27，候选池里根本没有真身（2026-12-10 实测）。
         self._last_ok: Optional[Tuple[int, int]] = None
@@ -1054,6 +1137,13 @@ class MainViewDetector:
         res.proc_time_ms = (time.perf_counter() - t0) * 1000
         self.last = res
         return res
+
+    def pop_warnings(self) -> List[str]:
+        """取走朝向/模板类告警（视觉线程每帧调一次并打日志）。"""
+        try:
+            return self.facing.pop_warnings()
+        except Exception:
+            return []
 
     def info(self) -> str:
         f = self.facing

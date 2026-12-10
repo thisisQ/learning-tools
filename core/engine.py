@@ -255,7 +255,7 @@ class VisionEngine:
 
         crop = (self.cfg.get("capture") or {}).get("crop")
         self.cap = ScreenCapture(self.hw, crop=tuple(crop) if crop else None)
-        self.mv = MainViewDetector(self.cfg)
+        self.mv = MainViewDetector(self.cfg, hwnd=self.hw)
         self.matcher = Matcher(self.cfg)
         self.worker = DetectWorker(self.matcher)
         self.tracker = MobTracker(self.cfg.get("mot", {}))
@@ -454,6 +454,10 @@ class VisionEngine:
             if getattr(self.mv, "last_reload", ""):
                 self.log("[模] " + self.mv.last_reload)
                 self.mv.last_reload = ""
+            # 朝向/模板告警（通吃模板等）：引擎是唯一往 run.log 写字的地方，
+            # FacingEngine 只负责攒、这里每帧取一次（内部 5s 限流）。
+            for _w in self.mv.pop_warnings():
+                self.log(_w)
 
             mmres = None
             wpos = None

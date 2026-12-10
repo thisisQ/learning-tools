@@ -1718,7 +1718,7 @@ class VisionWorker(QThread):
         cfg = self.cfg
         crop = (cfg.get("capture") or {}).get("crop")
         cap = ScreenCapture(self.hw, crop=tuple(crop) if crop else None)
-        self.mv = MainViewDetector(cfg)      # 挂到 self：模板页保存后要能 request_reload()
+        self.mv = MainViewDetector(cfg, hwnd=self.hw)   # 挂到 self：模板页保存后要能 request_reload()
         matcher = Matcher(cfg)
         worker = DetectWorker(matcher)
         tracker = MobTracker(cfg)
@@ -1803,6 +1803,8 @@ class VisionWorker(QThread):
             if getattr(self.mv, "last_reload", ""):
                 self._log("[模] " + self.mv.last_reload)
                 self.mv.last_reload = ""
+            for _w in self.mv.pop_warnings():
+                self._log(_w)
 
             mmres = None
             wpos = None

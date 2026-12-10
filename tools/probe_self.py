@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 import time
@@ -26,7 +27,7 @@ import numpy as np
 
 from core.config import LOGS, ROOT, load
 from core.mainview import (FacingEngine, MainViewDetector, MODE_PLATE,
-                           NametagModel, imread_any)
+                           NametagModel, imread_any, foreground_ok)
 
 DEF_TPL = os.path.join(ROOT, "assets", "templates", "player_nametag.png")
 
@@ -430,6 +431,62 @@ def selftest() -> int:
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
     f, _c, _l, _v = fe.arbitrate(0.55, 0.52, "left", 0.0)
     ck(f == "left", "§4.3 按键旁路：分数不够也立刻翻", f)
+
+    # 5.2) 通吃（毒）模板拦截（2026-12-10）
+    #      实际踩的坑：left 模板裁成对称正脸，朝右也拿 1.000 → cand 恒 left 且命中
+    #      imm 瞬时翻转，按键/vx/保持三条兜底全被压死（实战「背身也照左挥」）。
+    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
+    fe.current_facing = "right"
+    f, c, _l, vu = fe.arbitrate(1.000, 0.278, None, 0.0)
+    ck(f == "right" and not vu and fe.trap_hits == 1,
+       "毒模板（1.000/0.278）整票作废，不翻向、不投视觉票", (f, round(c, 2), vu))
+    ck(len(fe.warn_msgs) == 1 and "通吃" in fe.warn_msgs[0],
+       "毒模板会攒一条「通吃」告警给日志", fe.warn_msgs[:1])
+    fe.arbitrate(1.000, 0.278, None, 1.0)
+    ck(len(fe.warn_msgs) == 1, "5s 内同一条告警不重复（限流）", len(fe.warn_msgs))
+    ck(fe.pop_warnings() and not fe.pop_warnings(), "pop_warnings 取走即清空")
+
+    # 真模板必须照常生效（别把「高分」一律当毒）
+    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
+    fe.current_facing = "right"
+    f, _c, _l, vu = fe.arbitrate(0.92, 0.35, None, 0.0)
+    ck(f == "left" and vu and fe.trap_hits == 0,
+       "正常模板（0.92/0.35）仍瞬时翻转，不被误拦", (f, vu))
+    # key_bonus 能把 0.90 抬到 1.02，通吃判据必须用**原始分**，否则每帧都误判
+    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
+    fe.arbitrate(0.90, 0.20, "left", 0.0)
+    ck(fe.trap_hits == 0, "key_bonus 抬上去的分不算通吃（用原始分判）", fe.trap_hits)
+
+    # 5.3) 左右模板尺寸不一致 → 必须有提示（分数本身不可比）
+    import tempfile
+    rng_t = np.random.default_rng(11)
+    with tempfile.TemporaryDirectory() as td:
+        cv2.imwrite(os.path.join(td, "facing_left_x.png"),
+                    rng_t.integers(0, 255, (20, 35)).astype(np.uint8))
+        cv2.imwrite(os.path.join(td, "facing_right_x.png"),
+                    rng_t.integers(0, 255, (24, 34)).astype(np.uint8))
+        fe = FacingEngine(dict(cfg["mainview"]["facing"]), td)
+        ck(fe.has_visual and "尺寸不一致" in fe.tpl_warn,
+           "左右模板尺寸不同 → 明确告警（旧 35x20 / 34x24 就是这种）", fe.tpl_warn)
+        with tempfile.TemporaryDirectory() as td2:
+            cv2.imwrite(os.path.join(td2, "facing_left_x.png"),
+                        rng_t.integers(0, 255, (20, 35)).astype(np.uint8))
+            cv2.imwrite(os.path.join(td2, "facing_right_x.png"),
+                        rng_t.integers(0, 255, (20, 35)).astype(np.uint8))
+            fe2 = FacingEngine(dict(cfg["mainview"]["facing"]), td2)
+            ck(fe2.has_visual and "尺寸不一致" not in (fe2.tpl_warn or ""),
+               "尺寸一致 → 不误报", fe2.tpl_warn)
+
+    # 5.4) 方向键前台过滤：hwnd 为空不拦（自测/探针），给了窗口就要求它在前后台
+    ck(foreground_ok(None) and foreground_ok(0), "hwnd 为空 → 不校验（不拦离线自测）")
+    try:
+        _fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    except Exception:
+        _fg = 0
+    if _fg:
+        ck(not foreground_ok(0x00DEAD01),
+           "窗口不在前台 → 方向键不采信（防止在别处按方向键带偏朝向）")
+        ck(foreground_ok(_fg), "前台窗口自己 → 采信")
 
     # 5.5) §4.2 视觉模板：ROI 必须容得下模板
     #      旧实现按名牌框放大 1.6 倍算 ROI，身体框 12×12 时 ROI 只有 19×19，
