@@ -1,18 +1,20 @@
 # -*- coding: utf-8 -*-
-"""梯子抓取轴标定：在梯前几个横向落点各做一次「原地垂直起跳」，看哪个能抓住。
+"""梯子抓取轴标定：在梯前某个横向落点做一次「原地垂直起跳」，看能不能抓住。
 
-    python tools/probe_ladder_axis.py 101030108 2 --send
-    python tools/probe_ladder_axis.py 101030108 2 --send --dxs 0,-12,-24,12
+    python tools/probe_ladder_axis.py 101030108 2                 # 只读，看参数
+    python tools/probe_ladder_axis.py 101030108 2 --send          # 轴偏 0 测一次
+    python tools/probe_ladder_axis.py 101030108 2 --send --dx -12 # 轴偏左边一格测
 
-背景（2026-12-10，遗迹之墓4 梯 #2 x=-264，悬空 26px）：
-    同一根梯子，从右横扫 6/6 抓中，原地垂直起跳 0/8，从左横扫 0/1。
-    几何左右对称，唯一能解释的是**有效抓取轴不在 WZ 的 x 上**（宽梯子的贴图
-    x 可能落在右立柱）。这个探针不带任何假设，逐点试出来：
-        dx=0 中  → 轴就在 WZ x 上（不用补）
-        dx=-12 中 → 轴心在 x 左边 12px，写进 action_edges.climb.ladder_dx
+背景（2026-12-10，遗迹之墓4 梯 #2 x=-264）：
+    同一根梯子，**站 -259 原地垂直跳 8 次全空**（16:30 实跑），
+    **站 -275 跳一次就抓住、幅度 157 直接爬到顶**（17:00 前三次探针 3/3），
+    且在 -275 按 Down 也能顺畅下梯。差 16px ≈ 一格量化 → 有效轴在 -275 一侧，
+    比 WZ 的 x 偏左 11px。所以 config 里补了 `ladder_dx["101030108:2"] = -12`。
 
-    只对「梯/绳下端悬空、必须跳起来抓」的那种有效。**先站到该梯前的平台上**，
-    并确认游戏窗口在前台（探针要真按键，所以必须显式 --send）。
+**一次只测一个落点。** 原先设计成「四个落点自动跑完」，实测调不出来：
+抓住后人会爬到上层台面，回位三条路（对梯口按 Down / 往左走掉下去 / 往右走掉下去）
+全都不稳定——16:52 和 16:56 两轮都卡在这里、后三组数据全污染（y=-27 的假测量）。
+与其给不稳定的动作叠补丁，不如一次测一个点，人在哪由人自己摆。
 """
 from __future__ import annotations
 
@@ -36,10 +38,10 @@ from core.worldcoord import WorldCoord                # noqa: E402
 MAPID = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 101030108
 LAD_ID = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 2
 SEND = "--send" in sys.argv
-DXS = [0.0, -12.0, -24.0, 12.0]
+DX = 0.0
 for i, a in enumerate(sys.argv):
-    if a == "--dxs" and i + 1 < len(sys.argv):
-        DXS = [float(t) for t in sys.argv[i + 1].split(",") if t.strip()]
+    if a == "--dx" and i + 1 < len(sys.argv):
+        DX = float(sys.argv[i + 1])
 
 
 class Check:
@@ -157,13 +159,24 @@ def selftest() -> int:
         c(False, "地图 101030108 能加载")
     else:
         pg = PlatformGraph(md, cfg)
+        # 基线：把 ladder_dx 清空，轴必须原样等于 WZ 的 x
+        cfg0 = config.load()
+        cfg0.setdefault("action_edges", {}).setdefault("climb", {})["ladder_dx"] = {}
+        tp0 = TopologyGraph(pg, cfg0)
+        cl0 = [e for e in tp0.edges if e.action == "CLIMB_UP" and e.ladder_id == 2]
+        c(len(cl0) == 1, "梯 #2 → P1→P4 一条 CLIMB_UP", len(cl0))
+        if cl0:
+            e0 = cl0[0]
+            c(abs(e0.trigger_x - (-264.0)) < 1e-6,
+              "没配 dx 时轴 = WZ x（-264）", e0.trigger_x)
+            c(abs(e0.ladder_hang - 76.0) < 0.5,
+              "悬空 76（台面 225 − 梯底 149）", e0.ladder_hang)
+        # 真 config（2026-12-10 实机标定之后）：这根梯子必须已经挪到 -276
         tp = TopologyGraph.of(pg, cfg)
         cl = [e for e in tp.edges if e.action == "CLIMB_UP" and e.ladder_id == 2]
-        c(len(cl) == 1, "梯 #2 → P1→P4 一条 CLIMB_UP", len(cl))
-        if cl:
-            e = cl[0]
-            c(abs(e.trigger_x - (-264.0)) < 1e-6, "没配 dx 时轴 = WZ x（-264）", e.trigger_x)
-            c(abs(e.ladder_hang - 76.0) < 0.5, "悬空 76（台面 225 − 梯底 149）", e.ladder_hang)
+        c(bool(cl) and abs(cl[0].trigger_x - (-276.0)) < 1e-6,
+          "config 里这台梯子已按实测挪到 -276（-264 + -12）",
+          cl[0].trigger_x if cl else None)
         cfg2 = config.load()
         cfg2.setdefault("action_edges", {}).setdefault("climb", {})
         cfg2["action_edges"]["climb"]["ladder_dx"] = {"101030108:2": -12}
@@ -304,48 +317,37 @@ def main() -> int:
     m = MotionController(driver, cfg, log=lambda s: print("  " + s))
     m.dir_hook = smp.wc.motion.set_direction
 
-    print("\n=== %d 个落点，每个：走位对齐 → 按上 → 原地跳 → 看有没有被拉住 ===" % len(DXS))
-    print("（世界 x 是 12px 一格的量化值，所以「实到」只会跳格，看结果不看数值）\n")
-    hits = []
-    for dx in DXS:
-        target = axis + dx
-        print("--- dx=%+.0f → 落点 x=%.0f" % (dx, target))
-        m.walk_to_x(target, getx, tolerance=6, timeout_sec=6.0,
-                    platform_bounds=bounds, stop_event=None)
-        time.sleep(0.35)
-        x_now, y0 = getx(), gety()
-        print("    停稳 x=%.0f（差 %+.0f） y=%.0f" % (x_now, target - x_now, y0))
-        ok = m._grab_ladder(gety, y0, None)
-        y1 = gety()
-        print("    → %s（y %.0f → %.0f）"
-              % ("抓住 ✓" if ok else "没抓住 ✗", y0, y1 if y1 is not None else float("nan")))
-        if ok:
-            hits.append((dx, x_now))
-            # 下梯：按住 Down 滑到停稳；还挂着就朝平台中心横跳脱绳
-            m.slide_down_rope(gety)
-            time.sleep(0.6)
-            y2 = gety()
-            if y2 is not None and y1 is not None and not (y2 > y1 + 10):
-                d = "right" if (target < 0.5 * (bounds[0] + bounds[1])) else "left"
-                print("    还挂着（y=%.0f），朝%s横跳脱绳" % (y2, "右" if d == "right" else "左"))
-                m.jump_step(d, get_player_y=gety, get_player_x=getx, hold_after=False)
-                time.sleep(0.8)
-        time.sleep(0.5)
+    print("\n=== 单个落点：走位对齐 → 按上 → 原地跳 → 看有没有被拉住 ===")
+    print("（世界 x 是 12px 一格的量化值，所以「实到」只会跳格，看结果不看数值）")
+    print("（只测一个点：抓住后人会爬到上层台面，自动回位在实机上调不出来——")
+    print("  16:52/16:56/17:00 三轮试过「按 Down / 走出去掉下来」都不稳定，已收掉）\n")
+    target = axis + DX
+    print("--- dx=%+.0f → 落点 x=%.0f" % (DX, target))
+    m.walk_to_x(target, getx, tolerance=6, timeout_sec=8.0,
+                platform_bounds=bounds, stop_event=None)
+    time.sleep(0.35)
+    x_now, y0 = getx(), gety()
+    print("    停稳 x=%.0f（差 %+.0f） y=%.0f" % (x_now, target - x_now, y0))
+    ok = m._grab_ladder(gety, y0, None)
+    y1 = gety()
+    print("    → %s（y %.0f → %.0f）"
+          % ("抓住 ✓" if ok else "没抓住 ✗", y0, y1 if y1 is not None else float("nan")))
 
     print("\n=== 结果 ===")
-    if not hits:
-        print("四个落点全没抓住 —— 说明不是横向偏一点的问题：")
-        print("  · 确认这台梯子下端悬空、需要跳起来抓（站着按上够不着）")
-        print("  · 确认跳的抬升够到梯底（今天实测原地跳 92~96px）")
-        print("  · 把 dxs 拉宽再试一轮：--dxs 0,-24,-48,24,48")
-    else:
-        for dx, x in hits:
-            print("  dx=%+.0f 抓住（实到 x=%.0f）" % (dx, x))
-        best = hits[0][0]
-        print("\n建议写入 config.json：")
+    if ok:
+        # 有效轴 = 停稳时人真实所在的位置，不是我们想让他去的目标
+        best = DX + (x_now - target)
+        print("  dx=%+.0f 抓住（实到 x=%.0f）" % (DX, x_now))
+        print("\n  建议写入 config.json：")
         print('  "action_edges": {"climb": {"ladder_dx": {"%s": %+.0f}}}' % (key, best))
-        if len(hits) > 1:
-            print("  （多个点都能抓 → 判定窗口比较宽，取命中最靠中间的那个）")
+        if abs(best - DX) >= 6:
+            print("  （建议值比目标偏离 %.0fpx：说明走位落点和目标本就差一格，"
+                  "以实测落点为准）" % (best - DX))
+    else:
+        print("  dx=%+.0f 没抓住。再试别的点：" % DX)
+        print("  · 这台梯子下端悬空、需要跳起来抓（站着按上够不着）")
+        print("  · 确认跳的抬升够到梯底（实测原地跳 92~96px）")
+        print("  · 换个偏移重跑：--dx -12 / --dx -24 / --dx 12")
 
     try:
         driver.close()
