@@ -22,10 +22,8 @@
     ]
   },
   "patrol": {
-    "platforms": [
-      18
-    ],
-    "mode": "platform",
+    "platforms": [],
+    "mode": "hold",
     "hold": {
       "k": 1.0
     }
