@@ -405,11 +405,18 @@ class MotionController:
                   get_player_y: Optional[Callable[[], Optional[float]]] = None,
                   is_grounded: Optional[Callable[[], bool]] = None,
                   wait_land: bool = True,
-                  hold_after: bool = False) -> bool:
+                  hold_after: bool = False,
+                  get_player_x: Optional[Callable[[], Optional[float]]] = None,
+                  tag: str = "") -> bool:
         """跑跳接力 / 原地跳。
 
         direction 给了就保持该方向跑起来再跳（跑跳）；`stationary=True` 或没给
         direction 时原地跳，可选地在空中轻点方向微调。
+
+        get_player_x / tag 只用于打一行轨迹日志（起跳 x → 落定 x）。2026-12-10
+        之前 jump_step 一行日志都不打，于是「跳了没落到平台上」和「压根没跳、
+        被方向键走着掉下去」在日志里长得一模一样，P4→P5 那个 1 成 32 败的边
+        因此被误判了三轮。
         """
         c = self.c_jump
         self.stats["jump"] += 1
@@ -417,6 +424,7 @@ class MotionController:
         if direction is not None:
             key = "right" if direction in ("right", 1, True) else "left"
 
+        x0 = self._safe_x(get_player_x)
         if stationary or key is None:
             self.release_dir()
             self._tap_key(self.jump_key, c["hold"])
@@ -433,6 +441,15 @@ class MotionController:
         ok = self.wait_land(get_player_y, is_grounded, c["land_wait"])
         if not hold_after:
             self.release_dir()
+        if x0 is not None:
+            x1 = self._safe_x(get_player_x)
+            self.log("[动作] %s起跳 x=%.0f → 落定 %s（横移 %s，落地=%s）%s"
+                     % ("原地" if (stationary or key is None) else ("向右跑跳" if key == "right" else "向左跑跳"),
+                        x0,
+                        "?" if x1 is None else "x=%.0f" % x1,
+                        "?" if x1 is None else "%+.0f" % (x1 - x0),
+                        "是" if ok else "否",
+                        (" " + tag) if tag else ""))
         return ok
 
     def wait_land(self, get_player_y=None, is_grounded=None,

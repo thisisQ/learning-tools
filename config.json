@@ -14,7 +14,13 @@
     },
     "takeoff_override": {
       "4->5": -265
-    }
+    },
+    "bad_edges": [
+      [
+        5,
+        27
+      ]
+    ]
   },
   "capture": {
     "crop": [
