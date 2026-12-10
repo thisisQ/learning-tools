@@ -35,5 +35,19 @@
       120100,
       1210100
     ]
+  },
+  "lie": {
+    "bridge": true,
+    "bridge_host": "127.0.0.1",
+    "bridge_port": 24910,
+    "window": "北斗",
+    "hz": 120.0,
+    "vmax": 900.0,
+    "gain": 40.0,
+    "dead": 0.5,
+    "esc_thr": 0.03,
+    "esc_hz": 5.0,
+    "esc_cooldown": 3.0,
+    "unimonitor_exe": "C:/Users/43432/Desktop/冒险岛资源/UnifiedMonitor_v1.3.2_win64/UnifiedMonitor/UnifiedMonitor.exe"
   }
 }
