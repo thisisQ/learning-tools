@@ -60,6 +60,7 @@ class WorldPos:
     snap_dy: float = 0.0       # 脚底 - 平台面（世界 px），站立时应接近 0
     platform_id: Optional[int] = None
     bias_canvas: float = 0.0   # 当前使用的黄点抬高偏移（画布像素）
+    bias_world: float = 0.0    # 同一偏移的世界像素（脚底 = y + 本值）
 
 
 def _sobel(gray: np.ndarray) -> np.ndarray:
@@ -503,7 +504,8 @@ class WorldCoord:
         return WorldPos(x=x, y=y, source=source, confident=confident, offset=off,
                         canvas_score=score, raw_x=raw_x, raw_y=raw_y,
                         snap=snap_mode, snap_dy=snap_dy, platform_id=pid,
-                        bias_canvas=self.bias_canvas)
+                        bias_canvas=self.bias_canvas,
+                        bias_world=self.bias_world)
 
     # ------------------------------------------------------------ 解 raw
     def _raw_world(self, res, frame: Optional[np.ndarray]):

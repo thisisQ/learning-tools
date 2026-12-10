@@ -447,6 +447,56 @@ def _test_climb(ck: Check) -> None:
     ck("up" not in d3.held, "重试也失败后 Up 已松开", d3.held)
     p3.climb_enabled = True
 
+    # ---- 下绳方向 + y 口径（2026-12-10）----
+    # target_y 是**台面**（脚底口径），get_player_y 是**黄点**口径，差一个 bias。
+    # 遗迹之墓4 实测 bias=51：旧代码拿黄点 y 直接减台面 y，diff 恒为 -51 < -12，
+    # 每根绳都判「没下到台面」—— 人明明已经站上去了。
+    d4 = FakeDriver()
+    p4 = FakePlayer(d4, x=0.0, y=60.0, climb_speed=1200.0)
+    floor4 = 149.0          # 台面 200 - bias 51
+
+    def _y4():
+        return min(p4.y_now(), floor4)
+
+    m4 = MotionController(d4, cfg)
+    ok4 = m4.climb_ladder(0.0, target_y=200.0, get_player_x=p4.x_now,
+                          get_player_y=_y4, direction="down", on_rope=True,
+                          bias=51.0, timeout_sec=3.0)
+    ck(ok4, "下绳到台面判成功（黄点口径已折算，不再差 bias）", (_y4(), ok4))
+    ck("down" not in d4.held, "下绳成功后 Down 已松开", d4.held)
+
+    # 对照组：不给 bias（= 旧口径）就必须判失败，否则这条回归等于没测
+    d5 = FakeDriver()
+    p5 = FakePlayer(d5, x=0.0, y=60.0, climb_speed=1200.0)
+
+    def _y5():
+        return min(p5.y_now(), floor4)
+
+    ok5 = MotionController(d5, cfg).climb_ladder(
+        0.0, target_y=200.0, get_player_x=p5.x_now, get_player_y=_y5,
+        direction="down", on_rope=True, bias=0.0, timeout_sec=3.0)
+    ck(not ok5, "不传 bias 时按旧口径必然判失败（钉住这个坑，防以后又漏传）", ok5)
+
+    # ---- slide_down_rope：定点脱绳用，按住 Down 滑到停住 ----
+    d6 = FakeDriver()
+    p6 = FakePlayer(d6, x=784.0, y=20.0, climb_speed=1200.0)
+
+    def _y6():
+        return min(p6.y_now(), floor4)
+
+    m6 = MotionController(d6, cfg)
+    ok6 = m6.slide_down_rope(_y6, timeout_sec=2.0, stall_sec=0.15)
+    ck(ok6 and abs(_y6() - floor4) < 2.0,
+       "脱绳下滑：按住 Down 一路滑到台面停住", (ok6, round(_y6(), 1)))
+    ck("down" not in d6.held, "脱绳后 Down 已松开（finally 无条件抬键）", d6.held)
+    d7 = FakeDriver()
+    p7 = FakePlayer(d7, x=784.0, y=20.0, climb_speed=1200.0)
+    p7.frozen = True
+    ok7 = MotionController(d7, cfg).slide_down_rope(
+        p7.y_now, timeout_sec=2.0, stall_sec=0.15)
+    ck(not ok7, "按 Down 不往下滑（已在绳底/没抓住）→ 快速返回 False", ok7)
+    ck("down" not in d7.held, "没下滑也不会把 Down 留在按下状态", d7.held)
+
 
 # --------------------------------------------------------------------------- 自测：状态机
 
@@ -857,7 +907,9 @@ def _test_topo_backfill(ck: Check) -> None:
         return True
 
     fsm3.motion.walk_to_x = rec
-    fsm3._t_hold(ws)
+    # 用 ws_snapped：人确实站在底层（platform_id 有值）。不带 platform_id 的
+    # `ws` 现在会被「层未知不横走」接手，那条规矩由 7c 单独钉。
+    fsm3._t_hold(ws_snapped)
     ck(got.get("timeout", 0) > 3.6,
        "900px 回位的超时 > 默认 3.5s（否则每 3.5 秒断一次重走）", got)
 
@@ -938,6 +990,46 @@ def _test_topo_backfill(ck: Check) -> None:
     ck(not walked and fsm4b.state is not BotState.ATTACKING,
        "x 到位但层未知 → 不横走也不开打（等吸附恢复）",
        (walked, fsm4b.state))
+
+    # 7c) x **没**到位、层也解不出来 → 同样不许横走（2026-12-10）。
+    #     实跑现场：人挂在 L8 绳顶（平台的 platform_id 为空），定点要横走到
+    #     x=622，绳上左右键无效 → 3 次 3.7s 超时 → 脱困随机跳把人甩到 P1。
+    ws_far_unknown = WorldState(player_found=True, player_xy=(784.0, 31.0),
+                                world_pos=(784.0, 31.0), platform_id=None)
+    fsm4c, _b4c, _d4c, _p4c = _mk_fsm(topo=tg, patrol={"mode": "hold"})
+    fsm4c.state = BotState.PATROLLING
+    fsm4c.anchor = {"x": 622.0, "y": -754.0, "pid": 22}
+    walked_c = []
+    fsm4c.motion.walk_to_x = lambda *a, **kw: walked_c.append(a) or True
+    fsm4c.goto_platform = lambda pid, deadline=None: walked_c.append(pid) or True
+    fsm4c._t_hold(ws_far_unknown)
+    ck(not walked_c,
+       "层未知且 x 没到位 → 不横走（绳上/悬空迈一步就是掉层）", walked_c)
+
+    # 7d) 但「本图没有拓扑」必须留口子：那种图 cur 永远是 None，
+    #     堵掉横走等于原地站桩，永远回不到桩位。
+    fsm4d, _b4d, _d4d, _p4d = _mk_fsm(topo=None, patrol={"mode": "hold"})
+    fsm4d.state = BotState.PATROLLING
+    fsm4d.anchor = {"x": 622.0, "y": -754.0, "pid": 22}
+    walked_d = []
+    fsm4d.motion.walk_to_x = lambda *a, **kw: walked_d.append(a) or True
+    fsm4d._t_hold(ws_far_unknown)
+    ck(walked_d, "没有拓扑时层恒未知 → 仍按 x 横走（否则永远站桩）", walked_d)
+
+    # 7e) 人在绳上 → 先按 Down 脱绳，不横走也不换层（2026-12-10 实跑根因）
+    ws_rope = WorldState(player_found=True, player_xy=(784.0, 31.0),
+                         world_pos=(784.0, 31.0), platform_id=None,
+                         climbing=True)
+    fsm4e, _b4e, _d4e, _p4e = _mk_fsm(topo=tg, patrol={"mode": "hold"})
+    fsm4e.state = BotState.PATROLLING
+    fsm4e.anchor = {"x": 622.0, "y": -754.0, "pid": 22}
+    rope_calls, walked_e = [], []
+    fsm4e.motion.slide_down_rope = lambda *a, **kw: rope_calls.append(a) or True
+    fsm4e.motion.walk_to_x = lambda *a, **kw: walked_e.append(a) or True
+    fsm4e._t_hold(ws_rope)
+    ck(len(rope_calls) == 1 and not walked_e,
+       "人在绳上 → 先脱绳，不横走（左右键在绳上无效）",
+       (len(rope_calls), walked_e))
 
     fsm5, _b5, _d5, _p5 = _mk_fsm(topo=None, patrol={"mode": "hold"})
     fsm5.state = BotState.PATROLLING
@@ -1480,11 +1572,16 @@ def _test_pause_gate(ck) -> None:
     InputDriver 还有一道闸。这两层任意一层被改坏，都会出现"说暂停了还在动"。
     """
     from core.input_driver import InputDriver
+    import threading
     d = InputDriver.__new__(InputDriver)
     sent = []
     d.verified = True
     d.paused = False
     d._held = set()
+    # `_write()` 里要拿 `self._lock`，而 `__new__` 绕过了 `__init__`。
+    # 原来这里漏了它，_test_pause_gate 一进来就 AttributeError，后面所有
+    # 段（巡逻/换层/下绳）都跑不到 —— 2026-12-10 补齐。
+    d._lock = threading.Lock()
     d.random_delay_ms = 0
     d._ser = SimpleNamespace(write=lambda b: sent.append(b), flush=lambda: None)
     d.log = lambda m: None
