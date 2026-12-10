@@ -279,7 +279,10 @@ def selftest() -> int:
     p = tr.pick_target(player_pos=(850, 300), facing=1, attack_rect=box, now=0.0)
     ck(p is not None and p.center[0] == 900, "盒外的怪物不选",
        "锁了 %s" % (str(p.center) if p else "None"))
-    p2 = tr.pick_target(player_pos=(850, 300), facing=1, attack_rect=box, now=0.80)
+    # 过期时刻跟着 tracker 真实的门控走（原来硬编码 0.80，attack_max_age 从 0.30
+    # 调到 0.80 后这一拍正好等于门限、判成新鲜 → 用例自己失效）。
+    p2 = tr.pick_target(player_pos=(850, 300), facing=1, attack_rect=box,
+                        now=tr.max_age + 0.05)
     ck(p2 is None, "全部过期时返回 None（不许空挥）",
        "返回 %s" % (p2.describe() if p2 else "None"))
 
