@@ -80,6 +80,8 @@ class MainViewResult:
     facing_visual: bool = False
     feet_y: Optional[int] = None
     reject: str = ""            # 未找到时的原因（02 §3.4 诊断）
+    zone_used: bool = False     # 本帧是否追加过六分区兜底（诊断：区分漏票/锁错）
+    cand_parts: str = ""        # 命中簇投票的部件名，如 "left+full"
 
     def describe(self) -> str:
         if not self.player_found:
@@ -842,10 +844,16 @@ class MainViewDetector:
         votes = self._coarse_votes(small, main_parts, s)
         clusters = self._cluster(votes, self.vote_radius * s)
         # 主部件全被遮挡时才追加六分区（§3.3 的兜底用途）
+        zone_used = False
         if not clusters or clusters[0]["votes"] < self.min_votes:
             votes += self._coarse_votes(small, nm.zone_parts, s)
             clusters = self._cluster(votes, self.vote_radius * s)
+            zone_used = True
         if not clusters:
+            # 诊断：连簇都没有时也要记下走没走过 zone 兜底
+            self.last_reject = {"why": "无候选", "votes": 0, "score": 0.0,
+                                "ratio": 0.0, "cost": 0.0, "zone": int(zone_used),
+                                "parts": ""}
             return None
 
         cx_screen, cy_screen = W / 2.0, H / 2.0
@@ -900,19 +908,22 @@ class MainViewDetector:
                     + self.w_color * (1.0 - ratio)
                     + self.w_center * dist)
             item = {"box": (x, y, nm.w, nm.h), "score": score, "ratio": ratio,
-                    "cost": cost, "votes": int(c["votes"]), "parts": c["names"]}
+                    "cost": cost, "votes": int(c["votes"]), "parts": c["names"],
+                    "zone": int(zone_used)}
             if best is None or cost < best["cost"]:
                 best = item
         if best is None:
             self.last_reject = {"why": "无候选", "votes": 0, "score": 0.0,
-                                "ratio": 0.0, "cost": 0.0}
+                                "ratio": 0.0, "cost": 0.0, "zone": int(zone_used),
+                                "parts": ""}
             return None
         if best["cost"] > self.cost_max:
             # 02 §3.4 的判据就是这一条：总代价超门限才判否。留诊断给人看，
             # 以后不用再靠猜「为什么找不到人」。
             self.last_reject = {"why": "代价超限", "votes": best["votes"],
                                 "score": best["score"], "ratio": best["ratio"],
-                                "cost": best["cost"]}
+                                "cost": best["cost"], "zone": int(zone_used),
+                                "parts": "+".join(best["parts"])}
             return None
         self.last_reject = None
         return best
@@ -942,9 +953,10 @@ class MainViewDetector:
             res.is_facing_locked = self.facing.is_locked(t)
             rj = self.last_reject or {}
             if rj:
-                res.reject = "%s 分%.2f 色%.2f 代价%.2f/%.2f" % (
+                res.reject = "%s 分%.2f 色%.2f 代价%.2f/%.2f zone=%d 票源 %s" % (
                     rj.get("why", ""), rj.get("score", 0.0), rj.get("ratio", 0.0),
-                    rj.get("cost", 0.0), self.cost_max)
+                    rj.get("cost", 0.0), self.cost_max,
+                    rj.get("zone", 0), rj.get("parts") or "无")
             res.proc_time_ms = (time.perf_counter() - t0) * 1000
             self.last = res
             return res
@@ -978,6 +990,8 @@ class MainViewDetector:
         res.color_ratio = found["ratio"]
         res.cost = found["cost"]
         res.feet_y = feet
+        res.zone_used = bool(found.get("zone", 0))
+        res.cand_parts = "+".join(found["parts"])
         res.proc_time_ms = (time.perf_counter() - t0) * 1000
         self.last = res
         return res
