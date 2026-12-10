@@ -1,6 +1,6 @@
 {
   "window": {
-    "title_keyword": "北斗"
+    "title_keyword": "冒险岛怀旧服"
   },
   "hotkey": {
     "pause": "f10"
@@ -40,7 +40,7 @@
     "bridge": true,
     "bridge_host": "127.0.0.1",
     "bridge_port": 24910,
-    "window": "北斗",
+    "window": "冒险岛怀旧服",
     "hz": 120.0,
     "vmax": 900.0,
     "gain": 40.0,
