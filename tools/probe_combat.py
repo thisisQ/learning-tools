@@ -1121,6 +1121,64 @@ def _test_walk_speed(ck: Check) -> None:
     ck(bool(seen) and seen[0] is None,
        "巡逻途中也锁死（攻击盒有怪不再打断动作边）", seen[:1])
 
+    # ---- 暂停/失焦期间不进换层（2026-12-10 实跑：切窗口后 1 秒刷 4 次「第1/9段」）
+    #      根因是 walk_to_x 被 stop_event 打断后 0.00s 返回 False，goto_platform
+    #      把它当真失败：累 fails、penalize_edge、烧 plans，日志直接冲爆。
+    from core.platformgraph import PlatformGraph as _PG
+    from core.topology import TopologyGraph as _TG
+    from types import SimpleNamespace as _SN
+    _md = _SN(mapid=999003,
+              footholds=[{"id": 1, "x1": -500, "y1": 400, "x2": 500, "y2": 400,
+                          "prev": 0, "next": 0},
+                         {"id": 2, "x1": -300, "y1": 100, "x2": 300, "y2": 100,
+                          "prev": 0, "next": 0}],
+              ladders=[])
+    _pg = _PG(_md, cfg)
+    _tg = _TG(_pg, cfg)
+    _bot = [p for p in _pg.platforms if abs(p.y - 400) < 5][0]
+    _top2 = [p for p in _pg.platforms if abs(p.y - 100) < 5][0]
+
+    class _Ev:
+        def __init__(self, on=False):
+            self.on = on
+
+        def is_set(self):
+            return self.on
+
+        def wait(self, timeout=None):
+            return self.on
+
+    fsmP, _bP, _dP, _pP = _mk_fsm(topo=_tg)
+    fsmP.stop_event = _Ev(True)               # 一进来就是「暂停中」
+    ranP = []
+    fsmP.patrol._run_edge = lambda *a, **kw: ranP.append(1)
+    fsmP.penalize_edge = lambda e: ranP.append(("pen", e))
+    ck(fsmP.goto_platform(_top2.id) is False and not ranP,
+       "stop_event 置位（暂停/失焦）→ 换层立刻返回，一条边都不跑、不罚边", ranP)
+
+    # 段执行「跑到一半被暂停」：不许把这条边记成失败（否则切回游戏路已标脏）
+    ev2 = _Ev(False)
+    fsmQ, _bQ, _dQ, _pQ = _mk_fsm(topo=_tg)
+    fsmQ.stop_event = ev2
+    wsQ = WorldState(player_found=True, player_xy=(0.0, 400.0),
+                     world_pos=(0.0, 400.0), platform_id=_bot.id)
+    fsmQ._read = lambda: wsQ
+    fsmQ.patrol._run_edge = lambda *a, **kw: setattr(ev2, "on", True)
+    penQ = []
+    fsmQ.penalize_edge = lambda e: penQ.append(e)
+    ck(fsmQ.goto_platform(_top2.id) is False and not penQ,
+       "某一段被暂停打断 → 直接返回，不惩罚这条边、不重规划", penQ)
+
+    # 快照里没有世界坐标 → 这一段根本不该开跑
+    fsmR, _bR, _dR, _pR = _mk_fsm(topo=_tg)
+    walkedR = []
+    fsmR.motion.walk_to_x = lambda *a, **kw: walkedR.append(a) or True
+    ck(fsmR.patrol._run_edge(e, WorldState(player_found=True, player_xy=None,
+                                           world_pos=None)) is False
+       and not walkedR,
+       "这一拍没有世界坐标 → 动作边不执行（别把 0.00s 的失败记成边失败）",
+       walkedR)
+
     # ---- 换层失败后不许在本层横走（否则会「到达」一个假的桩位坐标）
     fsm, _box, d, _p = _mk_fsm(patrol={"mode": "hold",
                                        "hold": {"k": 1.0, "body_w": 38,

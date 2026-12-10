@@ -70,6 +70,25 @@ class _StopAny:
     def is_set(self) -> bool:
         return any(bool(e.is_set()) for e in self.evs)
 
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        """等任一事件置位，最多 timeout 秒。返回是否已置位。
+
+        为什么要这个方法（2026-12-10）：失焦暂停时 `stop_event` 是置位的，
+        `walk_to_x` 会 0.00s 返回 False，而 `goto_platform` 的重试循环原来
+        「失败就立刻 continue」→ 1 秒刷 4 次「第1/9段 CLIMB_UP」，日志爆掉、
+        CPU 空转。有了 wait() 就能「等 0.3s，但如果期间被要求停止就立刻返回」。
+        """
+        if timeout is None:
+            while not self.is_set():
+                time.sleep(0.02)
+            return True
+        t_end = time.time() + float(timeout)
+        while time.time() < t_end:
+            if self.is_set():
+                return True
+            time.sleep(0.02)
+        return self.is_set()
+
 
 
 def to_rect(box) -> Optional[Tuple[float, float, float, float]]:
@@ -678,6 +697,13 @@ class PlatformPatrolFSM:
         m = self.owner.motion
         getx = self.owner.get_player_x
         gety = self.owner.get_player_y
+        # 这一拍没有世界坐标（失焦暂停 / 黄点丢失 / 小地图被挡）就别开始这一段：
+        # `walk_to_x` 会 0.00s 返回 False，外层把它当「这条边失败了」去累 fails
+        # 甚至罚边，切回游戏时路已经被标脏（2026-12-10 用户指出）。
+        # 判据用**这一拍的快照 ws**：它就是上层拿来规划的那份坐标，
+        # 快照没有坐标 = 现在不该动；不拿 getx() 另判一次，免得两处口径打架。
+        if ws is None or (ws.world_pos is None and ws.player_xy is None):
+            return False
         bounds = self.owner.platform_bounds(e.from_id)
         inter = None
         _ = allow_interrupt
@@ -1407,6 +1433,13 @@ class CombatFSM:
         """
         if self.topo is None:
             return False
+        # 暂停 / 失焦期间根本不进换层（2026-12-10 用户指出）。
+        # 原来只查 `self._halt`（热重排），没查 `stop_event`：一旦失焦暂停，
+        # `walk_to_x` 会 0.00s 报「被停止」返回 False，这一层却把它当成真失败
+        # —— 累 fails、给正常边打 penalize_edge、烧 plans 次数，切回游戏时
+        # 计划已经脏了，还会 1 秒刷 4 次「第1/9段」把日志冲掉。
+        if self.stop_event.is_set():
+            return False
         if deadline is None:
             deadline = time.perf_counter() + 25.0
         path: List[PlatformEdge] = []
@@ -1423,6 +1456,9 @@ class CombatFSM:
             # 最坏 20s，点完等于没反应。返回后下一拍 `_apply_pending` 会按新计划走。
             if self._halt.is_set():
                 self.log("[换图] 收到重排请求，中止换层")
+                return False
+            if self.stop_event.is_set():
+                # 暂停 / 失焦：不记 fails、不惩罚边、不重规划，原样交回下一拍
                 return False
             self._check_focus("focus_goto", every=8.0)
             ws = self._read()
@@ -1459,6 +1495,10 @@ class CombatFSM:
                      % (ei + 1, len(path), e.action, e.from_id, e.to_id))
             self.patrol._last_edge = e
             self.patrol._run_edge(e, ws, allow_interrupt=False)
+            if self.stop_event.is_set():
+                # 这一段被暂停打断：人还在半路，落点没意义。不能按失败记账
+                # （否则一条好好的边会被白罚一次），直接交回下一拍重来。
+                return False
             time.sleep(verify_sec)
             # 落点验证必须**等落地**再判。verify_sec 只有 0.25s，而跳跃滞空
             # 加坠落要 0.6~0.9s（P4 掉回 P1 是 157px，约 0.6s），0.25s 时
@@ -1480,6 +1520,10 @@ class CombatFSM:
             elif pid2 == cur:
                 # 原地没动：同一段再试一次，连败就惩罚换路（同 05 §6.2 二级）
                 fails += 1
+                # 退避一下再重试（2026-12-10）：走位若因为读不到坐标在 0.00s
+                # 就返回，这里会 1 秒重试 4 次——既刷屏又把 CPU 空转掉。
+                # wait() 在被要求停止时会立刻返回，不影响暂停响应。
+                self.stop_event.wait(0.3)
                 if fails >= self.edge_fail_max:
                     self.penalize_edge(e)
                     fails = 0
