@@ -165,7 +165,15 @@ class WorldCoord:
 
         # ---- 吸附与偏移 ----
         self.bias_world = float(s.get("dot_offset_world", 109.0))
-        self.stand_tol = float(s.get("stand_tol_world", 40.0))
+        # stand_tol 40 → 22（2026-12-10）。遗迹之墓4 的阶梯短木板 P5(-4)/P6(-29)
+        # 只差 25px，而黄点一格 16.09px —— 40 的容差比层距还大，取最近必然串层。
+        # 22 是 (16.09, 25) 这个窗口里唯一能同时做到「挡得住一格抖动」和
+        # 「分得开 25px 的邻居」的值，配合 snap 的 hold_pid 粘滞一起用。
+        self.stand_tol = float(s.get("stand_tol_world", 22.0))
+        # 同层粘滞：上一帧吸附到的平台 id。由 solve() 每帧回写，reset() 清掉。
+        # 不放 PlatformGraph 上 —— 那张图按 mapid 缓存、跨图和跨 reset 都会残留，
+        # 而且 solve() 的候选偏移兜底也调 snap()，状态挂图上会互相污染。
+        self._hold_pid: Optional[int] = None
         self.ladder_prefer = float(s.get("ladder_prefer_world", 24.0))
         self.ladder_tol = float(s.get("ladder_tol_world", 24.0))
         self.calibrator = FootBiasCalibrator(cfg)
@@ -284,6 +292,9 @@ class WorldCoord:
         # raw，会把「换图造成的跳变」当成「人在动」，白等一个窗口。
         self._trace.clear()
         self._stable_ok = False
+        # 粘滞的 last_pid 属于「这张图的这个位置」，换图后必须清：
+        # 新图的 P5 可能是完全另一块地形，留着旧 id 会把人锁在天知道哪一层。
+        self._hold_pid = None
         if self.motion is not None:
             self.motion.reset()
 
@@ -342,7 +353,8 @@ class WorldCoord:
                                  climbing=climbing,
                                  y_tol=self.stand_tol,
                                  ladder_tol=self.ladder_tol,
-                                 ladder_prefer=self.ladder_prefer)
+                                 ladder_prefer=self.ladder_prefer,
+                                 hold_pid=self._hold_pid)
             # ---- 偏移失配兜底（文档外补丁，2026-12-02；2026-12-10 重写）----
             # `dot_offset_world` 是按单张图标出来的常数。同一客户端实测差得很远：
             # 射手训练场Ⅰ **8** / 遗迹之墓4 **50.8** / 三叉路 **109** —— 它不是世界常量，
@@ -380,7 +392,11 @@ class WorldCoord:
                                           climbing=climbing,
                                           y_tol=self.stand_tol,
                                           ladder_tol=self.ladder_tol,
-                                          ladder_prefer=self.ladder_prefer)
+                                          ladder_prefer=self.ladder_prefer,
+                                          # 探测候选偏移时禁用粘滞：锁是拿旧 bias
+                                          # 建起来的，用它去试新候选会让兜底永远试不出来
+                                          # （旧的锁总能吸附成功，候选全被跳过）。
+                                          hold_pid=None)
                     if not alt.snapped:
                         continue
                     if self.log is not None:
@@ -392,6 +408,9 @@ class WorldCoord:
                     break
             if sr.snapped:
                 snap_mode, snap_dy, pid, y = sr.mode, sr.dy, sr.platform_id, sr.y
+                # 回写粘滞锚点：平台给 id，绳上给 None（爬绳时人不该被锁在某块板上，
+                # 否则刚翻越落地那几帧会被锁回绳下方的平台，判「没上去」）。
+                self._hold_pid = sr.platform_id if sr.mode == "platform" else None
                 if sr.mode == "ladder":
                     # 爬绳时横向物理上不可能移动，X 直接锁到绳轴，并把运动模型一起
                     # 重置 —— 不重置的话下一帧模型还按旧速度往外推，人会在绳上左右飘。
