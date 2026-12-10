@@ -174,6 +174,24 @@ def selftest() -> int:
     ck(has_action(tg4, a4.id, far4.id, "JUMP_RIGHT") is None,
        "§4.2 缝隙 700px 超出射程不连边")
 
+    # §4.2b 起跳点人工覆盖（配置级逃生门，2026-12-10）
+    # 只改 takeoff_x 是无效的 —— combat._run_edge 读的是
+    # `_mid(takeoff_x_range) if takeoff_x_range else takeoff_x`，两者必须一起改。
+    cfg_ov = dict(cfg or {})
+    ae_ov = dict(cfg_ov.get("action_edges") or {})
+    ae_ov["takeoff_override"] = {"%d->%d" % (a4.id, near4.id): 100.0,
+                                 "999->888": -10.0}
+    cfg_ov["action_edges"] = ae_ov
+    _pg4b, tg4b = build(md4, cfg_ov)
+    jb = has_action(tg4b, a4.id, near4.id, "JUMP_RIGHT")
+    ck(jb is not None and abs(jb.takeoff_x - 100.0) < 1e-6
+       and jb.takeoff_x_range == (100.0, 100.0),
+       "起跳点人工覆盖：takeoff_x 与 takeoff_x_range 一起改（range 优先被读）",
+       (None if jb is None else (jb.takeoff_x, jb.takeoff_x_range)))
+    ck(tg4b.unmatched_overrides == ["999->888"],
+       "覆盖键指向不存在的边 → 记进 unmatched_overrides（不静默失效）",
+       tg4b.unmatched_overrides)
+
     md5 = make_map(
         [fh(1, 0, 300, 200, 300),
          fh(2, 300, 60, 500, 60)],         # 高 240px，超过 rise_max 115
