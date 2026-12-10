@@ -2370,11 +2370,15 @@ class HudWindow(QMainWindow):
         self._lie_wait.start(1000)
 
     def _open_driver(self) -> None:
-        """提前开 COM5，给打怪和测谎共用。失败不拦：界面照开，桥接挂 dry-run。"""
+        """提前开串口，给打怪和测谎共用。失败不拦：界面照开，桥接挂 dry-run。"""
         if self._driver is not None:
             return
         inp = dict(self.cfg.get("input") or {})
-        port = inp.get("port") or "COM5"
+        # **不能写死 COM5**：换了 USB 身份（VID/PID）之后 Windows 会当成新设备重新
+        # 编号，COM5 可能变成 COM6/COM8。config 没指定端口就按握手自动找 ——
+        # 扫所有串口发 `ID`，回 `ID:SingleAutoPico` 的那个才是我们的板子。
+        from core.input_driver import auto_detect
+        port = inp.get("port") or auto_detect()
         try:
             from core.input_driver import InputDriver
             d = InputDriver(port=port,
