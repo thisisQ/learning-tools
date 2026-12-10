@@ -161,7 +161,24 @@ class MotionController:
             pass
 
     def release_dir(self) -> None:
-        self._set_dir(None)
+        """松方向键。**无条件**把左右各发一次抬起，不看 _dir_key。
+
+        2026-12-10：原来只调 _set_dir(None)，而 _set_dir 有三处会让它变成空操作：
+          · `if self._dir_key == key: return` —— 软件以为松开了，硬件还按着；
+          · `_up` 抛异常被 `except Exception: pass` 吞掉 —— 串口丢一条命令；
+          · 上面任一条发生后 `_dir_key` 已是 None，再调 release_dir 直接 return，
+            **再也发不出第二次抬起**。
+        实机表现：人一直朝一个方向走，走过短木板边缘掉下去，被吸到下一层，
+        变成「走下来 → 吸错 → 再走下来」。串口 key_up 是幂等的，多发两条
+        （约 2×1ms）换「永不残留」，值。
+        """
+        self._dir_key = None
+        for k in ("left", "right"):
+            try:
+                self._up(k)
+            except Exception:
+                pass
+        self._notify_dir()
 
     def stop(self) -> None:
         """刹车：松掉方向键并广播全松（05 §3 攻击中断里调的就是它）。"""
@@ -377,7 +394,10 @@ class MotionController:
                         refresh_t = now
                 time.sleep(period)
         finally:
-            if not preserve_direction_on_arrival and self._dir_key:
+            # 原来还挂着 `and self._dir_key`：_dir_key 为 None 时跳过释放，
+            # 可那正是「串口丢过抬起命令、软件状态已清、硬件还按着」的现场。
+            # release_dir 现在无条件发，多跑一次没有副作用。
+            if not preserve_direction_on_arrival:
                 self.release_dir()
 
     # ---------------------------------------------------------------- §4.2 跑跳/原地跳

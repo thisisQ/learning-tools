@@ -117,6 +117,7 @@ class PlatformGraph:
         self.platforms: List[PlatformNode] = []
         self.ladders: List[LadderRopeNode] = []
         self.walls: List[dict] = []
+        self._by_id: Dict[int, PlatformNode] = {}
         if md is not None:
             self.build()
 
@@ -174,6 +175,30 @@ class PlatformGraph:
         self.ladders = [LadderRopeNode(id=i, x=float(l["x"]), y1=float(l["y1"]),
                                        y2=float(l["y2"]), is_ladder=bool(l.get("is_ladder")))
                         for i, l in enumerate(getattr(self.md, "ladders", []) or [], 1)]
+        # 粘滞要按 id 反查平台，每帧一次，别在 snap 里线性扫 35 个节点
+        self._by_id = {p.id: p for p in self.platforms}
+        self._gap = self._compute_gaps()
+
+    def _compute_gaps(self) -> Dict[int, float]:
+        """每块板到「水平有重叠的最近一层」的垂直间距。粘滞窗口用它封顶。
+
+        只算水平方向真的叠在一起的（含 8px 容差），因为有水平错位就谈不上串层 ——
+        `nearest_platform` 也只在 x 覆盖到的板里挑。同一层被 merge 拆成的残片
+        垂直差 < 1px，直接跳过，否则「最近邻」会算出 0.3px，粘滞窗口等于关闭。
+        """
+        gaps: Dict[int, float] = {}
+        for p in self.platforms:
+            best = 1e18
+            for q in self.platforms:
+                if q.id == p.id:
+                    continue
+                if q.x_max + 8.0 < p.x_min or q.x_min - 8.0 > p.x_max:
+                    continue
+                d = abs(q.y - p.y)
+                if 1.0 < d < best:
+                    best = d
+            gaps[p.id] = best
+        return gaps
 
     def _chain(self, floor: List[dict]) -> List[List[dict]]:
         """按 next/prev 串链。next 指向缺失 id 就断链，不要瞎接。"""
@@ -283,7 +308,8 @@ class PlatformGraph:
     # ---------------------------------------------------------------- 吸附
     def snap(self, x: float, y: float, bias: float = 0.0, climbing: Optional[bool] = None,
              y_tol: float = 40.0, ladder_tol: float = 24.0,
-             ladder_prefer: float = 24.0) -> SnapResult:
+             ladder_prefer: float = 24.0,
+             hold_pid: Optional[int] = None, hold_gain: float = 20.0) -> SnapResult:
         """01 §6。y 是「脚底」世界坐标（黄点偏移由调用方补上，数学上等价）。
 
         bias：黄点中心高出脚底的世界像素（= 画布偏移 × 比例尺）。返回值的 y 保持
@@ -298,10 +324,35 @@ class PlatformGraph:
                   2. 离平台面超过 ladder_prefer、且人确实在绳身中段
                      （y < y2 - ladder_tol，即离绳底还有一段）→ 判爬绳
                   两道闸的意义：抓绳时人离下面平台 30~100px，按「先平台」会被生按回地面。
+
+        hold_pid / hold_gain：同层粘滞（2026-12-10，文档外补丁）。
+            遗迹之墓4 的 P4/P5/P6 是阶梯短木板，P5(-4) 与 P6(-29) 只差 25px，
+            而小地图黄点一格就是 16.09px。只按 |y - sy| 取最近，黄点抖一格就必然串层；
+            串层后 combat 拿到的是假平台的 bounds，往错方向走一步就踩出短板边缘掉下去，
+            形成「吸错 → 走下来 → 再吸错」。这里给上一帧的平台一个额外窗口：
+            只要人还在它的 x 覆盖内、离它的平台面不超过 y_tol + hold_gain，就继续认它。
+            放行条件刻意不用「x 出没出平台边界」—— P6 有 80px 落在 P5 的 x 区间里，
+            出边界这条判据根本触发不了；改看 y 距离，真掉一层 25px 一次就越过 hold_gain=20。
+            比的是**平台表面 sy**（跟当前 y 同口径），不是锁定时那一帧的 y ——
+            锁定时黄点若刚好偏了 8px，拿它当基准会让真正掉 25px 的差值只剩 17，反而不放行。
         """
         if climbing is True:
             lad = self.nearest_ladder(x, y, ladder_tol * 2)
             return self._snap_ladder(lad, x, y, bias) if lad else SnapResult(x, y, "none")
+
+        if climbing is not True and hold_pid is not None:
+            hp = self._by_id.get(int(hold_pid))
+            if hp is not None and hp.covers(x, 8):
+                hsy = hp.surface_y_at(x)
+                # 窗口必须被「这块板到上下最近邻层的间距」封顶。
+                # 只用 y_tol + hold_gain = 42 的话，P5 真掉到 P6（25px）也被锁住，
+                # 人会一直判在 P5，直到掉两层（50px）才放行 —— 那已经不是「防抖」，
+                # 是把掉层一起藏掉了。0.8 倍间距 = P5 的 20px：抖一格 16 粘住、
+                # 真掉一层 25 放行，两头都留 4~5px 余量。
+                gap = self._gap.get(hp.id, 1e18)
+                win = min(y_tol + hold_gain, 0.8 * gap)
+                if abs(y - hsy) <= win:
+                    return SnapResult(x, hsy - bias, "platform", hsy, y - hsy, hp.id)
 
         p, sy, dy = self.nearest_platform(x, y)
         resid = abs(dy) if p is not None else 1e18
