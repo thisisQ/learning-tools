@@ -413,7 +413,14 @@ DEFAULTS: dict = {
         # bottom_tol 文档写 35，实测绳底端离地 42~95px（游戏里绳下端本来就悬空一段），
         # 35 只连上 6/44 把绳。放到 80 后 38/44 可用，剩下 6 把是真的悬空绳（顶或底没平台）。
         "climb": {"bottom_tol": 80, "top_tol": [-20, 40], "up_base": 2.0, "up_len": 80.0,
-                  "down_base": 1.5, "down_len": 100.0},
+                  "down_base": 1.5, "down_len": 100.0,
+                  # 梯子抓取轴偏移（**文档外补丁**，默认空 = 不偏）：键 "mapid:ladder_id"
+                  # → 像素偏移（负 = 轴心在 WZ x 左边）。宽梯子的贴图 x 可能落在右立柱，
+                  # 轴心得往左补半个梯宽；绳索细，不用补。
+                  # 依据（2026-12-10 遗迹之墓4 L2 x=-264，梯宽 ~44px）：从右横扫 6/6 中、
+                  # 原地垂直 0/8、从左横扫 0/1；几何左右对称，只有「轴不在 WZ x 上」能解释。
+                  # 必须逐根标定（tools/probe_ladder_axis.py），没标到的一律 0，不许全局硬加。
+                  "ladder_dx": {}},
         # JUMP_UP 是**文档外补充边**（04 §4.2 只有左右平跳）。原因：有些小平台就在源平台
         # 正上方、横向完全重叠，左右跳的起跳门控锁在平台边缘，这类平台永远没有入边、
         # 上不去（三叉路 P97 就是）。原地跳上去代价比跑跳高，所以 base 给 1.4s。
@@ -523,8 +530,13 @@ DEFAULTS: dict = {
                   # 到顶/脱绳停顿判定 + 斜跳抓绳（diag_grab=False 退回垂直抓绳）
                   # diag_lead 是视觉口径：过线检测会冲过头 ~12px，而真值需要
                   # ≈ hang*0.44（L4 悬空 72→32px，x=336 悬空 42→18~30px），故取 45。
+                  # 但固定 45 对「悬空只有 26px」的梯子（遗迹之墓4 L2）就太远了：
+                  # 现在改成 lead = clamp(hang*lead_hang_k + lead_pad, lead_min, lead_max)，
+                  # 传不到 hang 时才退回 diag_lead。
                   "stall_sec": 0.45, "diag_grab": True,
-                  "diag_lead": 45.0, "diag_release_sec": 0.30},
+                  "diag_lead": 45.0, "diag_release_sec": 0.30,
+                  "lead_hang_k": 0.44, "lead_pad": 12.0,
+                  "lead_min": 18.0, "lead_max": 60.0},
         "tick_hz": 40,
     },
 }

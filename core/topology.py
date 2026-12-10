@@ -59,6 +59,9 @@ class PlatformEdge:
     target_y: Optional[float] = None                 # 动作完成后的目标 Y（平台面）
     ladder_id: Optional[int] = None
     is_rope: bool = False
+    # 梯底到源平台面的悬空高度（正数 = 梯子悬在台面上方，得跳起来抓）。
+    # 抓梯的横扫起跳距按它推（lead ≈ hang*0.44 + 12），2026-12-10 加的。
+    ladder_hang: float = 0.0
     description: str = ""
     takeoff_x: Optional[float] = None
     takeoff_x_range: Optional[Tuple[float, float]] = None
@@ -106,6 +109,17 @@ class TopologyGraph:
                         "up_base": 2.0, "up_len": 80.0,
                         "down_base": 1.5, "down_len": 100.0}
         self.c_climb.update(ae.get("climb") or {})
+        # 梯子抓取轴偏移：键 "mapid:ladder_id" → 像素（负 = 轴心在 WZ x 左边）。
+        # 见 config.py 同名键的说明：宽梯子的 WZ x 可能落在右立柱，轴心得补半个梯宽。
+        # 逐根标定，没标到的按 0 处理 —— 不许拿一个全局常数糊所有梯子
+        # （104040000 x=1280 那根垂直抓 差 0~1px 就中，说明不是所有梯子都偏）。
+        self.ladder_dx: Dict[str, float] = {}
+        for k, v in (self.c_climb.get("ladder_dx") or {}).items():
+            try:
+                self.ladder_dx[str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+        self.ladder_dx_used: List[str] = []
         self.c_up = {"enable": True, "overlap_min": 30,
                      "cost_base": 1.4, "cost_rise": 0.4}
         self.c_up.update(ae.get("jump_up") or {})
@@ -420,16 +434,31 @@ class TopologyGraph:
             kind = "梯子" if lad.is_ladder else "绳索"
             up_cost = float(c["up_base"]) + length / float(c["up_len"])
             dn_cost = float(c["down_base"]) + length / float(c["down_len"])
+            # 抓取轴修正（默认 0）：按 "mapid:ladder_id" 查，命中才偏。
+            # trigger_x/landing_x 用修正后的轴，建边的几何判定（_plat_near）仍用原始 x
+            # —— 那是梯子真实所在的位置，不能被偏移带跑。
+            axis_x = self._ladder_axis(lad)
+            # 悬空 = 源平台面 − 梯底 y2（y 向下为正）。梯子从台面穿下去时是负数，
+            # 夹到 0；真正悬空几十像素的才是「必须跳起来抓」的那种。
+            hang = max(0.0, float(bot[2]) - float(lad.y2))
             self._add(PlatformEdge(
                 from_id=bot[0].id, to_id=top[0].id, action="CLIMB_UP", cost=up_cost,
-                trigger_x=lad.x, landing_x=lad.x, target_y=top[0].y,
-                ladder_id=lad.id, is_rope=not lad.is_ladder,
+                trigger_x=axis_x, landing_x=axis_x, target_y=top[0].y,
+                ladder_id=lad.id, is_rope=not lad.is_ladder, ladder_hang=hang,
                 description="沿%s爬升 %.0fpx → P%d" % (kind, length, top[0].id)))
             self._add(PlatformEdge(
                 from_id=top[0].id, to_id=bot[0].id, action="CLIMB_DOWN", cost=dn_cost,
-                trigger_x=lad.x, landing_x=lad.x, target_y=bot[0].y,
-                ladder_id=lad.id, is_rope=not lad.is_ladder,
+                trigger_x=axis_x, landing_x=axis_x, target_y=bot[0].y,
+                ladder_id=lad.id, is_rope=not lad.is_ladder, ladder_hang=hang,
                 description="沿%s下降 %.0fpx → P%d" % (kind, length, bot[0].id)))
+
+    def _ladder_axis(self, lad) -> float:
+        """梯/绳的抓取轴：默认就是 WZ x，配置里标过的才补偏移。"""
+        key = "%d:%d" % (int(getattr(self.pg.md, "mapid", 0) or 0), int(getattr(lad, "id", 0)))
+        dx = float(self.ladder_dx.get(key, 0.0) or 0.0)
+        if dx:
+            self.ladder_dx_used.append(key)
+        return float(lad.x) + dx
 
     def _plat_near(self, x: float, y: float, lo: float, hi: float
                    ) -> Optional[Tuple[PlatformNode, float, float]]:
