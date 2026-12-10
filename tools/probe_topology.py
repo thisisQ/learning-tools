@@ -192,6 +192,42 @@ def selftest() -> int:
        "覆盖键指向不存在的边 → 记进 unmatched_overrides（不静默失效）",
        tg4b.unmatched_overrides)
 
+    # §4.2c 平跳方向必须朝目标那一侧（2026-12-10）
+    # 旧规则 `-overlap_tol(80) <= dx` 允许「落点比起跳点还靠后」的边：遗迹之墓4
+    # P5→P6 被建成 JUMP_RIGHT，起跳 -125.5、落点 -163（dx=-37.5），实跑按右跑
+    # 一步就跨出 P5 右缘掉下去 —— 用户看到的「总是从 P5 右侧走下去」。
+    md_dx = make_map(
+        [fh(1, 0, 300, 300, 300),          # 宽板 x[0,300]
+         fh(2, 220, 240, 240, 240)],       # 窄板 x[220,240]，在宽板中段上方 60px
+        [])
+    _pgdx, tgdx = build(md_dx, cfg)
+    adx = plat_by_y(_pgdx, 300)
+    bdx = plat_by_y(_pgdx, 240)
+    ck(has_action(tgdx, adx.id, bdx.id, "JUMP_RIGHT") is None,
+       "落点在起跳点左侧 → 不建 JUMP_RIGHT（dx<0 是反方向，跑过去必掉）",
+       has_action(tgdx, adx.id, bdx.id, "JUMP_RIGHT"))
+    ck(has_action(tgdx, adx.id, bdx.id, "JUMP_LEFT") is None,
+       "落点在起跳点右侧 → 不建 JUMP_LEFT（同一对的反向同理）",
+       has_action(tgdx, adx.id, bdx.id, "JUMP_LEFT"))
+
+    # §4.2d 人工禁边（配置级逃生门，2026-12-10）
+    cfg_be = dict(cfg or {})
+    ae_be = dict(cfg_be.get("action_edges") or {})
+    ae_be["bad_edges"] = [[a4.id, near4.id], [999, 888]]
+    cfg_be["action_edges"] = ae_be
+    _pgbe, tgbe = build(md4, cfg_be)
+    ck(has_action(tgbe, a4.id, near4.id, "JUMP_RIGHT") is None,
+       "人工禁边：指定平台对的动作边被剔除",
+       [(e.action, e.to_id) for e in tgbe.out.get(a4.id, [])])
+    ck(tgbe.unmatched_bad_edges == [(999, 888)],
+       "禁边编号写错 → 记进 unmatched_bad_edges（不静默无事发生）",
+       tgbe.unmatched_bad_edges)
+    ck(not any(e.from_id == a4.id and e.to_id == near4.id
+               for e in tgbe.out.get(a4.id, [])),
+       "禁边后 out 索引同步刷新（不留悬空边）",
+       [(e.from_id, e.to_id) for e in tgbe.edges
+        if (e.from_id, e.to_id) == (a4.id, near4.id)])
+
     md5 = make_map(
         [fh(1, 0, 300, 200, 300),
          fh(2, 300, 60, 500, 60)],         # 高 240px，超过 rise_max 115

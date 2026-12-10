@@ -756,7 +756,12 @@ class PlatformPatrolFSM:
                                    stop_event=self.owner.stop_event):
                     if m.last_walk_priority_interrupted:
                         return False
-            return m.jump_step(direction, get_player_y=gety, hold_after=False)
+            return m.jump_step(direction, get_player_y=gety, hold_after=False,
+                               get_player_x=getx,
+                               tag="P%d→P%d %s(起跳线%.0f 落点%.0f)"
+                                   % (e.from_id, e.to_id, e.action,
+                                      float(line) if line is not None else 0.0,
+                                      float(e.landing_x) if e.landing_x is not None else 0.0))
 
         if e.action == "JUMP_UP":
             if e.takeoff_x is not None:
@@ -765,7 +770,9 @@ class PlatformPatrolFSM:
                                    stop_event=self.owner.stop_event):
                     if m.last_walk_priority_interrupted:
                         return False
-            return m.jump_step(None, stationary=True, get_player_y=gety)
+            return m.jump_step(None, stationary=True, get_player_y=gety,
+                               get_player_x=getx,
+                               tag="P%d→P%d JUMP_UP" % (e.from_id, e.to_id))
 
         if e.action in ("CLIMB_UP", "CLIMB_DOWN"):
             if e.trigger_x is None:

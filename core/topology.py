@@ -37,6 +37,13 @@ from .platformgraph import LadderRopeNode, PlatformGraph, PlatformNode
 # 同层判定：|Δy| 小于它说明两个平台其实是一条（聚类没并上，跳过去没意义）
 _FLAT_EPS = 8.0
 
+# 平跳的方向容差：dx 是「落点 - 起跳点」的带符号横向距离，跑到目标那一侧
+# 必须是正的。原来用 overlap_tol(80) 当负向容差，于是「目标在反方向」的边也能
+# 建出来：遗迹之墓4 P5→P6 标成 JUMP_RIGHT，起跳 -125.5、落点 -163（dx=-37.5），
+# 执行时向右跳一步就跨出 P5 右缘掉下去 —— 用户 2026-12-10 实跑「总是从 P5 右侧
+# 走下去」的另一半原因。留 -5 只是吃掉「落点几乎正对起跳点」的浮点边界。
+_DX_BACK = -5.0
+
 
 # --------------------------------------------------------------------------- §2.3
 @dataclass
@@ -119,12 +126,25 @@ class TopologyGraph:
                 continue
         self.unmatched_overrides: List[str] = []
 
+        # 人工禁边（配置级逃生门，默认空）：[[from_id, to_id], ...]，建图后剔除。
+        # 用于「几何上确实建出来了、但物理上过不去」的边 —— 例如遗迹之墓4
+        # P5→P27（+64px）横向只有 48.5px 的滞空余量，落点差 5px 必空。
+        # 不写死特判：编号进入 config.json，换图/换规则后还能核对是不是写错了。
+        self.bad_edges: List[Tuple[int, int]] = []
+        for pair in (ae.get("bad_edges") or []):
+            try:
+                self.bad_edges.append((int(pair[0]), int(pair[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        self.unmatched_bad_edges: List[Tuple[int, int]] = []
+
         self.pg = pg
         self.edges: List[PlatformEdge] = []
         self.out: Dict[int, List[PlatformEdge]] = defaultdict(list)
         self._by_id: Dict[int, PlatformNode] = {p.id: p for p in pg.platforms}
         self.build()
         self._apply_takeoff_override()
+        self._apply_bad_edges()
 
     @classmethod
     def of(cls, pg: PlatformGraph, cfg: Optional[dict] = None) -> "TopologyGraph":
@@ -159,6 +179,10 @@ class TopologyGraph:
             if old is None or e.cost < old.cost:
                 uniq[k] = e
         self.edges = list(uniq.values())
+        self._reindex()
+
+    def _reindex(self) -> None:
+        """按 edges 重建 out 索引（出边按 cost 升序）。"""
         self.out = defaultdict(list)
         for e in self.edges:
             self.out[e.from_id].append(e)
@@ -204,6 +228,24 @@ class TopologyGraph:
                 e.takeoff_x_range = (vx, vx)
                 e.description += "（起跳点人工覆盖 %+.0f→%+.0f）" % (
                     float(old) if old is not None else 0.0, vx)
+
+    def _apply_bad_edges(self) -> None:
+        """按配置剔除指定边（配置级逃生门，默认空）。
+
+        `action_edges.bad_edges = [[5, 27]]` 表示建图后删掉 P5→P27 的所有动作边
+        （同编号不同动作一起删，因为几何不过去是平台对的问题，不是动作选错）。
+        命中不了的编号记进 `unmatched_bad_edges`，避免编号写错后静默无事发生。
+        """
+        if not self.bad_edges:
+            return
+        dead = set(self.bad_edges)
+        present = {(e.from_id, e.to_id) for e in self.edges}
+        for k in self.bad_edges:
+            if k not in present:
+                self.unmatched_bad_edges.append(k)
+        self.edges = [e for e in self.edges
+                      if (e.from_id, e.to_id) not in dead]
+        self._reindex()
 
     # ---------------------------------------------------------------- §4.1 下跳
     def _build_down(self, ps: Sequence[PlatformNode]) -> None:
@@ -287,7 +329,7 @@ class TopologyGraph:
                     land = max(b.x_min + inset, b.x_min + 5.0)
                     land = min(land, b.x_max - 5.0)
                     dx = land - takeoff_r
-                    if -tol <= dx <= run and land >= a.x_max - tol:
+                    if _DX_BACK <= dx <= run and land >= a.x_max - tol:
                         cost = (float(c["cost_base"])
                                 + max(0.0, dx) / run * float(c["cost_dist"])
                                 + max(0.0, -dy) / rise * float(c["cost_rise"]))
@@ -304,7 +346,7 @@ class TopologyGraph:
                     land = min(b.x_max - inset, b.x_max - 5.0)
                     land = max(land, b.x_min + 5.0)
                     dx = takeoff_l - land
-                    if -tol <= dx <= run and land <= a.x_min + tol:
+                    if _DX_BACK <= dx <= run and land <= a.x_min + tol:
                         cost = (float(c["cost_base"])
                                 + max(0.0, dx) / run * float(c["cost_dist"])
                                 + max(0.0, -dy) / rise * float(c["cost_rise"]))
