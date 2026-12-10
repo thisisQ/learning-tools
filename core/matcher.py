@@ -212,7 +212,9 @@ class Matcher:
         self.coarse_mask = bool(dc.get("coarse_mask", True))
         self.coarse_topk = max(1, int(dc.get("coarse_topk", 3)))
         self.peak_dist = max(2, int(dc.get("peak_min_dist", 10)))
-        self.verify_gate = float(dc.get("verify_gate", 0.28))
+        # 兜底值跟 config.py 的 mobdetect.verify_gate 保持一致（单一真值），
+        # 两边不一致时「dc 缺字段」的行为会静默退回旧门槛，很难查。
+        self.verify_gate = float(dc.get("verify_gate", 0.42))
         self.verify_blocks = max(1, int(dc.get("verify_blocks", 3)))
         # 精检只认 CCORR（03 §4 的判据就是它），分数足够高才放行。
         self.fine_gate = float(dc.get("fine_gate", 0.75))
