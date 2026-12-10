@@ -73,7 +73,8 @@ STATE_FPS = 5.0       # 右侧数值刷新率
 
 # 测谎自动暂停（用户 2026-12-10）：认出提示图就冻结按键，测谎结束再恢复打怪。
 # 5Hz 够用：提示图在公告段持续 2.6s（实测 g9 帧 0~135），有 13 次机会。
-LIE_POLL_DT = 0.2     # 检测间隔（秒）
+LIE_POLL_DT = 0.1     # 检测间隔（秒）。确认框实测只存在 0.65s（被手动点掉时更短），
+                      # 5Hz 只够采 3 次，10Hz 提到 6 次；单次 match 3~4ms，10Hz 占 4% 单核
 LIE_HOLD_MAX = 40.0   # 兜底：提示 2.6s + 测谎 18~22s + 结果框，40s 一定够
 
 # 测谎程序（UnifiedMonitor）。它启动后自己加载 11s 模型，然后作为客户端连 24910；
@@ -1769,6 +1770,8 @@ class HudWindow(QMainWindow):
         self._lie_next_t = 0.0               # 下一次检测时刻（5Hz 节流）
         self._lie_deadline = 0.0             # 等测谎结束的兜底时刻
         self._lie_score = 0.0                # 最近一次匹配分，日志里好对账
+        self._lie_geom = None                # liebridge.ClientGeometry（判前台用，懒建）
+        self._lie_fg_warn = 0.0              # 「框在但没前台」日志节流
         # 内嵌桥接：打开控制台就把测谎链路拉起来（用户 2026-12-10）
         self._driver = None                  # 打怪与测谎共用的 InputDriver（提前打开 COM5）
         self._bridge = None                  # core.liebridge.Bridge 实例
@@ -2708,7 +2711,14 @@ class HudWindow(QMainWindow):
             hit, sc = liewatch.match_confirm(frame)
             self._lie_score = sc
             if hit:
-                self._lie_resume("确认框 %.3f" % sc)
+                # 抓屏抓的是屏幕像素：压在游戏上面的窗口内容也会进画面，
+                # 而 liebridge 实测过那个「缩略图给出 0.0017 假阳性」的坑。
+                # 不在前台就不恢复 —— 否则键会打到前台那个别的程序上。
+                if self._lie_is_foreground():
+                    self._lie_resume("确认框 %.3f" % sc)
+                elif now - self._lie_fg_warn >= 5.0:
+                    self._lie_fg_warn = now
+                    self.on_log("[测谎] 看到确认框但游戏不在前台，先不恢复打怪")
             elif now >= self._lie_deadline:
                 self._lie_resume("兜底 %.0fs 到点" % LIE_HOLD_MAX)
             return
@@ -2723,6 +2733,17 @@ class HudWindow(QMainWindow):
         self.eng.set_paused(True)
         self.title.setText("测谎中 · 已暂停打怪")
         self.on_log("[测谎] 看到提示图（%.3f）：已暂停按键，等测谎结束" % sc)
+
+    def _lie_is_foreground(self) -> bool:
+        """游戏窗口是不是在前台。桥接模块缺失时返回 True（不拦，宁可恢复也别卡死）。"""
+        try:
+            from core.liebridge import ClientGeometry, game_is_foreground
+        except Exception:
+            return True
+        if self._lie_geom is None:
+            win = (self.cfg.get("lie") or {}).get("window", "北斗")
+            self._lie_geom = ClientGeometry(win)
+        return game_is_foreground(self._lie_geom)
 
     def _lie_resume(self, why: str) -> None:
         self._lie_hold = False

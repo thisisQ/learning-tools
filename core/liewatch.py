@@ -111,22 +111,34 @@ def match_lie(frame, thr: float = LIE_THR, tpl_path: Optional[str] = None,
     return bool(mx >= thr), float(mx)
 
 
+def match_button(roi, thr: float = CONFIRM_THR, tpl_path: Optional[str] = None):
+    """在**给定区域**里找确认按钮，不再二次裁比例 ROI。
+
+    返回 (是否命中, 最小差异分, 左上角坐标)。
+    `match_confirm()`（主线程，整帧 → 比例 ROI）和 `liebridge.ConfirmWatcher`
+    （桥接线程，抓屏时已经裁成 400x240）都走这一个判据，避免两处口径走偏。
+    """
+    cv2 = _cv2()
+    g = _gray(roi)
+    tg, mask = _tpl(tpl_path or CONFIRM_TPL)
+    if g.shape[0] < tg.shape[0] or g.shape[1] < tg.shape[1]:
+        return False, 9.9, (0, 0)
+    if mask is None:
+        r = cv2.matchTemplate(g, tg, cv2.TM_SQDIFF_NORMED)
+    else:
+        r = cv2.matchTemplate(g, tg, cv2.TM_SQDIFF_NORMED, mask=mask)
+    mn, _mx, mnl, _mxl = cv2.minMaxLoc(r)
+    return bool(mn <= thr), float(mn), mnl
+
+
 def match_confirm(frame, thr: float = CONFIRM_THR,
                   tpl_path: Optional[str] = None) -> Tuple[bool, float]:
     """中央区域找「确认」按钮。返回 (是否命中, 最小差异分；越小越像)。"""
-    cv2 = _cv2()
     g = _gray(frame)
-    tg, mask = _tpl(tpl_path or CONFIRM_TPL)
     h, w = g.shape[:2]
     roi = g[int(h * ROI[1]):int(h * ROI[3]), int(w * ROI[0]):int(w * ROI[2])]
-    if roi.shape[0] < tg.shape[0] or roi.shape[1] < tg.shape[1]:
-        return False, 9.9
-    if mask is None:
-        r = cv2.matchTemplate(roi, tg, cv2.TM_SQDIFF_NORMED)
-    else:
-        r = cv2.matchTemplate(roi, tg, cv2.TM_SQDIFF_NORMED, mask=mask)
-    mn, _mx, _mnl, _mxl = cv2.minMaxLoc(r)
-    return bool(mn <= thr), float(mn)
+    hit, sc, _loc = match_button(roi, thr=thr, tpl_path=tpl_path)
+    return hit, sc
 
 
 def templates_ok() -> Tuple[bool, str]:

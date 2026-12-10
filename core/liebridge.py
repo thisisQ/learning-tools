@@ -27,6 +27,8 @@ import time
 from ctypes import wintypes
 from typing import Optional, Tuple
 
+from . import liewatch
+
 # 必须在任何窗口 API 之前设，见文件头「坑 2」
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)      # PER_MONITOR_AWARE
@@ -105,6 +107,28 @@ class ClientGeometry:
         return self._hwnd or 0
 
 
+def game_is_foreground(geom: "ClientGeometry") -> bool:
+    """前台窗口是不是我们盯的那个游戏窗口。
+
+    抓屏抓的是**屏幕像素**（`ScreenCapture` 的 `_base_region` 拿客户区屏幕矩形），
+    所以压在游戏上面的窗口内容会混进画面 —— 本文件 `ConfirmWatcher` 的注释里记着
+    WorkBuddy 文件列表缩略图曾给出 0.0017 的完美假阳性。
+
+    因此两处都必须过这一关：桥接发 ESC 之前（否则按键打到别的程序上）、
+    以及控制台判定「测谎结束该恢复打怪」之前（否则框还在就把键盘放开了）。
+    """
+    fg = user32.GetForegroundWindow()
+    if not fg:
+        return False
+    h = geom.hwnd
+    if h and fg == h:
+        return True
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(fg, buf, 256)
+    t = buf.value or ""
+    return bool(t) and geom.title in t and "服务" not in t
+
+
 class ConfirmWatcher:
     """测谎结束的确认框：画面里出现「确认」按钮，就发一次 ESC 把它关掉。
 
@@ -153,9 +177,7 @@ class ConfirmWatcher:
         self.verbose = verbose
 
         self._stop = threading.Event()
-        self._cv2 = None
-        self._tpl = None
-        self._mask = None
+        self.tpl_path = tpl_path
         self._roi_key = None
         self._cap = None
 
@@ -170,55 +192,32 @@ class ConfirmWatcher:
 
     # ------------------------------------------------------------ 模板
     def _load(self, tpl_path: str) -> None:
+        """只探测模板能不能读：真正的加载、alpha 掩膜、缓存都由 `liewatch` 统一管。
+
+        以前这里自己 imdecode 一份模板，跟 `liewatch` 同一条判据写了两遍，
+        改阈值要改两处（2026-12-10 合并）。现在两边只共用 `liewatch.match_button`。
+        """
         try:
-            import cv2
-            import numpy as np
-        except Exception as e:      # 没装 cv2 就整体禁用，不要让桥接挂掉
-            print("[esc] 没有 cv2/numpy，确认框检测关闭：%r" % (e,), flush=True)
+            tg, _mask = liewatch._tpl(tpl_path)
+        except Exception as e:      # 缺 cv2 / 文件不在，都只关这项功能，不拖垮桥接
+            print("[esc] 确认框模板不可用：%s —— 确认框检测关闭（%r）"
+                  % (tpl_path, e), flush=True)
             return
-        try:
-            raw = cv2.imdecode(np.fromfile(tpl_path, dtype=np.uint8),
-                               cv2.IMREAD_UNCHANGED)
-        except Exception as e:
-            print("[esc] 读模板失败 %r: %r" % (tpl_path, e), flush=True)
-            return
-        if raw is None:
-            print("[esc] 模板不存在或读不了：%r —— 确认框检测关闭" % (tpl_path,), flush=True)
-            return
-        if raw.ndim == 2:
-            raw = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGRA)
-        elif raw.shape[2] == 3:
-            raw = cv2.cvtColor(raw, cv2.COLOR_BGR2BGRA)
-        self._cv2 = cv2
-        self._tpl = cv2.cvtColor(raw[:, :, :3], cv2.COLOR_BGR2GRAY)
-        # alpha 用来抠掉圆角透明区：不抠的话那圈 RGB=0 会把分数带偏
-        self._mask = (raw[:, :, 3] >= 128).astype(np.uint8) * 255
         self.enabled = True
         print("[esc] 确认框模板 %dx%d 已载入  阈值=%.3f  %.0fHz  冷却=%.1fs%s"
-              % (self._tpl.shape[1], self._tpl.shape[0], self.thr, self.hz,
+              % (tg.shape[1], tg.shape[0], self.thr, self.hz,
                  self.cooldown,
                  "  [PEEK 只看不按]" if self.peek else ""), flush=True)
 
     # ------------------------------------------------------------ 判据
     def _match(self, frame):
-        g = (self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2GRAY)
-             if frame.ndim == 3 else frame)
-        r = self._cv2.matchTemplate(g, self._tpl,
-                                    self._cv2.TM_SQDIFF_NORMED, mask=self._mask)
-        mn, _, mnl, _ = self._cv2.minMaxLoc(r)
-        return float(mn), mnl
+        """frame 在 run() 里已经裁成中央 400x240，直接匹配，不再套比例 ROI。"""
+        _hit, score, loc = liewatch.match_button(frame, thr=self.thr,
+                                                tpl_path=self.tpl_path)
+        return score, loc
 
     def _game_is_foreground(self) -> bool:
-        fg = user32.GetForegroundWindow()
-        if not fg:
-            return False
-        h = self.geom.hwnd
-        if h and fg == h:
-            return True
-        buf = ctypes.create_unicode_buffer(256)
-        user32.GetWindowTextW(fg, buf, 256)
-        t = buf.value or ""
-        return bool(t) and self.geom.title in t and "服务" not in t
+        return game_is_foreground(self.geom)
 
     # ------------------------------------------------------------ 线程
     def run(self) -> None:
