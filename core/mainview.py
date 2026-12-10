@@ -82,6 +82,7 @@ class MainViewResult:
     reject: str = ""            # 未找到时的原因（02 §3.4 诊断）
     zone_used: bool = False     # 本帧是否追加过六分区兜底（诊断：区分漏票/锁错）
     cand_parts: str = ""        # 命中簇投票的部件名，如 "left+full"
+    rescued: bool = False       # 本帧是由 ±24px 局部精检兜底救回的（票源 prev）
 
     def describe(self) -> str:
         if not self.player_found:
@@ -1049,6 +1050,7 @@ class MainViewDetector:
         res.feet_y = feet
         res.zone_used = bool(found.get("zone", 0))
         res.cand_parts = "+".join(found["parts"])
+        res.rescued = found["parts"] == ("prev",)
         res.proc_time_ms = (time.perf_counter() - t0) * 1000
         self.last = res
         return res
