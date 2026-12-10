@@ -124,6 +124,10 @@ class WorldState:
     target: Optional[object] = None                       # tracker.MonsterTarget
     platform_id: Optional[int] = None                     # 已知当前平台就填
     grounded: bool = True
+    # 视觉层已经把这一帧吸附到「绳」上（WorldPos.snap == "ladder"）。
+    # 抓绳/爬绳的起手判据要用它，不能只看 x 距离：站在台面上、或者刚走到绳底
+    # 还没起跳时，x 也可能落在绳轴附近，那两种情况下按 up/down 都不会动。
+    climbing: bool = False
 
     # ---- 便捷判定
     def fresh_target(self):
@@ -623,6 +627,35 @@ class PlatformPatrolFSM:
         dist = abs(float(tx) - float(cur))
         return max(base, dist / max(1.0, self.walk_speed) * 1.6)
 
+    def _rope_under(self, pid: Optional[int], x: Optional[float] = None):
+        """这块平台有没有「穿下去」的绳/梯（返回 LadderRopeNode 或 None）。
+
+        判据两条：
+          绳顶 y1 与台面基本同高（|Δ| <= 40）—— 绳是从这块台面穿下去的；
+          绳的 x 落在台面范围内（两边各留 20px）—— 站在这块板上就能走到它旁边。
+        **不按 trigger_x 找**：P31→P1 的 DOWN_JUMP 边 trigger_x 是 None，
+        按它找永远查不到；按平台找才发现 P31 上有 L8（x=784、绳顶 -13、台面 -15）。
+        x 给了就取离它最近的那根，省得从这头走到那头。
+        """
+        if self.topo is None or getattr(self.topo, "pg", None) is None:
+            return None
+        node = self.owner.platform_node(pid) if pid is not None else None
+        if node is None:
+            return None
+        cands = []
+        for lad in self.topo.pg.ladders:
+            if abs(float(lad.y1) - float(node.y)) > 40.0:
+                continue
+            if not (float(node.x_min) - 20.0 <= float(lad.x)
+                    <= float(node.x_max) + 20.0):
+                continue
+            cands.append(lad)
+        if not cands:
+            return None
+        if x is None:
+            return cands[0]
+        return min(cands, key=lambda l: abs(float(l.x) - float(x)))
+
     def _run_edge(self, e: PlatformEdge, ws: WorldState,
                   allow_interrupt: bool = True) -> bool:
         """执行一条动作边。动作一旦开始就锁死，不再让怪打断。
@@ -647,6 +680,31 @@ class PlatformPatrolFSM:
 
         if e.action == "DOWN_JUMP":
             tx = _mid(e.trigger_x_range) if e.trigger_x_range else e.trigger_x
+            # 这块台面上有「穿下去」的绳就先走过去滑下来，不下跳（2026-12-10）。
+            # P31 台面 -15、L8 绳顶 -13（贴着台面）、绳长 212px：这种地形下跳是
+            # 错的 —— 跳起来在半空抓不到绳，还会横向漂出去；而 down_jump 的判据
+            # 只看「y 变大 40px」，抓着绳往下滑也能凑够，日志会谎报成功。
+            # 注意**不依赖 trigger_x**：P31→P1 这条 DOWN_JUMP 边的 trigger_x 是
+            # None，按它找绳永远查不到，只能按平台找。
+            if e.target_y is not None:
+                rope = self._rope_under(e.from_id, m._safe_x(getx))
+                if rope is not None:
+                    if not m.walk_to_x(rope.x, getx, tolerance=18,
+                                       platform_bounds=bounds,
+                                       interrupt=inter,
+                                       timeout_sec=self._walk_timeout(rope.x),
+                                       stop_event=self.owner.stop_event):
+                        if m.last_walk_priority_interrupted:
+                            return False
+                    self.log("[换图] DOWN_JUMP 改走%s下滑 x=%.0f（绳顶 %.0f，台面 %.0f）"
+                             % ("梯" if getattr(rope, "is_ladder", False) else "绳",
+                                float(rope.x), float(rope.y1),
+                                float(self.owner.platform_node(e.from_id).y)))
+                    return m.climb_ladder(rope.x, e.target_y, getx, gety,
+                                          platform_bounds=bounds,
+                                          stop_event=self.owner.stop_event,
+                                          direction="down",
+                                          on_rope=bool(getattr(ws, "climbing", False)))
             if tx is None:
                 return False
             if not m.walk_to_x(tx, getx, tolerance=18, platform_bounds=bounds,
@@ -683,7 +741,9 @@ class PlatformPatrolFSM:
                 return False
             return m.climb_ladder(e.trigger_x, e.target_y, getx, gety,
                                   platform_bounds=bounds,
-                                  stop_event=self.owner.stop_event)
+                                  stop_event=self.owner.stop_event,
+                                  direction=("down" if e.action == "CLIMB_DOWN" else "up"),
+                                  on_rope=bool(getattr(ws, "climbing", False)))
 
         self.log("[巡航] 未知动作边 %s" % e.action)
         return False

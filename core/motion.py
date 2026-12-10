@@ -508,16 +508,25 @@ class MotionController:
             return True                       # 没有坐标源，只能按下发成功算
         t0 = _now()
         best = y0
+        ok = False
         while _now() - t0 < timeout:
             y = self._safe_y(get_y)
             if y is not None:
                 if best is None:
                     best = y
                 if y - best >= drop_min:
-                    return True
+                    ok = True
+                    break
                 best = max(best, y)
             time.sleep(0.02)
-        return False
+        # 原来这里一行日志都没有：下跳到底掉没掉、掉了多少，日志里查不到，
+        # 只能从「下一段又变成 CLIMB_UP」反推失败。2026-12-10 补上。
+        self.log("[动作] 下跳 y=%s→%s（%.0fpx，需 %.0f）%s"
+                 % ("?" if y0 is None else "%.0f" % y0,
+                    "?" if best is None else "%.0f" % best,
+                    ((best - y0) if (best is not None and y0 is not None) else 0.0),
+                    drop_min, "成功" if ok else "失败"))
+        return ok
 
     # ---------------------------------------------------------------- §4.4 爬绳
     def _align_ladder(self, ladder_x, get_player_x, platform_bounds, stop_event) -> bool:
@@ -698,6 +707,61 @@ class MotionController:
         self.release_dir()            # 只松左右，up 保留
         return self._await_grab(get_y, y0, stop_event)
 
+    def _grab_ladder_down(self, get_y, stop_event=None,
+                          hold: float = 0.40) -> bool:
+        """向下抓绳：站在台面/绳顶时按住 Down，顺着绳子滑下去。
+
+        和 `_grab_ladder`（按 Up + 起跳）完全相反 —— 绳是从台面穿下去的，
+        向下不需要跳，按住 Down 就会抓住下滑。判据是 y **变大**（屏幕更靠下）。
+        按住不放由调用方的爬行监控接着维持（含 2s 看门狗重发）。
+        """
+        y0 = self._safe_y(get_y)
+        try:
+            self._down("down")
+        except Exception as e:
+            self.log("[动作] 按下 Down 抓绳失败: %s" % e)
+            return False
+        t0 = _now()
+        ok = False
+        while _now() - t0 < float(hold):
+            if stop_event is not None and stop_event.is_set():
+                break
+            y = self._safe_y(get_y)
+            if y is not None and y0 is not None and y > y0 + 1.0:
+                ok = True
+                break
+            time.sleep(0.03)
+        y1 = self._safe_y(get_y)
+        self.log("[动作] 向下抓绳%s y=%s→%s"
+                 % ("成功" if ok else "按 Down 后没下滑",
+                    "?" if y0 is None else "%.0f" % y0,
+                    "?" if y1 is None else "%.0f" % y1))
+        return ok
+
+    def _wait_still(self, get_y, seconds: float, need: int = 3,
+                    eps: float = 1.0) -> Optional[float]:
+        """等 y 真正停稳（连续 need 帧变化 ≤ eps），返回最后的读数。
+
+        `_wait_on_floor` 是「贴住台面就提前走」的单边判据，只适合向上翻越；
+        向下落定时没有「贴台面」这种参照（人可能停在绳底、也可能站上台面），
+        只能用「不动了」来判。
+        """
+        t_end = _now() + float(seconds)
+        last = None
+        stable = 0
+        while _now() < t_end:
+            y = self._safe_y(get_y)
+            if y is not None:
+                if last is not None and abs(float(y) - float(last)) <= float(eps):
+                    stable += 1
+                    if stable >= int(need):
+                        return y
+                else:
+                    stable = 0
+                last = y
+            time.sleep(0.03)
+        return last
+
     def _wait_on_floor(self, get_y, target_y, seconds: float,
                        tol: float) -> Optional[float]:
         """每 30ms 看一眼 y，已经站稳在台面（y 不低于台面 - tol 且不动）就提前退出。
@@ -735,9 +799,27 @@ class MotionController:
                      get_player_y: Optional[Callable[[], Optional[float]]] = None,
                      platform_bounds: Optional[tuple] = None,
                      stop_event=None,
-                     timeout_sec: Optional[float] = None) -> bool:
-        """对齐 → 起跳抓绳 → 往上爬 → 到顶翻越。返回是否爬上去了。"""
+                     timeout_sec: Optional[float] = None,
+                     direction: str = "up",
+                     on_rope: bool = False) -> bool:
+        """对齐 → 抓绳 → 沿绳爬 → 到端翻越。返回是否真的到了目标台面。
+
+        direction:
+          "up"   按 Up 往上爬，到顶后保持一下让客户端把人抬上台面（原行为）
+          "down" 按 Down 顺着绳子滑下去。**不要跳**——绳从台面穿下去，站在
+                 台面/绳顶按住 Down 就会抓住下滑（2026-12-10 P31→P1）。
+                 原来这里只按 Up，CLIMB_DOWN 被当成「往上爬」，永远不可能成功。
+
+        on_rope:
+          视觉层这一帧已经把人吸附到绳上（WorldPos.snap == "ladder"）。
+          此时左右方向键在客户端里无效，再跑 _align_ladder 必然超时 ——
+          实测就是「走位 目标+784 实到+767 差+17 | 2.51s 超时」然后原地重来。
+          所以只要人真挂在绳上（**不能只看 x 距离**：站在台面上时 x 也在绳轴
+          附近，那时按 up/down 都不动），就跳过对齐与起跳。
+        """
         c = self.c_climb
+        down = (direction == "down")
+        key = "down" if down else "up"
         timeout = float(c["climb_timeout"] if timeout_sec is None else timeout_sec)
         self.stats["climb"] += 1
 
@@ -752,9 +834,20 @@ class MotionController:
         # 斜跳优先（见 _diag_grab）：距离够远才有助跑空间，否则退回垂直抓绳。
         x0 = self._safe_x(get_player_x)
         lead = float(c.get("diag_lead", 30.0))
+        # 已经在绳上：跳过对齐与起跳（见 docstring 的 on_rope）。距离只作为
+        # 第二道闸 —— 吸附到绳上说明 x 本来就在绳轴附近，但要防「吸附滞后、
+        # 人其实还在隔壁绳」这种情况。
+        if (on_rope and x0 is not None
+                and abs(float(ladder_x) - float(x0)) <= float(c.get("on_rope_tol", 30.0))):
+            self.log("[动作] 已在绳上 x=%.0f（绳 %.0f），跳过对齐与起跳，直接向%s"
+                     % (float(x0), float(ladder_x), "下" if down else "上"))
+            grabbed = True
         far_enough = (x0 is not None
                       and abs(float(ladder_x) - float(x0)) > lead + 10.0)
-        if bool(c.get("diag_grab", True)) and far_enough:
+        # 斜跳只用于向上抓绳：向下是从台面/绳顶直接滑下去，助跑斜跳毫无意义，
+        # 反而会横向漂出去抓空。
+        if (not grabbed and not down
+                and bool(c.get("diag_grab", True)) and far_enough):
             if self._diag_grab(ladder_x, x0, get_player_x, get_player_y,
                                platform_bounds, stop_event):
                 grabbed = True
@@ -767,17 +860,28 @@ class MotionController:
                 return False
             # 起跳前把左右清干净：带着方向键起跳会横向漂 80~190px，抓不住绳
             self.release_dir()
-            y0 = self._safe_y(get_player_y)
-            if self._grab_ladder(get_player_y, y0, stop_event):
-                grabbed = True
-                break
-            self._up("up")
+            if down:
+                if self._grab_ladder_down(get_player_y, stop_event):
+                    grabbed = True
+                    break
+                # 没滑下去就把 Down 松开：不然下一轮 _align_ladder 的走位会在
+                # 「Down 一直按着」的状态下做，人可能被绳粘住走不动。
+                self._up("down")
+            else:
+                y0 = self._safe_y(get_player_y)
+                if self._grab_ladder(get_player_y, y0, stop_event):
+                    grabbed = True
+                    break
+                self._up("up")
             if tries < total:
                 self.stats["climb_retry"] += 1
-            self.log("[动作] 抓绳没抓住（跳完落回）@x=%.0f 第%d/%d次"
-                     % (float(ladder_x), tries, total))
+            self.log("[动作] %s抓绳没抓住（%s）@x=%.0f 第%d/%d次"
+                     % ("向下" if down else "向上",
+                        "按 Down 后没下滑" if down else "跳完落回",
+                        float(ladder_x), tries, total))
         if not grabbed:
-            self.log("[动作] 抓绳失败（跳了 %d 次）@x=%.0f" % (tries, float(ladder_x)))
+            self.log("[动作] %s抓绳失败（试了 %d 次）@x=%.0f"
+                     % ("向下" if down else "向上", tries, float(ladder_x)))
             return False
 
         # 3) 爬行监控：每 100ms 看 Y 是否还在降；连续 2s 不动先判「到顶」
@@ -805,31 +909,38 @@ class MotionController:
         try:
             while not reached and _now() - t0 < timeout:
                 if stop_event is not None and stop_event.is_set():
-                    self._up("up")
+                    self._up(key)
                     return False
                 if _now() - refresh_t > _REFRESH_SEC:
                     try:
-                        self._down("up")
+                        self._down(key)
                         self.stats["rekey"] += 1
                     except Exception as e:
-                        self.log("[动作] 重发 up 失败: %s" % e)
+                        self.log("[动作] 重发 %s 失败: %s" % (key, e))
                     refresh_t = _now()
                 y = self._safe_y(get_player_y)
                 if y is not None:
-                    if last_y is not None and y < last_y - 1.0:
+                    moved = (y > last_y + 1.0) if down else (y < last_y - 1.0)
+                    if last_y is not None and moved:
                         last_move = _now()
                         last_y = y
                     elif _now() - last_move > stall_sec:
-                        # 停住有两种：到顶（撞进平台底沿，正常）和脱绳（半路掉了）。
-                        # 原来只有「判脱绳」一条，于是到顶也被当成失败 → 松 Up →
-                        # 人滑下去（用户看到的就是「爬到顶被怪撞下来」）。
-                        if (target_y is not None
-                                and float(y) <= float(target_y) + top_tol):
-                            self.log("[动作] 爬绳到顶 y=%.0f，距台面 %.0f（≤%.0f）→ 翻越"
-                                     % (float(y), float(y) - float(target_y), top_tol))
+                        # 停住有两种：到端（撞进平台边缘，正常）和脱绳（半路掉了）。
+                        # y 轴向下为正，所以「到端」的判据两个方向是反的：
+                        #   向上 → y 已经爬到台面附近（≤ target_y + top_tol）
+                        #   向下 → y 已经滑到台面附近（≥ target_y - top_tol）
+                        # 沿用原来那条单边判据（不加 abs）是刻意的：高层平台视觉 Y
+                        # 有负向死区，abs 会被卡成恒假。
+                        near = (target_y is not None
+                                and (float(y) >= float(target_y) - top_tol if down
+                                     else float(y) <= float(target_y) + top_tol))
+                        if near:
+                            self.log("[动作] 沿绳到端 y=%.0f（目标 %.0f，差 %+.0f，≤%.0f）→ 收尾"
+                                     % (float(y), float(target_y),
+                                        float(y) - float(target_y), top_tol))
                             reached = True
                         else:
-                            self.log("[动作] 爬绳停滞 %.1fs，判脱绳 y=%s"
+                            self.log("[动作] 沿绳停滞 %.1fs，判脱绳 y=%s"
                                      % (stall_sec, y))
                         break
                 time.sleep(float(c["check_sec"]))
@@ -838,7 +949,8 @@ class MotionController:
             # 2026-12-02 实测（`_flip_test.py` 两次）：继续按住 up 时人从 -87
             # 自己站到 -85；原来是「先松 up 再 tap 跳」，松得太早，跳起来一下
             # 就落回绳上（-58），截图里人挂在台面下沿。所以到顶后先保持住。
-            if reached:
+            # 向下则相反：按住 down 会一直往下滑，到端就得立刻松，不能等。
+            if reached and not down:
                 # 原来死等 0.45s，改成每 30ms 看 y：站上台面就立刻松手。
                 # **单边判据修好之后这里会真的提前退出**（原来 abs() 被负向死区
                 # 卡成恒假），所以把实际保持了多久记下来：万一「保持 up」的时间
@@ -848,29 +960,48 @@ class MotionController:
                                     float(c.get("top_hold_sec", 0.45)),
                                     float(c.get("top_land_tol", 12.0)))
                 hold_used = _now() - _th
-            self._up("up")
+            self._up(key)
 
-        # 4) 到顶验收：松 Up 后等落定，读 y 确认真的站在台面上，而不是挂在绳上。
+        # 4) 到端验收：松键后等落定，读 y 确认真的站在台面上，而不是挂在绳上。
         #    原来这里只打日志、不判断，翻越失败也 return True（谎报成功）。
         if reached:
-            # 松手后等落定：同样轮询，y 一贴住台面就走，不再固定死等 0.45s
-            _tl = _now()
-            self._wait_on_floor(get_player_y, target_y,
-                                float(c.get("top_land_sec", 0.45)),
-                                float(c.get("top_land_tol", 12.0)))
-            land_used = _now() - _tl
-            y_after = self._safe_y(get_player_y)
-            if y_after is not None and target_y is not None:
-                diff = float(y_after) - float(target_y)
-                tol = float(c.get("top_land_tol", 12.0))
-                self.log("[动作] 翻越后 y=%.0f（台面 %.0f，差 %+.0f）"
-                         " 保持%.2fs 落定%.2fs"
-                         % (float(y_after), float(target_y), diff,
-                            hold_used, land_used))
-                if diff > tol:
-                    self.log("[动作] 没站上台面（差 %.0f > %.0f），判翻越失败"
-                             % (diff, tol))
-                    return False
+            if down:
+                # 向下**不能**套 _wait_on_floor：那条判据是单边向上的
+                # （`y - target_y <= tol` 就算站上台面），向下滑的时候一开始就
+                # 成立，人刚离绳就提前松键、停在半空，然后被判成功。
+                # 这里改成「等 y 真正停稳」再核对落点。
+                _tl = _now()
+                self._wait_still(get_player_y, float(c.get("down_land_sec", 0.8)))
+                land_used = _now() - _tl
+                y_after = self._safe_y(get_player_y)
+                if y_after is not None and target_y is not None:
+                    diff = float(y_after) - float(target_y)
+                    tol = float(c.get("top_land_tol", 12.0))
+                    self.log("[动作] 下绳后 y=%.0f（台面 %.0f，差 %+.0f）落定%.2fs"
+                             % (float(y_after), float(target_y), diff, land_used))
+                    if diff < -tol:
+                        self.log("[动作] 没下到台面（差 %.0f < -%.0f，还挂在半空），"
+                                 "判下绳失败" % (diff, tol))
+                        return False
+            else:
+                # 松手后等落定：同样轮询，y 一贴住台面就走，不再固定死等 0.45s
+                _tl = _now()
+                self._wait_on_floor(get_player_y, target_y,
+                                    float(c.get("top_land_sec", 0.45)),
+                                    float(c.get("top_land_tol", 12.0)))
+                land_used = _now() - _tl
+                y_after = self._safe_y(get_player_y)
+                if y_after is not None and target_y is not None:
+                    diff = float(y_after) - float(target_y)
+                    tol = float(c.get("top_land_tol", 12.0))
+                    self.log("[动作] 翻越后 y=%.0f（台面 %.0f，差 %+.0f）"
+                             " 保持%.2fs 落定%.2fs"
+                             % (float(y_after), float(target_y), diff,
+                                hold_used, land_used))
+                    if diff > tol:
+                        self.log("[动作] 没站上台面（差 %.0f > %.0f），判翻越失败"
+                                 % (diff, tol))
+                        return False
         return reached
 
     # ---------------------------------------------------------------- 小工具
