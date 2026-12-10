@@ -134,6 +134,9 @@ class FootBiasCalibrator:
 class WorldCoord:
     """把一帧 TrackerResult 解成世界坐标，并做完 01 那条完整流水线。"""
 
+    _STABLE_WIN = 0.8    # 稳定性窗口（秒）
+    _STABLE_TOL = 6.0    # 窗口内 x / y 各自允许的极差（世界像素）
+
     def __init__(self, md, cfg: dict = None):
         self.md = md
         c = (cfg or {}).get("worldcoord", {}) if isinstance(cfg, dict) else {}
@@ -145,16 +148,20 @@ class WorldCoord:
         self._verify_t = 0.0
         self.log = None                    # 可选：引擎注入，只在偏移兜底时打一行
 
-        # ---- 「人站着没动」连续帧计数（2026-12-10 加）----
-        # 只在明确站定时才允许改 bias：走动时黄点按 16.09 世界像素一格地跳，
-        # 「离 raw_y 最近的平台」会跟着换层，兜底就把 bias 改到上一层去。
-        # 实测 45 秒基线：站立 35.9 秒 bias 恒定 38.3（0 次改写）；
-        # 走跳 4.6 秒就出现 10 次兜底改写 + 13 次平滑，bias 极差 106.8px。
-        # 判据必须同时看 x：走速 70px/s、35fps → 每帧 raw_x 变 2px，而静止时
-        # raw_x 极差 0.00（658 帧实测）。只看 raw_y 挡不住 —— 跨一格 16px 要
-        # 8 帧，中间 7 帧 raw_y 完全一样。
-        self._prev_raw: Optional[Tuple[float, float]] = None
-        self._still_n = 0
+        # ---- 「最近 0.8 秒真的没动」判据（2026-12-10 第二轮重写）----
+        # 只在明确站定时才允许改 bias。原因：bias 是常量（黄点相对脚底的偏移），
+        # 但单帧上它与平台高度不可分离 —— stand_tol=40、候选窗口 160，好几个
+        # 相邻平台都能「解释」同一个黄点位置。用单帧反推，必然在几个解之间来回跳。
+        #
+        # 第一版用的是「连续 3 帧 x/y 都不动」，实测**无效**：原地跳的间隙人是
+        # 完全静止的（Δ=0.00），门限照样放行，然后一跳失配又改。26 秒自动跑跳里
+        # 17 次改写全部落在这种「静止帧」上，bias 极差 130。
+        #
+        # 改成时间窗：最近 0.8 秒内 raw_x 与 raw_y 的**极差都 < 6px** 才算站着。
+        # 跳跃时黄点上下摆 16/32/48，走动时 raw_x 每帧 2px（0.8s 走 56px），
+        # 两种都过不了；真站着才过。代价是启动后要站 0.8 秒才自校正一次。
+        self._trace: deque = deque(maxlen=120)   # (t, raw_x, raw_y)
+        self._stable_ok = False
 
         # ---- 吸附与偏移 ----
         self.bias_world = float(s.get("dot_offset_world", 109.0))
@@ -273,10 +280,10 @@ class WorldCoord:
         self._verified = None
         self._verify_score = 1.0
         self._verify_t = 0.0
-        # 切图/重置时一并清掉静止判据，否则刚换图那一帧会拿旧图的 raw 来比，
-        # 把「换图造成的跳变」误判成「人在走」或「人在站着」。
-        self._prev_raw = None
-        self._still_n = 0
+        # 切图/重置时一并清掉稳定性轨迹，否则刚换图那 0.8 秒窗口里混着旧图的
+        # raw，会把「换图造成的跳变」当成「人在动」，白等一个窗口。
+        self._trace.clear()
+        self._stable_ok = False
         if self.motion is not None:
             self.motion.reset()
 
@@ -295,17 +302,19 @@ class WorldCoord:
         t = float(now if now is not None else getattr(res, "timestamp", 0.0) or 0.0)
         md_w = float(getattr(self.md, "world_w", 0.0) or 0.0)
 
-        # ---- 「站着没动」判据：x 和 y 都不许动 ----
-        # 同一量化格内 raw_y 会连续多帧相同（跨一格 16px 要走 8 帧），只看 y
-        # 会把「正在走」误判成「站着」。x 是唯一可靠的：走速 70px/s @35fps
-        # 每帧 2px，静止时极差 0.00。
-        if (self._prev_raw is not None
-                and abs(raw_x - self._prev_raw[0]) < 1.0
-                and abs(raw_y - self._prev_raw[1]) < 1.0):
-            self._still_n += 1
-        else:
-            self._still_n = 0
-        self._prev_raw = (raw_x, raw_y)
+        # ---- 「最近 0.8 秒真的没动」判据 ----
+        # 维护一个按时间裁的轨迹，只有窗口内 x 与 y 的极差都 < 6px 才算站着。
+        # 为什么不是逐帧比较：原地跳的间隙人是完全静止的（Δ=0.00），逐帧判据
+        # 会放行，下一跳失配又改 bias —— 实测 26 秒自动跑跳里 17 次改写全中。
+        self._trace.append((t, raw_x, raw_y))
+        while len(self._trace) > 1 and t - self._trace[0][0] > self._STABLE_WIN:
+            self._trace.popleft()
+        self._stable_ok = False
+        if len(self._trace) >= 8 and (t - self._trace[0][0]) >= self._STABLE_WIN * 0.9:
+            xs = [p[1] for p in self._trace]
+            ys = [p[2] for p in self._trace]
+            self._stable_ok = (max(xs) - min(xs) < self._STABLE_TOL
+                               and max(ys) - min(ys) < self._STABLE_TOL)
 
         # ---- 5. 运动学（只做水平；Y 交给吸附，绝不平滑）----
         # 01 §7.1 的顺序是「先按推力积分推进，再有观测时软校准」。只做 correct
@@ -340,13 +349,19 @@ class WorldCoord:
             # 按一张图标的数换图必翻车（差 42.8 刚好越过 stand_tol=40）。
             # 一旦偏出去就是死锁：吸附失败 → 标定收不到样本 → bias 永远改不回来，
             # 实机表现是日志刷「[定点] 解不出当前平台」，层判定关闭、永远不换层。
-            # 兜底：按「人站在这个平台上」反推候选（平台面 - 黄点 = 候选偏移），
-            # 只取 x 覆盖当前站位、且离 raw_y 不超过 160 的平台，最近的优先。
-            # standard 里还给 0.0 留一个位置（黄点就画在脚底的情况）。
-            if not sr.snapped and climbing is not True and self._still_n >= 3:
-                cands = [(0.0, "按0")]
-                for p in sorted(self.graph.platforms,
-                                key=lambda q: abs(q.y - raw_y)):
+            # 兜底：按「人站在这个平台上」反推候选（平台面 - 黄点 = 候选偏移）。
+            # 只取 x 覆盖当前站位、且离 raw_y 不超过 160 的平台。
+            #
+            # 候选顺序按「离当前 bias 最近」排，不再让 0.0 无条件排第一。
+            # 旧写法 `cands = [(0.0, "按0")]` + 平台按距离追加，导致只要 0.0 能吸附
+            # 就把 bias 直接拉成 0：实测 t=143.08 出现 50.90→0.00→51.20 的三点振荡，
+            # 那一跳完全是「按0 优先」造成的，跟平台远近无关。
+            # 现在 0.0 和平台候选一起按 |cand - bias| 排：bias 估计得越准，修正越小。
+            # 门限是「最近 0.8 秒真的没动」：跳跃（黄点上下摆 16/32/48）和走动
+            # （raw_x 每帧 2px）都过不了，只有真站着才允许改 bias。
+            if not sr.snapped and climbing is not True and self._stable_ok:
+                cands = [(0.0, "按0", abs(raw_y))]
+                for p in self.graph.platforms:
                     if abs(p.y - raw_y) > 160 or not p.covers(x, 16):
                         continue
                     cand = round(p.y - raw_y, 1)
@@ -355,8 +370,10 @@ class WorldCoord:
                     # 平台面，这种候选不能采纳 —— 否则会把人按到随便哪一层去。
                     if not (0.0 <= cand <= 130.0):
                         continue
-                    cands.append((cand, "平台%d" % p.id))
-                for cand, how in cands:
+                    cands.append((cand, "平台%d" % p.id, abs(p.y - raw_y)))
+                # 主键：离当前 bias 的距离（保守优先）；次键：平台离黄点的高度差
+                cands.sort(key=lambda kv: (abs(kv[0] - bias), kv[2]))
+                for cand, how, _d in cands:
                     if abs(cand - bias) < 1.0:
                         continue        # 跟当前估计一样就不重复试
                     alt = self.graph.snap(x, raw_y + cand, bias=cand,
@@ -381,11 +398,11 @@ class WorldCoord:
                     x = sr.x
                     if self.motion is not None:
                         self.motion.reset(sr.x)
-            # 站立样本喂标定：只有「平台吸附成立 + 人确实没动」才是有效观测。
-            # 不加静止判据的话，走一格停一瞬也会被当成站立样本喂进去，
+            # 站立样本喂标定：只有「平台吸附成立 + 0.8 秒内真的没动」才是有效观测。
+            # 用逐帧判据的话，走一格停一瞬、跳跃落地那一瞬都会被当成站立样本：
             # 实测 45 秒基线里 13 次 bias 平滑全部来自这种瞬间。
             if (sr.mode == "platform" and sr.surface is not None
-                    and self._still_n >= 3):
+                    and self._stable_ok):
                 newb = self.calibrator.feed(sr.surface - raw_y, self.bias_world, self.ratio_y)
                 if newb is not None:
                     self.bias_world = newb
