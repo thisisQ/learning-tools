@@ -19,6 +19,9 @@
     python tools/probe_facing_cal.py --side right     # 角色朝右站定后跑
     python tools/probe_facing_cal.py --both           # 依次两次，中间会停下来等你转身
 
+**背景越干净越好**（天空、纯色墙）：左右两张模板会共享一大片完全相同的背景，
+CCOEFF 的分辨率会被稀释 —— 站在花草/木堆前面时正反向分数容易贴在一起。
+
 写盘位置 `assets/templates/facing/facing_{left,right}_cal.png`，
 预览图在 `logs/facing_cal_{side}_preview.png`（放大 4 倍 + 红框标出裁剪区）。
 两次都裁完会自动打印 2x2 交叉评分矩阵 —— 那张表才是「模板到底有没有方向信息」的判据。
@@ -47,18 +50,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOGS = os.path.join(ROOT, "logs")
 TPL_DIR = os.path.join(ROOT, "assets", "templates", "facing")
 
-# 裁窗几何（相对名字牌框 (bx, by, bw, bh)）：
-#   横向以身体中心（bx + bw/2）为轴左右各 cw/2 —— 必须比身体宽，
-#   否则只框到躯干中线，武器/披风那些**真正带方向的像素**全在框外。
-#   纵向从 by+dy 开始取 ch 行：dy=4 跳过名字牌本身，ch=38 到胸口。
-CAL_CW = 44
-CAL_CH = 38
-CAL_DY = 4
+# 裁窗几何（相对**身体框** (bx, by, bw, bh)，不是名字牌框）：
+#   名字牌框的 y 是**脚底**（MODE_PLATE：feet = nametag.y，身体框 = (cx-w/2, feet-char_h, w, char_h)），
+#   按名字牌 y 往下裁会裁到脚底下方的地面 —— 这里必须用 res.player_bbox。
+#   横向必须比身体宽得多：身体只有 38px，而双手武器/披风能伸到中心左右各 50px 外，
+#   那些**才是唯一带方向的像素**（2026-12-10 实测：44 宽只框到躯干，武器全在框外）。
+#   纵向从头顶开始取 ch 行，一直包到脚底（武器常垂到脚踝高度）。
+CAL_CW = 112
+CAL_CH = 56
+CAL_DY = 0
 
 
 def crop_rect(box, cw: int = CAL_CW, ch: int = CAL_CH, dy: int = CAL_DY,
               shape=None):
-    """名字牌框 → 固定尺寸裁剪矩形 (x, y, w, h)，越界就整体平移回画面内。"""
+    """**身体框** → 固定尺寸裁剪矩形 (x, y, w, h)，越界就整体平移回画面内。"""
     bx, by, bw, bh = [int(v) for v in box[:4]]
     cx = bx + bw // 2
     x = cx - cw // 2
@@ -112,12 +117,14 @@ def _write(path: str, img: np.ndarray) -> None:
 
 
 def _sharpness(gray: np.ndarray) -> float:
-    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    # Laplacian 不收 float32 源 + CV_64F 目标（OpenCV 5 直接抛 -213），先落回 uint8
+    g = gray if gray.dtype == np.uint8 else np.clip(gray, 0, 255).astype(np.uint8)
+    return float(cv2.Laplacian(g, cv2.CV_64F).var())
 
 
 def capture_side(side: str, cfg: dict, hw: int, det: MainViewDetector,
                  cap: ScreenCapture, frames: int = 12, wait: float = 3.0,
-                 preview: bool = True) -> dict:
+                 preview: bool = True, geo=(CAL_CW, CAL_CH, CAL_DY)) -> dict:
     """抓一批帧 → 选最清晰的一帧 → 按固定几何裁窗 → 存模板 + 预览。
 
     只接受「本帧认出人、且名字牌框连续 3 帧稳定（±3px）」的帧，
@@ -141,6 +148,7 @@ def capture_side(side: str, cfg: dict, hw: int, det: MainViewDetector,
             stable.clear()
             continue
         box = tuple(int(v) for v in res.nametag_box)
+        body = tuple(int(v) for v in (res.player_bbox or (0, 0, 0, 0)))
         if stable and max(abs(box[0] - stable[-1][1][0]),
                           abs(box[1] - stable[-1][1][1])) > 3:
             stable.clear()
@@ -149,13 +157,15 @@ def capture_side(side: str, cfg: dict, hw: int, det: MainViewDetector,
             gray = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32)
             sh = _sharpness(gray)
             if best is None or sh > best["sharp"]:
-                best = {"frame": f, "box": box, "gray": gray, "sharp": sh}
+                best = {"frame": f, "box": box, "body": body,
+                        "gray": gray, "sharp": sh}
 
     if best is None:
         raise RuntimeError("8 秒内没抓到「认出人且名字牌稳定」的帧 —— "
                            "人物可能还在走动，或名字牌没认出来")
 
-    rect = crop_rect(best["box"], shape=best["frame"].shape[:2])
+    rect = crop_rect(best["body"], cw=geo[0], ch=geo[1], dy=geo[2],
+                     shape=best["frame"].shape[:2])
     x, y, w, h = rect
     tpl = best["gray"][y:y + h, x:x + w].copy()
     if tpl.size == 0:
@@ -172,23 +182,31 @@ def capture_side(side: str, cfg: dict, hw: int, det: MainViewDetector,
         cv2.rectangle(big, (x * 4, y * 4), ((x + w) * 4, (y + h) * 4), (0, 0, 255), 2)
         _write(os.path.join(LOGS, "facing_cal_%s_preview.png" % side), big)
 
-    print("    box=%s rect=%s 清晰度 %.0f" % (best["box"], rect, best["sharp"]), flush=True)
+    print("    nametag=%s 身体框=%s rect=%s 清晰度 %.0f"
+          % (best["box"], best["body"], rect, best["sharp"]), flush=True)
     return {"side": side, "tpl": tpl, "rect": rect, "frame": best["frame"],
             "gray": best["gray"], "src_path": src_path}
 
 
 def _load_gray(path: str):
-    img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-    return None if img is None else np.asarray(img, dtype=np.float32)
+    """读灰度（走 imread_any：支持中文路径，且文件不存在时静默返回 None，
+    不像 cv2.imread 那样先吐一堆 findDecoder 警告）。"""
+    from core.mainview import imread_any
+    img = imread_any(path)
+    if img is None:
+        return None
+    if img.ndim == 3:
+        img = cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2GRAY)
+    return np.asarray(img, dtype=np.float32)
 
 
-def matrix(cfg_facing_trap: float = 0.995) -> int:
+def matrix(cfg_facing_trap: float = 0.995, geo=(CAL_CW, CAL_CH, CAL_DY)) -> int:
     """两个方向都裁过之后，打印 2x2 交叉评分矩阵。返回失败条数。"""
     fl = _load_gray(os.path.join(LOGS, "facing_cal_left_frame.png"))
     fr = _load_gray(os.path.join(LOGS, "facing_cal_right_frame.png"))
     tl = _load_gray(os.path.join(TPL_DIR, "facing_left_cal.png"))
     tr = _load_gray(os.path.join(TPL_DIR, "facing_right_cal.png"))
-    if None in (fl, fr, tl, tr):
+    if fl is None or fr is None or tl is None or tr is None:
         print("\n（两个方向都裁完才能出交叉矩阵）")
         return 0
 
@@ -196,10 +214,11 @@ def matrix(cfg_facing_trap: float = 0.995) -> int:
     out = {}
     for side, frame in (("left", fl), ("right", fr)):
         res = det.detect(cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR))
-        if not res.player_found or not res.nametag_box:
+        if not res.player_found or not res.player_bbox:
             print("\n[矩阵] %s 帧重跑没认出人，跳过" % side)
             return 1
-        rect = crop_rect(res.nametag_box, shape=frame.shape[:2])
+        rect = crop_rect(res.player_bbox, cw=geo[0], ch=geo[1], dy=geo[2],
+                         shape=frame.shape[:2])
         out[side] = {
             "left": score_in(tl, frame, rect),
             "right": score_in(tr, frame, rect),
@@ -233,11 +252,11 @@ def selftest() -> int:
         if not ok:
             fails.append(msg)
 
-    print("[1] crop_rect 几何")
+    print("[1] crop_rect 几何（入参是**身体框**，不是名字牌框）")
     r = crop_rect((100, 200, 36, 20))
     ck(r[2] == CAL_CW and r[3] == CAL_CH, "尺寸固定为 %dx%d" % (CAL_CW, CAL_CH), r)
-    ck(r[0] + CAL_CW // 2 == 100 + 18, "以名字牌中心为轴", r)
-    ck(r[1] == 200 + CAL_DY, "纵向偏移 dy=%d（跳过名字牌本身）" % CAL_DY, r)
+    ck(r[0] + CAL_CW // 2 == 100 + 18, "以身体中心为轴", r)
+    ck(r[1] == 200 + CAL_DY, "从身体顶（头顶）开始，dy=%d" % CAL_DY, r)
 
     print("[2] crop_rect 越界平移（不能裁出画面外）")
     H, W = 768, 1366
@@ -276,6 +295,9 @@ def main() -> int:
     ap.add_argument("--both", action="store_true", help="依次裁左右，中间停 5 秒等你转身")
     ap.add_argument("--frames", type=int, default=12, help="稳定后抓多少帧（取最清晰的一张）")
     ap.add_argument("--wait", type=float, default=3.0, help="开始前的等待秒数")
+    ap.add_argument("--cw", type=int, default=CAL_CW, help="裁剪宽（要盖住武器伸出侧）")
+    ap.add_argument("--ch", type=int, default=CAL_CH, help="裁剪高（头顶到脚底）")
+    ap.add_argument("--dy", type=int, default=CAL_DY, help="相对身体顶的纵向偏移")
     ap.add_argument("--no-write", action="store_true", help="只出预览，不写模板")
     ap.add_argument("--matrix", action="store_true", help="只打印已有模板的交叉矩阵")
     ap.add_argument("--selftest", action="store_true", help="不抓屏，验几何与判据")
@@ -283,8 +305,9 @@ def main() -> int:
 
     if a.selftest:
         return selftest()
+    geo = (a.cw, a.ch, a.dy)
     if a.matrix:
-        return 1 if matrix() else 0
+        return 1 if matrix(geo=geo) else 0
 
     cfg = load()
     kw = (cfg.get("window") or {}).get("title_keyword", "冒险岛")
@@ -299,6 +322,7 @@ def main() -> int:
     det = MainViewDetector(cfg, key_reader=lambda: None, hwnd=hw)
     print("人物：%s" % det.info(), flush=True)
 
+    print("提示：站在背景干净处（天空/纯色墙）标定，方向特征更容易分开", flush=True)
     sides = ["left", "right"] if a.both else [a.side]
     got = {}
     try:
@@ -308,7 +332,7 @@ def main() -> int:
                 print("   5 秒内把角色转向%s（按一下方向键即可）..." %
                       ("右" if side == "right" else "左"), flush=True)
                 time.sleep(5.0)
-            r = capture_side(side, cfg, hw, det, cap, a.frames, a.wait)
+            r = capture_side(side, cfg, hw, det, cap, a.frames, a.wait, geo=geo)
             got[side] = r
             tpl = r["tpl"]
             print("    模板 %dx%d  std=%.1f（太低说明裁到了纯色区域）"
@@ -330,7 +354,9 @@ def main() -> int:
         own = score_in(r["tpl"], r["gray"], r["rect"])
         print("\n本侧自评分 %.3f（接近 1.0 是正常的：模板就是从这帧裁的）" % (own or -1))
         print("把角色转向另一边再跑一次，才能看出有没有方向信息。")
-    bad = matrix()
+    print("\n裁剪几何 cw=%d ch=%d dy=%d（不一致会用不同几何重裁，矩阵就不可比）"
+          % geo)
+    bad = matrix(geo=geo)
     return 1 if bad else 0
 
 
