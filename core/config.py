@@ -533,6 +533,10 @@ DEFAULTS: dict = {
                   "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                   # grab_retry=0：原地重试位置/朝向/时机全一样，实测等于跳两遍同一个坑
                   "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
+                  # 半路停滞（擦边吸附：贴住梯身但不爬）时「松键重按」的救援次数
+                  # 与松手时长。17:10 实测：斜跳撞上后 y 停在 106/110 不动，
+                  # 0.5s 就被判脱绳，其实重按一次 ↑ 就能挂实。
+                  "stuck_retry": 1, "stuck_relead": 0.12,
                   # 到顶后按住 up 的时长（客户端自己抬上台面）+ 验收容差
                   "top_hold_sec": 0.45, "top_land_sec": 0.45, "top_land_tol": 12.0,
                   # 到顶/脱绳停顿判定 + 斜跳抓绳（diag_grab=False 退回垂直抓绳）

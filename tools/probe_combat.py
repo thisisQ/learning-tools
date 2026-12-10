@@ -411,6 +411,36 @@ def _test_climb(ck: Check) -> None:
     ck("up" not in d.held, "抓绳失败后 Up 已松开", d.held)
     p.climb_enabled = True
 
+    # 半路停滞（擦边吸附，2026-12-10 17:10 实测）：抓住后 y 停在半空不爬，
+    # 客户端其实没认成「挂住」。这时不能直接判脱绳整段重来 —— 先松 up 再重按，
+    # 相当于人重新按一下上，重新做一次吸附判定。
+    cfgS = make_cfg(climb={"align_tol": 3, "align_scale": 0.4, "grab_lead": 0.01,
+                           "jump_tap": 0.01, "confirm_sec": 0.02, "grab_retry": 0,
+                           "check_sec": 0.005, "climb_timeout": 3.0, "top_hold_sec": 0.02,
+                           "top_land_sec": 0.02, "stall_sec": 0.04, "stuck_retry": 1,
+                           "stuck_relead": 0.02},
+                    walk={"tolerance": 18, "timeout": 3.0, "safe_margin": 25,
+                          "duty_scale": 0.4, "period": 0.005})
+    dS = FakeDriver()
+    mS = MotionController(dS, cfgS)
+    mS._grab_ladder = lambda *a, **kw: True      # 只验爬行监控，跳过抓绳
+    readsS = {"n": 0}
+
+    def _gyS():
+        # 没松过 up 就一直卡在 500（擦边吸附：贴住但不爬）；松过一次（重按）后才开始爬
+        if ("up", "up") not in dS.seq():
+            return 500.0
+        readsS["n"] += 1
+        return max(200.0, 500.0 - readsS["n"] * 80.0)
+
+    okS = mS.climb_ladder(0.0, target_y=200.0, get_player_x=lambda: 0.0,
+                          get_player_y=_gyS, timeout_sec=3.0)
+    seqS = dS.seq()
+    relink = any(seqS[i] == ("up", "up") and i + 1 < len(seqS)
+                 and seqS[i + 1] == ("down", "up") for i in range(len(seqS)))
+    ck(okS and relink,
+       "半路停滞 → 松 up 再重按一次继续爬（不直接判脱绳）", (okS, relink))
+
     # 单边判据（2026-12-03）：高层平台视觉 Y 有**负向死区**（实测 P12 差 -22、
     # P18 差 -31）。原来写 abs(y-target)<=tol，abs 恒 > 12 → 提前退出条件永远为假，
     # 「保持 up 0.45s」+「松手落定 0.45s」两段各死等满，爬一次绳白站 0.9s。

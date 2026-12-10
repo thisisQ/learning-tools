@@ -86,6 +86,8 @@ class MotionController:
                         "diag_grab_lead": 0.12,
                         "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                         "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
+                        # 半路停滞（擦边吸附：贴住梯身但不爬）→ 松键重按救一次
+                        "stuck_retry": 1, "stuck_relead": 0.12,
                         # 到顶容差：绳爬到平台底沿就顶住（实测脚底距台面 47~52px），
                         # 只认 target_y+20 会永远够不着，把到顶当脱绳。
                         "top_tol": 80.0,
@@ -1087,6 +1089,10 @@ class MotionController:
         # 停顿多久算「到顶/脱绳」。原来硬编码 2.0s；实测爬到绳顶后 y 只是不再变小，
         # 2s 纯粹是白等。0.8s 足够区分「正常到顶」和「半路卡住」。
         stall_sec = float(c.get("stall_sec", 0.8))
+        # 半路停滞时「松键重按」能救几次（见下面 stall 分支的长注释）。
+        # 默认 1 次：擦边吸附重按一下就好；重按两次还不动，那是真脱绳，别耗超时。
+        stuck_retry = max(0, int(c.get("stuck_retry", 1)))
+        stuck_fix = 0
         # 2026-12-02 删：原来这里有一句「抓绳后 y 已到 target_y+20 就直接算到顶」，
         # 它是拿**台面**当绳顶用的 —— 实测人爬到 -66（绳顶 -83，还没到）就被判到顶，
         # 接着松 Up、跳、落回绳上（截图）。绳顶 y1 才是 05 §4.4 的判据，
@@ -1125,6 +1131,26 @@ class MotionController:
                                      % (float(y), float(target_y), float(ty),
                                         float(y) - float(ty), top_tol))
                             reached = True
+                        elif stuck_fix < stuck_retry:
+                            # **半路卡住 ≠ 脱绳**（2026-12-10 17:10 实测）：斜跳
+                            # 撞上梯子时是「擦边吸附」——人贴在梯身上不落回，但
+                            # 客户端没认成「挂住了」，按着 ↑ 也不爬（y 停在 106/110
+                            # 不动，0.5s 后被判脱绳，接着整段重来）。
+                            # 对这种「贴住没挂实」，最便宜的解法是**松开 ↑ 再重按**
+                            # 一次：相当于人重新按一下上，客户端重新做一次吸附判定。
+                            stuck_fix += 1
+                            self.log("[动作] 沿绳停滞 %.1fs 但没到端（y=%s 台面 %.0f）"
+                                     "→ 松 %s %.0fs 再重按（%d/%d）"
+                                     % (stall_sec, y, float(ty) if ty is not None else float("nan"),
+                                        key, float(c.get("stuck_relead", 0.12)),
+                                        stuck_fix, stuck_retry))
+                            self._up(key)
+                            time.sleep(float(c.get("stuck_relead", 0.12)))
+                            self._down(key)
+                            last_y = y
+                            last_move = _now()
+                            refresh_t = _now()
+                            continue
                         else:
                             self.log("[动作] 沿绳停滞 %.1fs，判脱绳 y=%s"
                                      % (stall_sec, y))
