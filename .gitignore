@@ -34,3 +34,11 @@ data/lie_webgl/Lie_detector_bg_tile_0.png
 
 # 启动器每次生成的随机名解释器副本（运行时产物，不提交）
 .rt/
+
+# 一次性探针脚本与诊断图（按项目规矩只能放项目根目录，跑完即弃，不进仓库）
+/_tmp_*.py
+/_*.png
+/_confirm_real/
+/_still/
+tools/lie/_tmp_*.py
+tools/lie/_tmp_*.png
