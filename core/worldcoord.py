@@ -174,6 +174,13 @@ class WorldCoord:
         # 不放 PlatformGraph 上 —— 那张图按 mapid 缓存、跨图和跨 reset 都会残留，
         # 而且 solve() 的候选偏移兜底也调 snap()，状态挂图上会互相污染。
         self._hold_pid: Optional[int] = None
+        # bias 在本图「确认」了没有。确认 = FootBiasCalibrator 攒够样本、MAD 达标、
+        # 真正采纳过一次中位数（不是 reseed 那种外部猜的值）。
+        # 确认前：允许大跨度修正（换图后 bias=0 / 图常量不对，得靠兜底救）；
+        # 确认后：只收「一格以内」的精修样本，并且**禁止兜底再改 bias**
+        # （见 solve() 里那条 else if）。2026-12-10 14:33:31 就是兜底把 53 改成 85。
+        self._bias_ok = False
+        self.bias_locked_tol = float(s.get("bias_locked_tol_world", 22.0))
         self.ladder_prefer = float(s.get("ladder_prefer_world", 24.0))
         self.ladder_tol = float(s.get("ladder_tol_world", 24.0))
         self.calibrator = FootBiasCalibrator(cfg)
@@ -295,6 +302,9 @@ class WorldCoord:
         # 粘滞的 last_pid 属于「这张图的这个位置」，换图后必须清：
         # 新图的 P5 可能是完全另一块地形，留着旧 id 会把人锁在天知道哪一层。
         self._hold_pid = None
+        # 「bias 已确认」属于这张图。非重建式的切图（旧图重进、临时丢图）
+        # 走的是 reset()，不清就会带着上一张图的结论把兜底永久关死。
+        self._bias_ok = False
         if self.motion is not None:
             self.motion.reset()
 
@@ -371,7 +381,16 @@ class WorldCoord:
             # 现在 0.0 和平台候选一起按 |cand - bias| 排：bias 估计得越准，修正越小。
             # 门限是「最近 0.8 秒真的没动」：跳跃（黄点上下摆 16/32/48）和走动
             # （raw_x 每帧 2px）都过不了，只有真站着才允许改 bias。
-            if not sr.snapped and climbing is not True and self._stable_ok:
+            # `not self._bias_ok`：本图 bias 已经被标定器确认过，就**禁止兜底再改**。
+            # 理由：能走进这个分支说明 `snap` 失败，即 `|raw_y + bias - 平台面| > stand_tol(28)`
+            # 对所有覆盖当前 x 的平台成立；而候选 cand 满足 `cand = p.y - raw_y`，
+            # 于是 `|cand - bias| = |p.y - raw_y - bias| > 28`。也就是说兜底能给的值
+            # 一定偏离 28 以上 —— 那不是 bias 变了，是黄点读数错了。
+            # 2026-12-10 14:33:31 黄点 y 读偏 2 格（32px），兜底把 53 改成 85，
+            # 之后判层全错（P2 判成 P5、P6 判成 P5），A* 每拍给不同起点，
+            # plans 4 次瞬间耗尽，26 秒一次都没到 P22。确认后直接关掉最省事。
+            if (not sr.snapped and climbing is not True and self._stable_ok
+                    and not self._bias_ok):
                 cands = [(0.0, "按0", abs(raw_y))]
                 for p in self.graph.platforms:
                     if abs(p.y - raw_y) > 160 or not p.covers(x, 16):
@@ -400,8 +419,12 @@ class WorldCoord:
                     if not alt.snapped:
                         continue
                     if self.log is not None:
-                        self.log("[吸附] 偏移 %.0f→%.0f（%s），本图按它起算"
-                                 % (bias, cand, how))
+                        # 带现场：raw_y 和排序后的前三个候选。2026-12-10 那次
+                        # 「53→85」日志只有结论没有依据，靠反推平台几何才定位到
+                        # 「黄点读偏 2 格 = 32px」，下次直接看数。
+                        self.log("[吸附] 偏移 %.0f→%.0f（%s）raw_y=%+.0f 候选=%s"
+                                 % (bias, cand, how, raw_y,
+                                    ",".join("%.0f@%s" % (c, h) for c, h, _ in cands[:3])))
                     self.bias_world = cand
                     self.calibrator.reseed(cand)   # 旧样本是错基准收的，作废
                     sr = alt
@@ -422,9 +445,22 @@ class WorldCoord:
             # 实测 45 秒基线里 13 次 bias 平滑全部来自这种瞬间。
             if (sr.mode == "platform" and sr.surface is not None
                     and self._stable_ok):
-                newb = self.calibrator.feed(sr.surface - raw_y, self.bias_world, self.ratio_y)
-                if newb is not None:
-                    self.bias_world = newb
+                res = sr.surface - raw_y
+                # 确认之后只收「一格以内」的精修样本：22 落在 (16.09, 25) 窗口里。
+                # 16.09 是黄点一格的量化步长，门限写 16 会把正常的一格样本
+                # （16.09 > 16）误拒；25 是遗迹之墓4 阶梯木板的最小层距，
+                # 吸错一层的残差必须拦在门外。calibrator 自己的 max_dev 是 48，
+                # 比 32（这次的污染值）还宽，光靠它挡不住。
+                if self._bias_ok and abs(res - self.bias_world) > self.bias_locked_tol:
+                    pass
+                else:
+                    newb = self.calibrator.feed(res, self.bias_world, self.ratio_y)
+                    if newb is not None:
+                        self.bias_world = newb
+                        # 只有「标定器真正采纳了中位数」才算确认。
+                        # reseed() 那种外部猜的值不算 —— 进图第一脚要是站在
+                        # 平台边缘猜错了，还得留出自救的路，不能一猜就锁死。
+                        self._bias_ok = True
 
         return WorldPos(x=x, y=y, source=source, confident=confident, offset=off,
                         canvas_score=score, raw_x=raw_x, raw_y=raw_y,
