@@ -145,6 +145,17 @@ class WorldCoord:
         self._verify_t = 0.0
         self.log = None                    # 可选：引擎注入，只在偏移兜底时打一行
 
+        # ---- 「人站着没动」连续帧计数（2026-12-10 加）----
+        # 只在明确站定时才允许改 bias：走动时黄点按 16.09 世界像素一格地跳，
+        # 「离 raw_y 最近的平台」会跟着换层，兜底就把 bias 改到上一层去。
+        # 实测 45 秒基线：站立 35.9 秒 bias 恒定 38.3（0 次改写）；
+        # 走跳 4.6 秒就出现 10 次兜底改写 + 13 次平滑，bias 极差 106.8px。
+        # 判据必须同时看 x：走速 70px/s、35fps → 每帧 raw_x 变 2px，而静止时
+        # raw_x 极差 0.00（658 帧实测）。只看 raw_y 挡不住 —— 跨一格 16px 要
+        # 8 帧，中间 7 帧 raw_y 完全一样。
+        self._prev_raw: Optional[Tuple[float, float]] = None
+        self._still_n = 0
+
         # ---- 吸附与偏移 ----
         self.bias_world = float(s.get("dot_offset_world", 109.0))
         self.stand_tol = float(s.get("stand_tol_world", 40.0))
@@ -262,6 +273,10 @@ class WorldCoord:
         self._verified = None
         self._verify_score = 1.0
         self._verify_t = 0.0
+        # 切图/重置时一并清掉静止判据，否则刚换图那一帧会拿旧图的 raw 来比，
+        # 把「换图造成的跳变」误判成「人在走」或「人在站着」。
+        self._prev_raw = None
+        self._still_n = 0
         if self.motion is not None:
             self.motion.reset()
 
@@ -279,6 +294,18 @@ class WorldCoord:
         raw_x, raw_y, source, confident, off, score = raw
         t = float(now if now is not None else getattr(res, "timestamp", 0.0) or 0.0)
         md_w = float(getattr(self.md, "world_w", 0.0) or 0.0)
+
+        # ---- 「站着没动」判据：x 和 y 都不许动 ----
+        # 同一量化格内 raw_y 会连续多帧相同（跨一格 16px 要走 8 帧），只看 y
+        # 会把「正在走」误判成「站着」。x 是唯一可靠的：走速 70px/s @35fps
+        # 每帧 2px，静止时极差 0.00。
+        if (self._prev_raw is not None
+                and abs(raw_x - self._prev_raw[0]) < 1.0
+                and abs(raw_y - self._prev_raw[1]) < 1.0):
+            self._still_n += 1
+        else:
+            self._still_n = 0
+        self._prev_raw = (raw_x, raw_y)
 
         # ---- 5. 运动学（只做水平；Y 交给吸附，绝不平滑）----
         # 01 §7.1 的顺序是「先按推力积分推进，再有观测时软校准」。只做 correct
@@ -316,7 +343,7 @@ class WorldCoord:
             # 兜底：按「人站在这个平台上」反推候选（平台面 - 黄点 = 候选偏移），
             # 只取 x 覆盖当前站位、且离 raw_y 不超过 160 的平台，最近的优先。
             # standard 里还给 0.0 留一个位置（黄点就画在脚底的情况）。
-            if not sr.snapped and climbing is not True:
+            if not sr.snapped and climbing is not True and self._still_n >= 3:
                 cands = [(0.0, "按0")]
                 for p in sorted(self.graph.platforms,
                                 key=lambda q: abs(q.y - raw_y)):
@@ -354,8 +381,11 @@ class WorldCoord:
                     x = sr.x
                     if self.motion is not None:
                         self.motion.reset(sr.x)
-            # 站立样本喂标定：只有「平台吸附成立」才是有效观测
-            if sr.mode == "platform" and sr.surface is not None:
+            # 站立样本喂标定：只有「平台吸附成立 + 人确实没动」才是有效观测。
+            # 不加静止判据的话，走一格停一瞬也会被当成站立样本喂进去，
+            # 实测 45 秒基线里 13 次 bias 平滑全部来自这种瞬间。
+            if (sr.mode == "platform" and sr.surface is not None
+                    and self._still_n >= 3):
                 newb = self.calibrator.feed(sr.surface - raw_y, self.bias_world, self.ratio_y)
                 if newb is not None:
                     self.bias_world = newb
