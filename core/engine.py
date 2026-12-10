@@ -43,15 +43,21 @@ from .motion import MotionController
 READY_TIMEOUT = 6.0
 
 
-def _miss_text(tag: str, frames: int, miss: int, why: dict) -> str:
-    """一行人物丢失统计的正文（写文件与发日志共用，保证两边数字一致）。"""
+def _miss_text(tag: str, frames: int, miss: int, why: dict,
+               rescued: int = 0) -> str:
+    """一行人物丢失统计的正文（写文件与发日志共用，保证两边数字一致）。
+
+    rescued 是「±24px 局部精检兜底救回」的帧数。丢 0 的时候它是唯一能区分
+    「兜底真在工作」和「这轮压根没触发兜底」的数字，所以零丢失也要打出来。
+    """
     dist = " ".join("%s:%d" % (k, v) for k, v in
                     sorted(why.items(), key=lambda kv: -kv[1]))
-    return "%s 帧 %d 丢 %d (%.1f%%) 原因 {%s}" % (
-        tag, frames, miss, 100.0 * miss / max(1, frames), dist or "无")
+    return "%s 帧 %d 丢 %d (%.1f%%) 兜底%d 原因 {%s}" % (
+        tag, frames, miss, 100.0 * miss / max(1, frames), rescued, dist or "无")
 
 
-def _dump_miss(path: str, tag: str, frames: int, miss: int, why: dict) -> None:
+def _dump_miss(path: str, tag: str, frames: int, miss: int, why: dict,
+               rescued: int = 0) -> None:
     """同步追加一行人物丢失统计。
 
     不走 log 回调：GUI 的 log 是 `sig_log.emit` → 主线程 on_log 才落盘，
@@ -61,7 +67,7 @@ def _dump_miss(path: str, tag: str, frames: int, miss: int, why: dict) -> None:
     try:
         with open(path, "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (time.strftime("%H:%M:%S"),
-                                 _miss_text(tag, frames, miss, why)))
+                                 _miss_text(tag, frames, miss, why, rescued)))
     except Exception:
         pass
 
@@ -333,6 +339,7 @@ class VisionEngine:
         miss_total = 0      # 未找到总帧数
         frame_total = 0     # 出图总帧数，丢失率的分母
         miss_why: dict = {}  # 拒检原因（含 zone 标志）→ 帧数
+        prev_rescued = 0    # ±24px 兜底救回的帧数（验证这层代码到底有没有用）
         t_report = time.perf_counter()
         try:
             os.makedirs(os.path.dirname(miss_path), exist_ok=True)
@@ -373,13 +380,16 @@ class VisionEngine:
                 if miss_run >= 5:
                     self.log("[人] 恢复，本次连续丢失 %d 帧" % miss_run)
                 miss_run = 0
+                if getattr(res, "rescued", False):
+                    prev_rescued += 1
             # 每 10 秒落一次快照（文件 + 日志双写），不管丢没丢都写：
             # 否则「零丢失」和「视觉线程没跑」在文件里长得一样。
             if t - t_report >= 10.0:
                 t_report = t
-                _dump_miss(miss_path, "快照", frame_total, miss_total, miss_why)
-                self.log("[人] " + _miss_text("快照", frame_total,
-                                              miss_total, miss_why))
+                _dump_miss(miss_path, "快照", frame_total, miss_total, miss_why,
+                           prev_rescued)
+                self.log("[人] " + _miss_text("快照", frame_total, miss_total,
+                                              miss_why, prev_rescued))
             if getattr(self.mv, "last_reload", ""):
                 self.log("[模] " + self.mv.last_reload)
                 self.mv.last_reload = ""
@@ -490,9 +500,10 @@ class VisionEngine:
                 cnt, t_fps = 0, t
 
         if frame_total:
-            _dump_miss(miss_path, "总账", frame_total, miss_total, miss_why)
-            self.log("[人] " + _miss_text("总账", frame_total,
-                                          miss_total, miss_why))
+            _dump_miss(miss_path, "总账", frame_total, miss_total, miss_why,
+                       prev_rescued)
+            self.log("[人] " + _miss_text("总账", frame_total, miss_total,
+                                          miss_why, prev_rescued))
 
 
 class CombatEngine:
