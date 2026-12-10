@@ -1635,6 +1635,11 @@ class VisionWorker(QThread):
         t_fps = time.perf_counter()
         last_emit = 0.0
         t_start = time.perf_counter()
+        # 人物丢失统计（纯观测，不改 core/mainview.py 的判据）
+        miss_run = 0        # 连续未找到帧数
+        miss_total = 0      # 未找到总帧数
+        frame_total = 0     # 出图总帧数，丢失率的分母
+        miss_why: dict = {}  # 拒检原因 → 帧数
 
         while not self._stop:
             frame = cap.grab()
@@ -1652,6 +1657,22 @@ class VisionWorker(QThread):
             if getattr(self.mv, "last_reload", ""):
                 self._log("[模] " + self.mv.last_reload)
                 self.mv.last_reload = ""
+
+            # 人物丢失：连续 5 帧（≈0.5s）才报一条，避免单帧刷屏；恢复时补一条总数。
+            # reject 原文带 votes/score，能分清「真没找到」还是「假簇凑够 2 票锁错位置」。
+            frame_total += 1
+            if not res.player_found:
+                miss_run += 1
+                miss_total += 1
+                rj = res.reject or "无诊断"
+                key = rj.split()[0]
+                miss_why[key] = miss_why.get(key, 0) + 1
+                if miss_run == 5:
+                    self._log("[人] 连续 %d 帧未找到：%s" % (miss_run, rj))
+            else:
+                if miss_run >= 5:
+                    self._log("[人] 恢复，本次连续丢失 %d 帧" % miss_run)
+                miss_run = 0
 
             mmres = None
             wpos = None
@@ -1728,6 +1749,13 @@ class VisionWorker(QThread):
                     "snap_dy": (getattr(wpos, "snap_dy", None) if wpos is not None else None),
                 }
                 self.frame_ready.emit(img, state)
+
+        if frame_total:
+            dist = " ".join("%s:%d" % (k, v) for k, v in
+                            sorted(miss_why.items(), key=lambda kv: -kv[1]))
+            self._log("[人] 丢帧 %d/%d (%.1f%%) 原因 {%s}"
+                      % (miss_total, frame_total,
+                         100.0 * miss_total / max(1, frame_total), dist or "无"))
 
         resolver.close()
         try:
