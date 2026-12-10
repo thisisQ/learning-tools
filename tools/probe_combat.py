@@ -912,6 +912,52 @@ def _test_states(ck: Check) -> None:
     fB.tick()
     ck(fB.state is BotState.ATTACKING, "打断且当拍真能打 → 照常进攻击态", fB.state)
 
+    # 13) 出手顺序（2026-12-10 第二轮，用户实测「怪在背面也打」）
+    #     根因：`face()` / `lock_facing()` 写在冷却判断前面 →
+    #       ① 僵直期发 face，转身键被游戏吞掉；
+    #       ② 紧跟着 lock_facing 把视觉 current_facing **直接写**成 want
+    #          （FacingEngine.lock：锁定期 arbitrate 一律返回它、不读视觉）；
+    #       ③ 下一拍 ws.facing 报 want → want == have → 跳过 face 直接 attack，
+    #          人其实还朝旧方向 → 背对怪挥空气。
+    print("\n§5.2 出手顺序（冷却 / 转身 / 锁朝向）")
+
+    locks: List[str] = []
+    fsmS, boxS, dS, _pS = _mk_fsm()
+    fsmS.log = lambda s: None
+    fsmS.lock_facing = lambda want, sec: locks.append(want)
+    fsmS.state = BotState.ATTACKING
+    fsmS.attack_cd_until = time.perf_counter() + 30.0        # 一直在冷却
+    boxS["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
+                          relative_direction="left"), facing=1)   # 人朝右、怪在左
+    dS.clear()
+    fsmS.tick()
+    ck(locks == [], "冷却期内不调 lock_facing（假朝向就是把这里锁出来的）", locks)
+    ck(("tap", "left") not in dS.seq(),
+       "冷却期内不发转身键（僵直期这次转身必被吞）", dS.seq()[:4])
+    ck(("tap", "ctrl") not in dS.seq(), "冷却期内不出刀", dS.seq()[:4])
+
+    logsU: List[str] = []
+    locks2: List[str] = []
+    fsmU, boxU, dU, _pU = _mk_fsm()
+    fsmU.log = logsU.append
+    fsmU.lock_facing = lambda want, sec: locks2.append(want)
+    fsmU.state = BotState.ATTACKING
+    fsmU.attack_cd_until = 0.0
+    boxU["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
+                          relative_direction="left"), facing=1)
+    dU.clear()
+    fsmU.tick()
+    taps = [e[2] for e in dU.events if e[1] == "tap"]
+    ck(taps[:2] == ["left", "ctrl"],
+       "过冷却：先转身再出刀（顺序不能反）", taps[:3])
+    ck(locks2 == ["left"], "锁朝向在出手之后调（不预告下一次转身）", locks2)
+    ck(any("[出手]" in s and "观测" in s for s in logsU),
+       "[出手] 带观测年龄（分辨打的是活怪还是尸体）", logsU[:1])
+
+    # 转身等待真的发生了（不是 0.04s 那种「发出去了但没翻完」）
+    ck(fsmU.turn_wait >= 0.06, "turn_wait 至少 60ms（0.04 不够客户端翻完身）",
+       fsmU.turn_wait)
+
 
 def _test_hold(ck: Check) -> None:
     """定点守桩（文档外补丁）：桩位 + 半径 + 偏离回位。"""
