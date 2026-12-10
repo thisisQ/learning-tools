@@ -42,3 +42,6 @@ data/lie_webgl/Lie_detector_bg_tile_0.png
 /_still/
 tools/lie/_tmp_*.py
 tools/lie/_tmp_*.png
+
+# 工作区记忆（会话工具写的，不属于代码）
+/.workbuddy/
