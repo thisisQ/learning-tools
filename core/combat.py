@@ -1350,8 +1350,20 @@ class CombatFSM:
             self.patrol._last_edge = e
             self.patrol._run_edge(e, ws, allow_interrupt=False)
             time.sleep(verify_sec)
+            # 落点验证必须**等落地**再判。verify_sec 只有 0.25s，而跳跃滞空
+            # 加坠落要 0.6~0.9s（P4 掉回 P1 是 157px，约 0.6s），0.25s 时
+            # platform_of 基本必然是 None。2026-12-10 实跑就是死在这里：
+            # None 走「读不到平台」分支只清路不惩罚 → penalize_edge 永远记不上
+            # → A* 每拍都选回同一条 P4→P5，26 秒跳了 5 次全掉回 P1，
+            # 直到 plans 上限放弃（日志里 5 次「第2/9段」后面紧跟「第1/9段」）。
+            # 现在轮询到落地（platform_of 非空）或 1.2s 超时为止，再按真实落点判。
+            t_v = time.perf_counter()
             ws2 = self._read()
             pid2 = self.platform_of(ws2) if ws2 is not None else None
+            while pid2 is None and time.perf_counter() - t_v < 1.2:
+                time.sleep(0.08)
+                ws2 = self._read()
+                pid2 = self.platform_of(ws2) if ws2 is not None else None
             if pid2 == e.to_id:
                 ei += 1
                 fails = 0
