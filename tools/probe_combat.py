@@ -1016,48 +1016,52 @@ def _test_topo_backfill(ck: Check) -> None:
     fsm4d._t_hold(ws_far_unknown)
     ck(walked_d, "没有拓扑时层恒未知 → 仍按 x 横走（否则永远站桩）", walked_d)
 
-    # 7e) 人在绳上 → 先按 Down 脱绳，不横走也不换层（2026-12-10 实跑根因）
+    # 7e) 人在绳上 → 朝桩位横跳脱绳，不横走也不换层（2026-12-10 实测改定）
+    #     用户实测：挂绳时**按住方向键再按跳**才脱绳；单独按方向键不脱绳也不
+    #     移动（15:27 连按左 11 秒 x 恒 784），所以老「按 Down 顺绳滑」虽有效
+    #     但要等 1.2s 以上，横跳 0.6s 就离开。
     ws_rope = WorldState(player_found=True, player_xy=(784.0, 31.0),
                          world_pos=(784.0, 31.0), platform_id=None,
                          climbing=True)
     fsm4e, _b4e, _d4e, _p4e = _mk_fsm(topo=tg, patrol={"mode": "hold"})
     fsm4e.state = BotState.PATROLLING
-    fsm4e.anchor = {"x": 622.0, "y": -754.0, "pid": 22}
-    rope_calls, walked_e = [], []
-    fsm4e.motion.slide_down_rope = lambda *a, **kw: rope_calls.append(a) or True
+    fsm4e.anchor = {"x": 622.0, "y": -754.0, "pid": 22}   # 桩位在人左边
+    jumps_e, walked_e, off_e = [], [], []
+    fsm4e.rope_off = lambda sec=0.0: off_e.append(sec)
+    fsm4e.motion.jump_step = lambda *a, **kw: (jumps_e.append(a), True)[1]
+    fsm4e.motion.slide_down_rope = lambda *a, **kw: True
     fsm4e.motion.walk_to_x = lambda *a, **kw: walked_e.append(a) or True
     fsm4e._t_hold(ws_rope)
-    ck(len(rope_calls) == 1 and not walked_e,
-       "人在绳上 → 先脱绳，不横走（左右键在绳上无效）",
-       (len(rope_calls), walked_e))
+    ck(len(jumps_e) == 1 and jumps_e[0][0] == "left" and not walked_e,
+       "绳上 → 朝桩位方向横跳脱绳（桩位在左就 left），不横走",
+       (jumps_e, walked_e))
+    ck(off_e, "横跳前先关绳判定（否则落回绳轴又判回绳上，无限连跳）", off_e)
 
-    # 7f) 按 Down 一动不动 = 已经踩实 → 关掉绳判定，别再把按键占死（2026-12-10）
-    #     这是 15:45 那轮的死锁：人站在 P1 地面、bias 还没标定（0），脚底被少算
-    #     51px，snap 收到的 174 刚好落进 L8 绳身区间（174 < 199-24=175）→ 一直
-    #     判绳 → 每帧按 Down 却不动 → 平台吸附/标定全被堵死。
+    # 7f) 横跳没落定（撞墙/又挂回去）→ 退回顺绳下滑，别原地硬跳
     fsm4f, _b4f, _d4f, _p4f = _mk_fsm(topo=tg, patrol={"mode": "hold"})
     fsm4f.state = BotState.PATROLLING
     fsm4f.anchor = {"x": 622.0, "y": -754.0, "pid": 22}
-    rope_off_calls, walked_f = [], []
-    fsm4f.rope_off = lambda sec=0.0: rope_off_calls.append(sec)
-    fsm4f.motion.slide_down_rope = lambda *a, **kw: False   # 按 Down 不动
+    down_f, walked_f = [], []
+    fsm4f.rope_off = lambda sec=0.0: None
+    fsm4f.motion.jump_step = lambda *a, **kw: False        # 没等到落地
+    fsm4f.motion.slide_down_rope = lambda *a, **kw: down_f.append(a) or False
     fsm4f.motion.walk_to_x = lambda *a, **kw: walked_f.append(a) or True
     fsm4f._t_hold(ws_rope)
-    ck(len(rope_off_calls) == 1 and not walked_f,
-       "按 Down 不动（人已落地）→ 关掉绳判定让平台吸附接手，不横走",
-       (rope_off_calls, walked_f))
+    ck(len(down_f) == 1 and not walked_f,
+       "横跳没落定 → 退回按 Down 顺绳下滑（已验证有效的手法做兜底）",
+       (len(down_f), walked_f))
 
-    # 7g) 真在绳上滑下来了 → 不许动 rope_off，否则下一帧又判回绳上白折腾
+    # 7g) 桩位在人右边 → 该往右跳，不许方向写反
     fsm4g, _b4g, _d4g, _p4g = _mk_fsm(topo=tg, patrol={"mode": "hold"})
     fsm4g.state = BotState.PATROLLING
-    fsm4g.anchor = {"x": 622.0, "y": -754.0, "pid": 22}
-    rope_off_g = []
-    fsm4g.rope_off = lambda sec=0.0: rope_off_g.append(sec)
-    fsm4g.motion.slide_down_rope = lambda *a, **kw: True    # 真下滑了
+    fsm4g.anchor = {"x": 900.0, "y": -754.0, "pid": 22}   # 桩位在人右边
+    jumps_g = []
+    fsm4g.rope_off = lambda sec=0.0: None
+    fsm4g.motion.jump_step = lambda *a, **kw: (jumps_g.append(a), True)[1]
     fsm4g.motion.walk_to_x = lambda *a, **kw: True
     fsm4g._t_hold(ws_rope)
-    ck(not rope_off_g, "真在绳上滑下来了 → 不关绳判定（否则刚下滑又判回绳上）",
-       rope_off_g)
+    ck(jumps_g and jumps_g[0][0] == "right",
+       "桩位在右 → 往右横跳（方向跟着桩位走，不是写死左）", jumps_g)
 
     fsm5, _b5, _d5, _p5 = _mk_fsm(topo=None, patrol={"mode": "hold"})
     fsm5.state = BotState.PATROLLING
