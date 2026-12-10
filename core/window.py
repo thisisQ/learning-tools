@@ -25,13 +25,14 @@ except Exception:
         pass
 
 
-class RECT(ctypes.Structure):
-    _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
-                ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
-
-
-class POINT(ctypes.Structure):
-    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+# 直接用 wintypes 的结构体，**不要自己再定义一份 RECT/POINT**。
+# ctypes 的 argtypes 是挂在全局 user32 对象上的：`core/liebridge.py` 里把
+# `GetClientRect.argtypes` 设成了 `POINTER(wintypes.RECT)`，本地自定义的
+# `RECT` 是另一个类型，byref 过去会抛
+#   ArgumentError: expected LP_RECT instance instead of pointer to RECT
+# 导入顺序一变就炸（2026-12-10 实测：视觉线程 grab() 直接死在 client_rect）。
+RECT = wintypes.RECT
+POINT = wintypes.POINT
 
 
 def find_by_keyword(keyword: str) -> Optional[int]:
