@@ -79,7 +79,9 @@ class MotionController:
         # 梯绳：对齐 → 起跳抓绳 → 每 100ms 看 Y 是否递减 → 顶部翻越
         # 2026-12-02 用户实机确认：绳/梯下端悬空 34~72px，站着按上够不着，必须起跳。
         # `confirm_sec` 是「起跳后等落定的时长」，不是原来的 grab_hold（按上 150ms 就看）。
-        self.c_climb = {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.03,
+        # `grab_lead` 是**起跳前先按住 ↑ 的提前量**：0.03s 只够 2 帧 @60fps，
+        # 叠加串口拟人延时后游戏可能还没认成「按着」就收到 jump（2026-12-10 用户指出）。
+        self.c_climb = {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.12,
                         "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                         "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
                         # 到顶容差：绳爬到平台底沿就顶住（实测脚底距台面 47~52px），
@@ -616,12 +618,19 @@ class MotionController:
         原来「Y 降 4px 就算抓住」在这里必然误判成成功，然后进爬行监控空等 2s。
         """
         c = self.c_climb
+        # 时序必须「先按 ↑、再跳」（2026-12-10 用户明确）：跳起来才按上的话，
+        # 人在空中撞到绳也挂不住 —— 客户端要在起跳那一刻就已经认为「按着上」。
+        # 提前量太小（原来 0.03s≈2 帧）时，串口拟人延时一叠加就不成立，
+        # 所以这里把实际间隔打出来，实跑一眼能看出 up 到底提前了多久。
+        t_up = _now()
         try:
             self._down("up")
         except Exception as e:
             self.log("[动作] 按 up 失败: %s" % e)
             return False
-        time.sleep(float(c.get("grab_lead", 0.03)))
+        time.sleep(float(c.get("grab_lead", 0.12)))
+        self.log("[动作] 起跳前已按住 up %.0fms（要求 ≥%.0fms）"
+                 % ((_now() - t_up) * 1000.0, float(c.get("grab_lead", 0.12)) * 1000.0))
         self._tap_key(self.jump_key, float(c.get("jump_tap", 0.05)))
         return self._await_grab(get_y, y0, stop_event)
 
@@ -758,11 +767,11 @@ class MotionController:
                  % (takeoff, float(ladder_x), lead, "右" if side > 0 else "左",
                     " 退" if _back else ""))
         try:
-            self._down("up")          # 先按住上，挂上绳就是爬
+            self._down("up")          # 起跳前先按住上（见 _grab_ladder 的时序说明）
         except Exception as e:
             self.log("[动作] 按 up 失败: %s" % e)
             return False
-        time.sleep(float(c.get("grab_lead", 0.03)))
+        time.sleep(float(c.get("grab_lead", 0.12)))
         self._tap_key(self.jump_key, float(c.get("jump_tap", 0.05)))
         time.sleep(float(c.get("diag_release_sec", 0.22)))
         self.release_dir()            # 只松左右，up 保留

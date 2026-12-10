@@ -521,7 +521,12 @@ DEFAULTS: dict = {
         # 梯绳：对齐（走完等停稳再复核，见 motion._settle_x）→ **起跳**抓绳
         #       （本图 8 根绳尾全部悬空 34~72px，站着按上够不着）
         #       → 等落定看 Y 是否明显高于起点 → 每 100ms 看 Y 递减 → 顶部翻越
-        "climb": {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.03,
+        # climb.grab_lead：**起跳前先按住 ↑ 的提前量**（2026-12-10 用户明确：
+        #   抓绳要在起跳之前就按上）。原来 0.03s 只够 2 帧 @60fps，串口拟人延时
+        #   （random_delay_ms 最多 8ms）一叠加，游戏可能还没把 up 认成「按着」就
+        #   收到了 jump —— 跳起来才按上的话，人在空中撞到绳也挂不住。
+        #   0.12s ≈ 7 帧，留足采样余量；抓绳总耗时只多 0.09s。
+        "climb": {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.12,
                   "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                   # grab_retry=0：原地重试位置/朝向/时机全一样，实测等于跳两遍同一个坑
                   "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
