@@ -349,20 +349,35 @@ class MapPeek(QWidget):
     人物点会看起来偏离平台线 —— 拿它核对映射会得出相反的结论。
     """
 
+    changed = Signal(object)          # 平台集合变了（界面同步）
+    mark_changed = Signal(object)     # {"x","y","pid"}（世界坐标，y 已吸附平台面）
+    applied = Signal()                # 点了「确定」→ 由主窗热应用
+
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
+        self.cfg = cfg
         self.setFixedHeight(MAP_H)
+        self.mapid: Optional[int] = None
+        self.pg = None
+        self.topo = None
+        self.mode = "pick"            # mark=标桩位 / pick=选平台 / full=全图
+        self._sel: set = set()
+        self._mark: Optional[dict] = None
+        self._r = 0.0
+
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        self.thumb = MapThumb(self, fit=True, readonly=True)
+        # 2026-12-10：功能面板那套缩略图与这张完全重复，用户要求删掉 ——
+        # 这张图从「只读」改成**唯一操作入口**（定点=标桩位 / 平台=增删 / 全图=无效）。
+        self.thumb = MapThumb(self, fit=True, readonly=False)
         lay.addWidget(self.thumb, 1)
 
         side = QVBoxLayout()
         side.setSpacing(4)
 
-        head = QLabel("地图实况 · 等比只读")
+        head = QLabel("地图实况 · 等比可点")
         head.setStyleSheet("color:#8c8c8c;font-size:11px;")
         side.addWidget(head)
 
@@ -376,9 +391,9 @@ class MapPeek(QWidget):
         self.lbl_xy.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         side.addWidget(self.lbl_xy)
 
+        # 只剩两个实时诊断量：平台/吸附（桩位、比例属于静态信息，2026-12-10 删）
         self._v = {}
-        for k, name in (("plat", "平台"), ("snap", "吸附"),
-                        ("mark", "桩位"), ("scale", "比例")):
+        for k, name in (("plat", "平台"), ("snap", "吸附")):
             row = QHBoxLayout()
             row.setSpacing(6)
             lab = QLabel(name)
@@ -393,9 +408,24 @@ class MapPeek(QWidget):
             side.addLayout(row)
             self._v[k] = val
 
-        hint = QLabel("青点=人物  绿十字=桩位\n灰线=平台  青竖=绳  黄竖=梯")
+        hint = QLabel("青点人物 绿十字桩位 灰线平台 青竖绳 黄竖梯")
         hint.setStyleSheet("color:#5c5c5c;font-size:10px;")
         side.addWidget(hint)
+
+        # 战斗模式三选 + 定点系数：原来在功能面板（2026-12-10 用户要求挪到这块空白）
+        self.mode_ctl = CombatModePanel(cfg)
+        side.addWidget(self.mode_ctl)
+
+        self.lbl_cnt = QLabel("-")
+        self.lbl_cnt.setStyleSheet("color:#7a7a7a;font-size:10px;")
+        self.lbl_cnt.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        side.addWidget(self.lbl_cnt)
+
+        self.btn_apply = QPushButton("确定")
+        self.btn_apply.setMaximumHeight(26)
+        self.btn_apply.setStyleSheet(_BLUE_BTN)
+        self.btn_apply.setToolTip("按当前模式立即生效（运行中热切换，不用重启）")
+        side.addWidget(self.btn_apply)
         side.addStretch(1)
 
         side_w = QWidget()
@@ -403,163 +433,14 @@ class MapPeek(QWidget):
         side_w.setFixedWidth(300)
         lay.addWidget(side_w, 0)
 
-        self._mark: Optional[dict] = None
-        self._r = 0.0
+        # 连线放在控件建好之后：构造期发信号没有接收方，安全
+        self.thumb.picked.connect(self._toggle)
+        self.thumb.picked_at.connect(self._on_mark)
+        self.btn_apply.clicked.connect(self.applied.emit)
 
     # ---------------------------------------------------------------- 数据
     def set_map(self, info: dict) -> None:
-        """info 与 PlatformPanel 同一份：{mapid, name, md, pg, topo}。"""
-        self.thumb.set_map(info.get("md"), info.get("pg"))
-        self.thumb.set_mark((self._mark["x"], self._mark["y"]) if self._mark else None,
-                            self._r)
-        self._v["scale"].setText("-")
-
-    def set_mark(self, anchor: Optional[dict], radius: float = 0.0) -> None:
-        self._mark = dict(anchor) if anchor else None
-        self._r = float(radius)
-        self.thumb.set_mark((anchor["x"], anchor["y"]) if anchor else None, self._r)
-        self._v["mark"].setText(
-            "P%s x=%.0f y=%.0f" % (anchor.get("pid", "?"), anchor["x"], anchor["y"])
-            if anchor else "-")
-
-    def set_state(self, wpos, pid, snap, snap_dy) -> None:
-        """每帧喂一次。只改文字 + 触发重绘，不做任何换算。"""
-        if wpos is None:
-            self.lbl_xy.setText("-")
-            self.thumb.set_player(None)
-        else:
-            self.lbl_xy.setText("%.0f, %.0f" % (float(wpos[0]), float(wpos[1])))
-            self.thumb.set_player((float(wpos[0]), float(wpos[1])))
-        self._v["plat"].setText("P%s" % pid if pid is not None else "-")
-        self._v["snap"].setText(
-            "%s%s" % (snap or "-",
-                      (" dy=%+.1f" % float(snap_dy)) if snap_dy is not None else ""))
-        vp = self.thumb._vp()
-        self._v["scale"].setText("%.3f px/世界px" % vp[0] if vp else "-")
-        self.lbl_xy.setToolTip(
-            "世界坐标（小地图黄点口径）。青点在图上应贴着平台线；"
-            "离平台面超过 40px 说明吸附没成立，此时平台读数应为空。")
-
-
-# ---------------------------------------------------------------------- 平台页
-class PlatformPanel(QWidget):
-    """04 §5.2 平台选择 + 定点桩位。
-
-    用户 2026-12-02 定的交互：**左侧缩略图是唯一操作入口，右侧列表只做文字展示**
-    （不可勾选）。选什么完全由战斗模式决定 —— 定点=点桩位、平台=点平台入集合、
-    全图=自动全平台。所以「全选 / 清空」这类手工按钮没有存在意义，全部删掉。
-    """
-
-    changed = Signal(object)          # 选中集合变了（界面同步）
-    mark_changed = Signal(object)     # {"x","y","pid"}（世界坐标，y 已吸附平台面）
-    applied = Signal()                # 点了「确定」→ 由主窗热应用
-
-    def __init__(self, cfg: dict, log=None, parent=None):
-        super().__init__(parent)
-        self.cfg = cfg
-        self.log = log or (lambda s: None)
-        self.topo = None
-        self.pg = None
-        self.mapid: Optional[int] = None
-        self._mark: Optional[dict] = None
-        self._mark_r = 0.0
-        self._sel: set = set()            # 平台模式选中的平台（右侧列表只读，靠这个存）
-        self.mode = "pick"
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 6, 0, 0)
-        lay.setSpacing(6)
-
-        # 缩略图必须保持横向比例：平台坐标按控件宽高各自拉伸，整行摊满会压成 8:1
-        body = QHBoxLayout()
-        body.setSpacing(8)
-
-        self.thumb = MapThumb(self)
-        body.addWidget(self.thumb, 5)
-
-        side = QVBoxLayout()
-        side.setSpacing(4)
-        self.hint = QLabel("点左侧平台线（右侧只读）")
-        self.hint.setStyleSheet("color:#777;font-size:11px;")
-        side.addWidget(self.hint)
-
-        self.list = QListWidget(self)
-        self.list.setFont(QFont("Consolas", 8))
-        self.list.setSelectionMode(QListWidget.NoSelection)
-        self.list.setFocusPolicy(Qt.NoFocus)
-        side.addWidget(self.list, 1)
-
-        self.btn_apply = QPushButton("确定")
-        self.btn_apply.setMaximumHeight(26)
-        self.btn_apply.setStyleSheet(_BLUE_BTN)
-        self.btn_apply.setToolTip("按当前模式立即生效（运行中热切换，不用重启）")
-        side.addWidget(self.btn_apply)
-
-        self.result = QLabel("未载入地图")
-        self.result.setWordWrap(True)
-        self.result.setStyleSheet("color:#8a8a8a;font-size:11px;")
-        side.addWidget(self.result)
-
-        side_w = QWidget()
-        side_w.setLayout(side)
-        side_w.setMinimumWidth(300)
-        body.addWidget(side_w, 4)
-        lay.addLayout(body, 1)
-
-        self.btn_apply.clicked.connect(self.applied.emit)
-        self.thumb.picked.connect(self._toggle)
-        self.thumb.picked_at.connect(self._on_mark)
-
-    # ---------------------------------------------------------------- 模式
-    def set_mode(self, mode: str) -> None:
-        """mark=定点标桩位 / pick=点平台入集合 / full=自动全平台（点击无效）。"""
-        self.mode = mode if mode in ("mark", "pick", "full") else "pick"
-        self.thumb.set_mode(self.mode)
-        self._refresh_list()
-
-    def clear_sel(self) -> None:
-        """切到定点时清空平台集合（用户：坐标选择全由模式控制）。"""
-        self._sel.clear()
-        self.thumb.set_selected(())
-        self._refresh_list()
-
-    def select_all(self) -> None:
-        """切到全图时界面全选（不写盘：全图每次按当前地图平台现算）。"""
-        self._sel = ({int(p.id) for p in self.pg.platforms} if self.pg is not None
-                     else set())
-        self.thumb.set_selected(self._sel)
-        self._refresh_list()
-
-    def sel_ids(self) -> List[int]:
-        return list(self._sel)
-
-    def reload_sel(self) -> None:
-        """切回平台模式：恢复配置里存的平台集合（只留本图存在的 id）。"""
-        want = {int(v) for v in ((self.cfg.get("patrol") or {}).get("platforms") or [])}
-        ids = {int(p.id) for p in self.pg.platforms} if self.pg is not None else set()
-        self._sel = want & ids
-        self.thumb.set_selected(self._sel)
-        self._refresh_list()
-
-    def set_mark(self, anchor: Optional[dict], radius: float = 0.0) -> None:
-        self._mark = (dict(anchor) if anchor else None)
-        self._mark_r = float(radius)
-        self.thumb.set_mark((anchor["x"], anchor["y"]) if anchor else None, self._mark_r)
-        self._refresh_list()             # 定点模式右侧要显示桩位所在平台
-
-    def _on_mark(self, pid: int, wx: float, wy: float) -> None:
-        """点击 → y 吸附到平台面（用户点偏一点不该让角色走过去发现差一层）。"""
-        y = float(wy)
-        if self.pg is not None:
-            for pl in self.pg.platforms:
-                if int(pl.id) == int(pid):
-                    y = float(pl.y)
-                    break
-        self.mark_changed.emit({"x": float(wx), "y": y, "pid": int(pid)})
-
-    # ---------------------------------------------------------------- 载入
-    def set_map(self, info: dict) -> None:
-        """info: {mapid, name, md, pg, topo}；pg 为空则清空列表。"""
+        """info: {mapid, name, md, pg, topo}（视觉线程 emit 的那份原样传进来）。"""
         self.mapid = info.get("mapid")
         self.pg = info.get("pg")
         self.topo = info.get("topo")
@@ -573,60 +454,60 @@ class PlatformPanel(QWidget):
             self.select_all()
         else:
             self.thumb.set_selected(self._sel)
-            self._refresh_list()
         # thumb.set_map 会清掉标记，换图后要把桩位重画上去
         self.thumb.set_mark((self._mark["x"], self._mark["y"]) if self._mark else None,
-                            self._mark_r)
+                            self._r)
 
-    @staticmethod
-    def _fmt(pl) -> str:
-        return ("P%-3d  x[%5.0f,%5.0f]  y=%5.0f  L%d"
-                % (pl.id, pl.x_min, pl.x_max, pl.y, pl.layer))
-
-    def _add(self, text: str) -> None:
-        """纯展示行：不可选、不可勾（QListWidgetItem 默认带 checkable 标志）。"""
-        it = QListWidgetItem(text)
-        it.setFlags(Qt.ItemIsEnabled)
-        self.list.addItem(it)
-
-    def _refresh_list(self) -> None:
-        """右侧只读重绘：内容随模式走（定点显示桩位平台 / 平台只列已选 / 全图列全部）。"""
-        self.list.clear()
-        if self.pg is None:
-            self.hint.setText("未识别地图：等认出图再选")
-            self.result.setText("未载入地图")
-            self.result.setStyleSheet("color:#8a8a8a;font-size:11px;")
-            return
-        plats = sorted(self.pg.platforms, key=lambda p: (p.y, p.x_min))
-        if self.mode == "mark":
-            self.hint.setText("定点：点左侧平台标桩位 · 右侧只读")
-            if self._mark is None:
-                self._add("（还没标桩位：点左侧地图上的平台）")
-            else:
-                pid = self._mark.get("pid")
-                pick = [p for p in plats if pid is None or int(p.id) == int(pid)]
-                for p in (pick or plats[:1]):
-                    self._add("★ " + self._fmt(p))
-            self._show_mark_result()
-            return
-        if self.mode == "full":
-            self.hint.setText("全图：本图 %d 个平台全选 · 右侧只读" % len(plats))
-            for p in plats:
-                self._add(self._fmt(p))
-            self.result.setText("全图巡逻：%d 个平台按层轮走，不可达的自动跳过" % len(plats))
-            self.result.setStyleSheet("color:#8a8a8a;font-size:11px;")
-            return
-        self.hint.setText("平台：点左侧平台加入/移出 · 右侧只读")
-        sel = [(int(p.id), p) for p in plats if int(p.id) in self._sel]
-        if not sel:
-            self._add("（还没选平台：点左侧地图上的平台线）")
-        for _pid, p in sel:
-            self._add(self._fmt(p))
-        self._check_route()
+    def set_mark(self, anchor: Optional[dict], radius: float = 0.0) -> None:
+        self._mark = dict(anchor) if anchor else None
+        self._r = float(radius)
+        self.thumb.set_mark((anchor["x"], anchor["y"]) if anchor else None, self._r)
 
     def set_player(self, xy) -> None:
-        if self.mapid:
-            self.thumb.set_player(xy)
+        self.thumb.set_player(xy)
+
+    def set_state(self, wpos, pid, snap, snap_dy) -> None:
+        """每帧喂一次。只改文字 + 触发重绘，不做任何换算。"""
+        if wpos is None:
+            self.lbl_xy.setText("-")
+            self.thumb.set_player(None)
+        else:
+            self.lbl_xy.setText("%.0f, %.0f" % (float(wpos[0]), float(wpos[1])))
+            self.thumb.set_player((float(wpos[0]), float(wpos[1])))
+        self._v["plat"].setText("P%s" % pid if pid is not None else "-")
+        self._v["snap"].setText(
+            "%s%s" % (snap or "-",
+                      (" dy=%+.1f" % float(snap_dy)) if snap_dy is not None else ""))
+        self.lbl_xy.setToolTip(
+            "世界坐标（小地图黄点口径）。青点在图上应贴着平台线；"
+            "离平台面超过 40px 说明吸附没成立，此时平台读数应为空。")
+
+    # ------------------------------------------------ 平台/桩位（原 PlatformPanel）
+    def set_mode(self, mode: str) -> None:
+        """mark=定点标桩位 / pick=点平台入集合 / full=自动全平台（点击无效）。"""
+        self.mode = mode if mode in ("mark", "pick", "full") else "pick"
+        self.thumb.set_mode(self.mode)
+
+    def clear_sel(self) -> None:
+        """切到定点时清空平台集合（用户：坐标选择全由模式控制）。"""
+        self._sel.clear()
+        self.thumb.set_selected(())
+
+    def select_all(self) -> None:
+        """切到全图时界面全选（不写盘：全图每次按当前地图平台现算）。"""
+        self._sel = ({int(p.id) for p in self.pg.platforms} if self.pg is not None
+                     else set())
+        self.thumb.set_selected(self._sel)
+
+    def sel_ids(self) -> List[int]:
+        return list(self._sel)
+
+    def reload_sel(self) -> None:
+        """切回平台模式：恢复配置里存的平台集合（只留本图存在的 id）。"""
+        want = {int(v) for v in ((self.cfg.get("patrol") or {}).get("platforms") or [])}
+        ids = {int(p.id) for p in self.pg.platforms} if self.pg is not None else set()
+        self._sel = want & ids
+        self.thumb.set_selected(self._sel)
 
     def selected(self) -> List[int]:
         """按平台顺序返回（不是点击顺序）：闭环路线按 (y, x) 排更稳。"""
@@ -634,64 +515,6 @@ class PlatformPanel(QWidget):
             return sorted(self._sel)
         order = [int(p.id) for p in sorted(self.pg.platforms, key=lambda p: (p.y, p.x_min))]
         return [pid for pid in order if pid in self._sel]
-
-    # ---------------------------------------------------------------- 点选
-    def _toggle(self, pid: int) -> None:
-        if self.mode != "pick":
-            return                       # 定点/全图下点平台不改平台集合
-        pid = int(pid)
-        if pid in self._sel:
-            self._sel.discard(pid)
-        else:
-            self._sel.add(pid)
-        self.thumb.set_selected(self._sel)
-        self._refresh_list()
-        self.changed.emit(self.selected())
-
-    def _show_mark_result(self) -> None:
-        a = self._mark
-        if a is None:
-            self.result.setText("无桩位：点左侧平台即标点（切走模式会自动清除）")
-            self.result.setStyleSheet("color:#a08a60;font-size:11px;")
-            return
-        self.result.setText("桩位 %s · 半径 %.0fpx" % (_mark_text(a), self._mark_r))
-        self.result.setStyleSheet("color:#6edc6e;font-size:11px;")
-
-    def _check_route(self) -> None:
-        pids = self.selected()
-        self.thumb.set_selected(pids)
-        if not pids:
-            self.result.setText("未选平台：点左侧平台线（战斗会原地站桩，不换层）")
-            self.result.setStyleSheet("color:#a08a60;font-size:11px;")
-            return
-        if len(pids) < 2:
-            self.result.setText("只选了 1 个：巡逻会在该平台来回走，不闭环")
-            self.result.setStyleSheet("color:#a08a60;font-size:11px;")
-            return
-        if self.topo is None:
-            self.result.setText("选了 %d 个，但没有拓扑图（mapdata 缺这张图）" % len(pids))
-            self.result.setStyleSheet("color:#c08080;font-size:11px;")
-            return
-        try:
-            rr = self.topo.build_patrol_route(pids)
-        except Exception as e:
-            self.result.setText("闭环检查异常：%s" % e)
-            self.result.setStyleSheet("color:#c08080;font-size:11px;")
-            return
-        if rr is None:
-            self.result.setText("闭环规划返回空（平台 id 不在图上？）")
-            self.result.setStyleSheet("color:#c08080;font-size:11px;")
-            return
-        if rr.ok:
-            self.result.setText("闭环 ok · %d 段 · 代价 %.1f · 共 %d 条动作边"
-                                % (len(rr.legs), rr.total_cost, len(rr.edges)))
-            self.result.setStyleSheet("color:#6edc6e;font-size:11px;")
-        else:
-            bad = [i + 1 for i, lg in enumerate(rr.legs) if not lg]
-            self.result.setText("闭环不通：第 %s 段没路（%s）"
-                                % (",".join(str(v) for v in bad) or "?",
-                                   "→".join(str(v) for v in pids)))
-            self.result.setStyleSheet("color:#c08080;font-size:11px;")
 
     def save_current(self) -> List[int]:
         """点「确定」时写盘：平台集合只在平台模式落盘，定点/全图写空。
@@ -701,14 +524,12 @@ class PlatformPanel(QWidget):
         """
         pids = self.selected() if self.mode == "pick" else []
         from core import config
-        fp = config.CONF_FILE
         data = {}
         try:
-            if os.path.exists(fp):
-                with open(fp, "r", encoding="utf-8") as f:
+            if os.path.exists(config.CONF_FILE):
+                with open(config.CONF_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f) or {}
-        except Exception as e:
-            self.log("[平台] 读 config 失败：%s" % e)
+        except Exception:
             return pids
         pa = data.get("patrol")
         if not isinstance(pa, dict):
@@ -716,15 +537,34 @@ class PlatformPanel(QWidget):
         pa["platforms"] = pids
         data["patrol"] = pa
         try:
-            with open(fp, "w", encoding="utf-8") as f:
+            with open(config.CONF_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            self.log("[平台] 写 config 失败：%s" % e)
+        except Exception:
             return pids
         self.cfg.setdefault("patrol", {})["platforms"] = list(pids)
-        self.log("[平台] 平台集合 %d 个 → %s" % (len(pids), fp))
-        self.result.setToolTip(fp)
         return pids
+
+    def _toggle(self, pid: int) -> None:
+        """点平台：只在平台模式下改集合（定点/全图下点击不参与选择）。"""
+        if self.mode != "pick":
+            return
+        pid = int(pid)
+        if pid in self._sel:
+            self._sel.discard(pid)
+        else:
+            self._sel.add(pid)
+        self.thumb.set_selected(self._sel)
+        self.changed.emit(self.selected())
+
+    def _on_mark(self, pid: int, wx: float, wy: float) -> None:
+        """点平台 → 标桩位，y 吸附到平台面（点偏一点不该走过去发现差一层）。"""
+        y = float(wy)
+        if self.pg is not None:
+            for pl in self.pg.platforms:
+                if int(pl.id) == int(pid):
+                    y = float(pl.y)
+                    break
+        self.mark_changed.emit({"x": float(wx), "y": y, "pid": int(pid)})
 
 
 # ---------------------------------------------------------------------- 战斗模式
@@ -740,9 +580,9 @@ class CombatModePanel(QWidget):
 
     MODES = (("hold", "定点"), ("platform", "平台"), ("full", "全图"))
     HINTS = {
-        "hold": "定点：地图上点平台即标桩位；被撞开先回位，回位途中不打",
-        "platform": "平台：在地图上点平台加入/移出（04 §5.2 原设计）",
-        "full": "全图：本图所有平台按层轮流走一遍，不可达的站自动跳过",
+        "hold": "点图上平台 = 标桩位，被撞开先回位",
+        "platform": "点图上平台 = 加入/移出巡逻集合",
+        "full": "本图所有平台按层轮走，点图无效",
     }
 
     def __init__(self, cfg: dict, parent=None):
@@ -780,10 +620,7 @@ class CombatModePanel(QWidget):
         self.ed_k.setToolTip("1.00 = 一个身位（半径 %dpx）。不设上限。"
                              % int(hd.get("body_w", 38)))
         r2.addWidget(self.ed_k)
-        self.lbl_mark = QLabel("无桩位")
-        self.lbl_mark.setStyleSheet("color:#8a8a8a;font-size:11px;")
-        self.lbl_mark.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        r2.addWidget(self.lbl_mark, 1)
+        r2.addStretch(1)
         lay.addLayout(r2)
 
         self.hint = QLabel(self.HINTS.get(cur, ""))
@@ -809,10 +646,9 @@ class CombatModePanel(QWidget):
             return 1.0
 
     def set_mark(self, anchor: Optional[dict]) -> None:
-        if anchor:
-            self.lbl_mark.setText("桩位 %s" % _mark_text(anchor))
-        else:
-            self.lbl_mark.setText("无桩位（在「地图」里点平台）")
+        """桩位文字已挪到首页地图实况（2026-12-10），这里只留一个空实现，
+        免得主窗那几处 set_mark 调用要分对象判空。"""
+        return
 
     # ---------------------------------------------------------------- 事件
     def _on_btn(self, *_a) -> None:
@@ -1930,6 +1766,7 @@ class HudWindow(QMainWindow):
         self._combat_map: Optional[int] = None
         self._mark: Optional[dict] = None      # 当前地图的定点桩位（世界坐标）
         self._plan_mapid: int = 0              # 上次生成计划用的 mapid（认图后好补）
+        self._auto_pending: Optional[int] = None   # 自动接管的待定 mapid（1.5s 内换图即作废）
         # 界面日志同时落盘：以前只写控件，出问题现场什么都没留下（用户 2026-12-02）
         # RUN_LOG_PATH 可被自测覆盖：probe_ui 跑一次就往真实 run.log 里灌假地图，
         # 排查实跑记录时全是噪声，所以允许在**构造前**改类属性。
@@ -2036,22 +1873,17 @@ class HudWindow(QMainWindow):
         hstate.addWidget(self.auto, 0)
         self.tabs.addTab(page_state, "状态")
 
-        # --- 功能面板：地图 / 战斗 / 模板 三行堆叠（比例 5:3:4，带最小高度防挤扁）
+        # --- 功能面板：只剩模板（地图/战斗 2026-12-10 挪到首页，用户要求去重）
         page_tools = QWidget()
         vbox = QVBoxLayout(page_tools)
         vbox.setContentsMargins(8, 6, 8, 6)
         vbox.setSpacing(8)
 
-        self.platform = PlatformPanel(cfg, log=self.sig_log.emit)
-        self.combat_mode = CombatModePanel(cfg)
         self.template = TemplatePanel(cfg, log=self.sig_log.emit,
                                       hw_getter=lambda: self.hw)
 
-        self.lbl_plat_cnt = QLabel("未载入地图")
         rows = (
-            ("地图", "04 §5.2 左侧点选 → 确定生效", self.platform, self.lbl_plat_cnt, 5),
-            ("战斗", "模式 · 定点桩位（文档外补丁）", self.combat_mode, None, 3),
-            ("模板", "02 §3 名字牌 / §4.2 朝向", self.template, None, 4),
+            ("模板", "02 §3 名字牌 / §4.2 朝向", self.template, None, 1),
         )
         for title, sub, panel, right, stretch in rows:
             box = QWidget()
@@ -2084,8 +1916,15 @@ class HudWindow(QMainWindow):
 
         # 地图实况放在预览窗**下面**（用户 2026-12-02），高度固定：
         # 预览窗吸余量，所以拉起窗口时多出来的高度全给画面，地图行不跟着变。
+        # 2026-12-10：功能面板那套缩略图与这张重复，已删；这张图现在既是实况
+        # 也是唯一的地图交互入口（点平台标桩位/选平台），战斗模式三选也挪到这里。
         self.peek = MapPeek(cfg)
         lay.addWidget(self.peek)
+        # 别名：状态机/计划生成只认 self.platform / self.combat_mode 两个名字，
+        # 合并后它们都指向首页这块，27 处调用点零改动。
+        self.platform = self.peek
+        self.combat_mode = self.peek.mode_ctl
+        self.lbl_plat_cnt = self.peek.lbl_cnt
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -2370,12 +2209,10 @@ class HudWindow(QMainWindow):
         self._mark = {"x": float(payload["x"]), "y": float(payload["y"]),
                       "pid": payload.get("pid"), "k": k}
         self.combat_mode.set_mark(self._mark)
-        self.platform.set_mark(self._mark, self._mark_radius())
-        self.peek.set_mark(self._mark, self._mark_radius())
+        self.platform.set_mark(self._mark, self._mark_radius())   # 与 peek 同一对象
         self.on_log("[定点] 桩位 → %s（半径 %.0fpx）  %s"
                     % (_mark_text(self._mark), self._mark_radius(), fp))
         self._refresh_count()
-
 
     # ------------------------------------------------------------------ 地图
     def on_map_ready(self, info: dict) -> None:
@@ -2384,11 +2221,12 @@ class HudWindow(QMainWindow):
             return                       # 已停止：队列里残留的旧信号不能再改界面
         mid = info.get("mapid")
         self._cur_map = mid
+        # platform 与 peek 是同一个对象（2026-12-10 合并），只喂一次
         self.platform.set_map(info)
-        self.peek.set_map(info)           # 首页实况用同一份 md/pg，不重复建图
         self._load_mark()                # 换图了：桩位按新 mapid 重新读
         self._refresh_count()
         self._maybe_replan_on_map(mid)
+        self._maybe_autostart(mid)
 
     def _maybe_replan_on_map(self, mid) -> None:
         """认图/换图后补一次计划（用户 2026-12-02）。
@@ -2406,6 +2244,48 @@ class HudWindow(QMainWindow):
         stops, anchor = self._combat_plan(mode, None, tag="换图")
         if self.eng.replan(stops=stops, mode=mode, anchor=anchor):
             self.on_log("[应用] 地图 %s 认出后已补计划（热切换）" % mid)
+
+    def _maybe_autostart(self, mid) -> None:
+        """认图后自动接管（2026-12-10 用户要求：不想每次重启都手点「确定」）。
+
+        两段式原本是「启动只认图、确定才战斗」，但桩位/模式早就按 mapid 存盘了，
+        每次重开都要多点一下纯属浪费。这里延后 1.5s 再动手，期间换图就放弃 ——
+        用时间换稳定，比在单帧上判分数可靠。
+
+        任何一道闸不满足就什么都不做，行为退回「安静等你点确定」。
+        """
+        if not bool((self.cfg.get("patrol") or {}).get("autostart", True)):
+            return
+        if self.eng is None or not mid or not self._alive:
+            return
+        if self._eng_thread is not None and self._eng_thread.is_alive():
+            return                       # 已经接管了，别重复
+        mid = int(mid)
+        self._auto_pending = mid
+        QTimer.singleShot(1500, lambda: self._fire_autostart(mid))
+
+    def _fire_autostart(self, mid: int) -> None:
+        if self._auto_pending != mid:
+            return                       # 期间又换图了：以后来的那次为准
+        self._auto_pending = None
+        if self.eng is None or not self._alive:
+            return
+        if self._eng_thread is not None and self._eng_thread.is_alive():
+            return
+        v = getattr(self.eng, "vision", None)
+        if v is None or int(v.mapid or 0) != mid:
+            return                       # 1.5s 内图又变了：还不稳，不接管
+        mode = self.combat_mode.mode()
+        if mode == "hold":
+            from core import holdpoint
+            if holdpoint.load(mid, self.cfg) is None:
+                self.on_log("[启] 自动接管跳过：这张图还没标桩位")
+                return
+        elif mode == "platform" and not self.platform.selected():
+            self.on_log("[启] 自动接管跳过：平台模式还没选平台")
+            return
+        self.on_log("[启] 自动接管（%s）" % dict(CombatModePanel.MODES).get(mode, mode))
+        self._start_combat()
 
     # ------------------------------------------------------------------ 控制
     def start_vision(self) -> None:
@@ -2527,6 +2407,7 @@ class HudWindow(QMainWindow):
         """
         if self.eng is None:
             return
+        self._auto_pending = None        # 手动接管了，撤掉待定的自动那一次
         if self._eng_thread is not None and self._eng_thread.is_alive():
             return
         mode = self.combat_mode.mode()
@@ -2686,6 +2567,7 @@ class HudWindow(QMainWindow):
         self._alive = False              # 先关门，再收线程：残留信号不会再把标题改回去
         self._lie_hold = False
         self._lie_manual = False
+        self._auto_pending = None        # 停掉时撤销待定的自动接管
         self._eng_stop.set()
         if self._poll is not None:
             self._poll.stop()
@@ -2838,11 +2720,8 @@ class HudWindow(QMainWindow):
             self._labels["state"].setText("已识别（未接管，不按键）")
         else:
             self._labels["state"].setText("只读（不接管，不按键）")
-        # 缩略图只在可见时才喂（15fps 画 800 条线没必要）。
-        # 老写法是 `currentWidget() is self.platform`：页签里放的是包装页 page_tools，
-        # 那个判断恒假 —— 功能面板的人物点其实从来没画出来过，这次一并修掉。
-        if self.tabs.currentIndex() == 1:
-            self.platform.set_player(st.get("wpos"))
+        # 首页地图实况是唯一那张图（2026-12-10 合并后 platform 与 peek 同一对象），
+        # 人物点由 set_state 内部喂，不再按页签条件补喂。
         self.peek.set_state(st.get("wpos"), st.get("platform"),
                             st.get("snap"), st.get("snap_dy"))
 
