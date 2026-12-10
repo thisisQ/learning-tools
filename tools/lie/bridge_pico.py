@@ -23,7 +23,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="UnifiedMonitor -> Pico 桥接")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--listen-port", type=int, default=24910)
-    ap.add_argument("--port", default="COM5", help="Pico 数据串口")
+    ap.add_argument("--port", default="",
+                    help="Pico 数据串口；留空则按 ID 握手自动找"
+                         "（换了 USB 身份后 COM 号会变，别写死）")
     ap.add_argument("--window", default="北斗")
     ap.add_argument("--hz", type=float, default=120.0, help="执行频率，默认 120Hz")
     ap.add_argument("--vmax", type=float, default=900.0,
