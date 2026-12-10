@@ -70,6 +70,11 @@ LOG_H = 72            # 日志固定高度（省下来的全给预览）
 EMIT_FPS = 15.0       # 画面上限刷新率；emit 太勤会压垮主线程
 STATE_FPS = 5.0       # 右侧数值刷新率
 
+# 测谎自动暂停（用户 2026-12-10）：认出提示图就冻结按键，测谎结束再恢复打怪。
+# 5Hz 够用：提示图在公告段持续 2.6s（实测 g9 帧 0~135），有 13 次机会。
+LIE_POLL_DT = 0.2     # 检测间隔（秒）
+LIE_HOLD_MAX = 40.0   # 兜底：提示 2.6s + 测谎 18~22s + 结果框，40s 一定够
+
 GREEN = (110, 220, 110)
 RED = (90, 90, 235)
 AMBER = (60, 160, 245)
@@ -1913,6 +1918,12 @@ class HudWindow(QMainWindow):
         self._eng_stop = threading.Event()
         self._poll: Optional[QTimer] = None
         self._hk: Optional[_HotkeyThread] = None
+        # 测谎自动暂停：看到提示图就冻结按键，等测谎结束后自动恢复打怪
+        self._lie_hold = False               # True = 正在等测谎结束
+        self._lie_manual = False             # 用户手动恢复过 → 本局不再自动暂停
+        self._lie_next_t = 0.0               # 下一次检测时刻（5Hz 节流）
+        self._lie_deadline = 0.0             # 等测谎结束的兜底时刻
+        self._lie_score = 0.0                # 最近一次匹配分，日志里好对账
         self._labels: Dict[str, QLabel] = {}
         self._view_img = None                # 最近一帧（原始像素），贴图时按控件尺寸缩放
         self._cur_map: Optional[int] = None
@@ -2161,6 +2172,10 @@ class HudWindow(QMainWindow):
             self.title.setText("已暂停 · 再按 %s 恢复"
                                % str((self.cfg.get("hotkey") or {}).get("pause", "f10")).upper())
         else:
+            if self._lie_hold:                 # 测谎暂停被你手动放开：本局别再自动抢
+                self._lie_hold = False
+                self._lie_manual = True
+                self.on_log("[测谎] 你手动恢复了：本局不再自动暂停")
             self.on_log("[热键] 已恢复")
             self.title.setText("战斗中（恢复中…）")   # 下一拍 _poll_combat 覆盖成地图信息
 
@@ -2520,6 +2535,9 @@ class HudWindow(QMainWindow):
             self.on_log("[启] 地图还没认出来，先不开始：等画面出现地图后再点「确定」")
             return
         self._eng_stop.clear()
+        self._lie_hold = False               # 新一场：清掉上一场的测谎状态
+        self._lie_manual = False
+        self._lie_next_t = 0.0
         self._eng_thread = threading.Thread(target=self._combat_loop,
                                             daemon=True, name="combat")
         self._eng_thread.start()
@@ -2586,6 +2604,7 @@ class HudWindow(QMainWindow):
         res = v.result()
         if frame is None or res is None:
             return
+        self._poll_lie(frame)
         img = annotate_frame(frame, res, (v.tracker.tracks if v.tracker else []),
                              v.mm_result, v.wpos())
         wp = v.wpos()
@@ -2613,8 +2632,60 @@ class HudWindow(QMainWindow):
         }
         self.on_frame(img, st)
 
+    # ------------------------------------------------------------ 测谎自动暂停
+    def _poll_lie(self, frame) -> None:
+        """5Hz 看一眼：提示图出现就冻结按键，测谎结束（确认框 / 兜底超时）再放开。
+
+        为什么放在这里而不是战斗线程：`eng.tick()` 暂停后直接 return，放里面就
+        再也判不出「什么时候结束」。这里由 QTimer 驱动，暂停期间照跑。
+        帧复用视觉线程已经抓好的那一张，**不额外抓屏**。
+        """
+        if self.eng is None:
+            return
+        if self._eng_thread is None or not self._eng_thread.is_alive():
+            return                              # 没在打怪，不用管
+        now = time.perf_counter()
+        if now < self._lie_next_t:
+            return
+        self._lie_next_t = now + LIE_POLL_DT
+        try:
+            from core import liewatch
+        except Exception as e:                  # 缺 cv2 也不能让主线程炸
+            self._lie_next_t = now + 5.0
+            self.on_log("[测谎] 检测不可用：%s" % e)
+            return
+        if self._lie_hold:
+            hit, sc = liewatch.match_confirm(frame)
+            self._lie_score = sc
+            if hit:
+                self._lie_resume("确认框 %.3f" % sc)
+            elif now >= self._lie_deadline:
+                self._lie_resume("兜底 %.0fs 到点" % LIE_HOLD_MAX)
+            return
+        if self._lie_manual or getattr(self.eng, "paused", False):
+            return                              # 已暂停 / 本局不自动：别抢用户的手
+        hit, sc = liewatch.match_lie(frame)
+        self._lie_score = sc
+        if not hit:
+            return
+        self._lie_hold = True
+        self._lie_deadline = now + LIE_HOLD_MAX
+        self.eng.set_paused(True)
+        self.title.setText("测谎中 · 已暂停打怪")
+        self.on_log("[测谎] 看到提示图（%.3f）：已暂停按键，等测谎结束" % sc)
+
+    def _lie_resume(self, why: str) -> None:
+        self._lie_hold = False
+        if self.eng is None:
+            return
+        self.eng.set_paused(False)
+        self.title.setText("战斗中（恢复中…）")
+        self.on_log("[测谎] 结束（%s）：恢复打怪" % why)
+
     def stop_vision(self) -> None:
         self._alive = False              # 先关门，再收线程：残留信号不会再把标题改回去
+        self._lie_hold = False
+        self._lie_manual = False
         self._eng_stop.set()
         if self._poll is not None:
             self._poll.stop()
