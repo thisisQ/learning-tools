@@ -63,8 +63,8 @@
     "active": "ranged"
   },
   "yolo": {
-    "model_path": "E:\\wbspace\\newtools\\models\\mob_wz_v4.onnx",
-    "classes": "E:\\wbspace\\newtools\\models\\mob_wz_v4.classes.json",
+    "model_path": "E:/wbspace/newtools/models/mob_wz_v6.onnx",
+    "classes": "E:/wbspace/newtools/models/mob_wz_v6.classes.json",
     "imgsz": 960,
     "conf": 0.25,
     "iou": 0.45,
