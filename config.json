@@ -62,9 +62,6 @@
   "skills": {
     "active": "ranged"
   },
-  "mobdetect": {
-    "backend": "yolo"
-  },
   "yolo": {
     "model_path": "E:\\wbspace\\newtools\\models\\mob_wz_v1.onnx",
     "classes": "E:\\wbspace\\newtools\\models\\mob_wz_v1.classes.json",

@@ -1708,18 +1708,24 @@ class VisionWorker(QThread):
         from core.mainview import MainViewDetector
         from core.mapdata import load as load_map
         from core.mapresolver import MapResolver
-        from core.matcher import Matcher
         from core.minimap import MinimapTracker
         from core.platformgraph import PlatformGraph
         from core.topology import TopologyGraph
         from core.tracker import MobTracker
         from core.worldcoord import WorldCoord
+        from core.yolo_matcher import YoloMatcher
 
         cfg = self.cfg
         crop = (cfg.get("capture") or {}).get("crop")
         cap = ScreenCapture(self.hw, crop=tuple(crop) if crop else None)
         self.mv = MainViewDetector(cfg, hwnd=self.hw)   # 挂到 self：模板页保存后要能 request_reload()
-        matcher = Matcher(cfg)
+        # 预览必须和实战用同一个检测后端，否则「预览里框对得上、实战却框乱」这种偏差查不出来
+        try:
+            matcher = YoloMatcher(cfg)
+            self._log("[启] 预览检测后端 YOLO：%s" % matcher.info())
+        except Exception as e:
+            self._log("[启] YOLO 后端初始化失败，预览停止：%s" % e)
+            return
         worker = DetectWorker(matcher)
         tracker = MobTracker(cfg)
         mm = MinimapTracker(cfg)

@@ -249,30 +249,21 @@ class VisionEngine:
         from .capture import ScreenCapture
         from .detectworker import DetectWorker
         from .mainview import MainViewDetector
-        from .matcher import Matcher
         from .minimap import MinimapTracker
         from .tracker import MobTracker
 
         crop = (self.cfg.get("capture") or {}).get("crop")
         self.cap = ScreenCapture(self.hw, crop=tuple(crop) if crop else None)
         self.mv = MainViewDetector(self.cfg, hwnd=self.hw)
-        # 检测后端：template = 03 §4 粗精双级模板；yolo = core/yolo_matcher.py
-        # 上层（DetectWorker / MobTracker / CombatFSM）只认 detect() 接口，不受影响
-        backend = str((self.cfg.get("mobdetect") or {}).get("backend", "template")).lower()
-        self.matcher = None
-        if backend == "yolo":
-            try:
-                from .yolo_matcher import YoloMatcher
-                self.matcher = YoloMatcher(self.cfg)
-                self.log("[启] 检测后端 YOLO：%s" % self.matcher.info())
-                for w in getattr(self.matcher, "warnings", lambda: [])():
-                    self.log("[启] YOLO 警告：%s" % w)
-            except Exception as e:
-                # 模型没训/配置漂移时别让整个脚本起不来，退回模板后端并留下原因
-                self.log("[启] YOLO 后端不可用（%s），回退模板后端" % e)
-                self.matcher = None
-        if self.matcher is None:
-            self.matcher = Matcher(self.cfg)
+        # 检测后端只有 YOLO（core/yolo_matcher.py）。模板金字塔已被替换：
+        # 它的粗精双级在实机要 250ms+ 一批，YOLO 同一批 40ms 且 mAP50 0.994。
+        # 不再保留「YOLO 起不来就退回模板」的兜底 —— 兜底会让模型缺失/配置漂移
+        # 静默降级成慢后端，实机表现为「框变慢变少」却没有任何报错线索。
+        from .yolo_matcher import YoloMatcher
+        self.matcher = YoloMatcher(self.cfg)
+        self.log("[启] 检测后端 YOLO：%s" % self.matcher.info())
+        for w in getattr(self.matcher, "warnings", lambda: [])():
+            self.log("[启] YOLO 警告：%s" % w)
         self.worker = DetectWorker(self.matcher)
         self.tracker = MobTracker(self.cfg.get("mot", {}))
         self.mm = MinimapTracker(self.cfg)

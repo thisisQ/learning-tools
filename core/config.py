@@ -322,14 +322,11 @@ DEFAULTS: dict = {
     #   精检真怪 CCORR 0.63~0.70 → fine 0.75 时同样 0 只
     #   粗检 gate 0.35 时只剩 4 个候选；NMS0.35 能把 198 个压到 49 个
     "mobdetect": {
-        # 检测后端（2026-12-10 新增，文档 03 §4 之外的后端切换点）：
-        #   "template" = 03 §4 的粗精双级模板金字塔（默认，随时能切回来做对照）
-        #   "yolo"     = core/yolo_matcher.py，ONNX Runtime 前向
-        # 两者对 DetectWorker / MobTracker / CombatFSM 的接口完全一致，
-        # 切换只影响「怪物框从哪来」，上层一行不用改。
-        # 选 yolo 时下面 coarse_*/verify_*/fine_*/scales/mirror_blocks/subpixel
-        # 这些模板专用参数全部不生效（不要在这里调它们，调了也不会有反应）。
-        "backend": "template",
+        # 检测后端已固定为 YOLO（core/yolo_matcher.py，2026-12-11）。模板金字塔那条
+        # 兜底已删除：它会在模型缺失/配置漂移时静默降级成慢后端，实机只表现为
+        # 「框变慢变少」，没有任何报错线索。下面 coarse_*/verify_*/fine_*/scales/
+        # mirror_blocks/subpixel 一组参数只被 core/matcher.py（离线探针对照）读取，
+        # 实机链路一律不读 —— 调它们对实机不会有任何反应。
         # 0.6x 是 03 §4 的方案值（用户要求与文档保持一致，不用 0.8x 折中）。
         # 代价：降采样直接吃分。同一只红蜗牛 f03 原图 0.590 / 0.8x 0.524 / 0.6x 0.512，
         # 所以 0.6x 下 gate 必须相应下调才可能出怪（实测见 tools/probe_detect.py 输出）。
