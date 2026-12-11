@@ -111,5 +111,8 @@
       "jump": "alt",
       "dash": ""
     }
+  },
+  "log": {
+    "battle": false
   }
 }

@@ -78,6 +78,23 @@ LIE_POLL_DT = 0.1     # 检测间隔（秒）。确认框实测只存在 0.65s�
 LIE_HOLD_MAX = 40.0   # 兜底：提示 2.6s + 测谎 18~22s + 结果框，40s 一定够
 
 # 测谎程序（UnifiedMonitor）2026-12-11 起**由用户手动启动**，脚本不再拉起它
+
+# 战斗类日志标签：用户 2026-12-11 要求「先别显示，等我优化战斗模块时再加回来」。
+# 只静音**输出**（面板 + run.log），调用点一条都没删 —— 把 config.json 的
+# log.battle 改成 true 就全回来，代码不用动一行。
+# 判据只看最前面那个 [标签]，所以 `[出手]` 与 `[测谎]` 不会互相误伤。
+BATTLE_TAGS = frozenset((
+    "锁", "出手", "状态", "走位", "怪", "动作", "打击",
+    "定点", "吸附", "逼近", "脱困", "扫", "朝", "巡航",
+))
+
+
+def _is_battle_log(s: str) -> bool:
+    """是不是战斗类日志（看第一个 [标签] 是否在 BATTLE_TAGS 里）。"""
+    i = s.find("[")
+    j = s.find("]", i + 1) if i >= 0 else -1
+    return i >= 0 and j > i and s[i + 1:j].strip() in BATTLE_TAGS
+
 # （原来这里有个 DEFAULT_UNIMONITOR 路径 + subprocess.Popen，已删）。
 # 脚本只负责在 24910 监听，等它自己连进来；没连上就不许点「启动」。
 
@@ -1938,6 +1955,9 @@ class HudWindow(QMainWindow):
                 os.replace(self._run_log, self._run_log + ".1")
         except Exception:
             pass
+        # 战斗类日志静音开关（用户 2026-12-11）：默认关，config.json 的
+        # log.battle 改 true 全回来。静音只挡输出，不影响任何判定。
+        self._log_battle = bool((self.cfg.get("log") or {}).get("battle", False))
 
         self.setWindowTitle(self._win_title)
         # 用户 2026-12-02 解除钉死：原来 720×750 是按截图量的死尺寸，现在给出
@@ -3053,6 +3073,10 @@ class HudWindow(QMainWindow):
         self._paint_view()
 
     def on_log(self, s: str) -> None:
+        # 战斗类静音（用户 2026-12-11）：面板不显示、run.log 不写。
+        # 只挡输出，`[启]`/`[图]`/`[测谎]`/`[焦点]`/`[换图]` 这些功能类照旧。
+        if not getattr(self, "_log_battle", False) and _is_battle_log(s):
+            return
         lg = getattr(self, "log", None)     # 构造期（还没建完控件）也要能打日志
         if lg is not None:
             lg.appendPlainText(s)

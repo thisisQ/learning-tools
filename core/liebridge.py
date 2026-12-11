@@ -613,7 +613,8 @@ class Bridge:
                     break
                 else:
                     threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
-                if time.time() - last_stat >= 2.0:
+                # 2s 一条太吵（一局 12 小时能刷 2 万行），10s 够看出连接与 ESC 命中
+                if time.time() - last_stat >= 10.0:
                     last_stat = time.time()
                     ratio = (self.moved_px / self.sent_px) if self.sent_px > 1 else 0.0
                     esc = ""
