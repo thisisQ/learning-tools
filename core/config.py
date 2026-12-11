@@ -22,8 +22,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOGS = os.path.join(ROOT, "logs")
 CONF_FILE = os.path.join(ROOT, "config.json")
 
-# 资源仍用旧项目那份（地图 io_json 301 张 + 怪物 sprite 89 只，几个 G 不复制）
-DEFAULT_ASSETS = os.path.abspath(os.path.join(ROOT, "..", "StudyTools", "assets"))
+# 资源根（2026-12-11 清理后改成项目自己的 assets）。
+# 原来是 `../StudyTools/assets`（旧项目那份），但实测没有任何代码真的读它：
+# `monsters.tpl` 直接指 `ROOT/assets/mobs`，`lie_ui`/`templates`/`maps`/`skills.json`
+# 都在自己的 assets 里，`mainview._resolve()` 又先试项目根。旧项目的 assets
+# 从来没有命中过任何一条相对路径（它的 templates/ 根本不存在）。
+# 所以改成项目内，旧目录整个删掉也不会有悬空路径。
+DEFAULT_ASSETS = os.path.abspath(os.path.join(ROOT, "assets"))
 
 # 地图库（唯一来源，旧 io_json 已废弃）：原始解包数据。
 # 狩猎地图/<中文名>_<9位ID>_json.json + 同名 _小地图.png，共 332 张。
