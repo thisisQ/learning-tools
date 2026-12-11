@@ -1940,7 +1940,8 @@ class HudWindow(QMainWindow):
         # 上限 5s（10 次 × 0.5s）。_boot_t0=0 表示没在等；_closing 撤销排队中的重试。
         self._boot_t0 = 0.0
         self._closing = False
-        self._boot_why = ""                  # 桥接最终没收起来的原因（闸门用它，别说笼统话）
+        self._boot_slow = False              # 5s 后用尽 → 转每 5s 一次的慢速轮询（不放弃）
+        self._boot_why = ""                  # 最近一次没收起来的原因（闸门用它，别说笼统话）
         self._probe_port = ""                # auto_detect 扫到的端口，重试时复用（否则每次 1.5s）
         self._labels: Dict[str, QLabel] = {}
         self._view_img = None                # 最近一帧（原始像素），贴图时按控件尺寸缩放
@@ -2529,21 +2530,32 @@ class HudWindow(QMainWindow):
                 why = dwhy
 
         if why:
+            now = time.perf_counter()
             if self._boot_t0 <= 0.0:
-                self._boot_t0 = time.perf_counter()
+                self._boot_t0 = now
+                self._boot_slow = False
                 self.on_log("[测谎] 还没就绪：%s —— 等它 5s（上一个控制台刚关时这是正常的）"
                             % why)
-            elif time.perf_counter() - self._boot_t0 >= 5.0:
-                self._boot_t0 = 0.0
-                self._boot_why = why
-                self.on_log("[测谎] 5s 内一直没就绪：%s —— 本次不内嵌，点「启动」会被拦"
-                            "（真卡住了就在任务管理器结束 pythonw.exe / ShellHelper 后重开）"
-                            % why)
-                self._refresh_start_gate()
+            elif now - self._boot_t0 >= 5.0:
+                # 5s 没就绪**不再永久放弃**（用户 2026-12-11：「只要保证不会因为桥接
+                # 不上启动不了」）。原来这里 return 到底，之后板子才插上、测谎才开，
+                # 都不会再被看一眼，只能重启控制台 —— 等于「保证能用」变成了「保证
+                # 不卡死」。改成降级为每 5s 一次的慢速轮询，一直持续到就绪或关窗口；
+                # 日志只在「原因变化」时打一条，不会刷屏。
+                self._boot_t0 = now
+                if not self._boot_slow or why != self._boot_why:
+                    self._boot_slow = True
+                    self._boot_why = why
+                    self.on_log("[测谎] 仍未就绪：%s —— 之后每 5s 再看一次，"
+                                "插上 / 开好会自动就绪" % why)
+                    self._refresh_start_gate()
+                QTimer.singleShot(5000, self._bootstrap_bridge)
                 return
-            QTimer.singleShot(500, self._bootstrap_bridge)
+            QTimer.singleShot(5000 if self._boot_slow else 500,
+                              self._bootstrap_bridge)
             return
         self._boot_t0 = 0.0              # 端口和串口都拿到了，停表
+        self._boot_slow = False
         self._boot_why = ""
 
         # 走到这里 driver 一定可用（Pico 已握手）。`dry` 恒 False —— 保留变量是因为
@@ -2576,16 +2588,22 @@ class HudWindow(QMainWindow):
                 pass
             self._driver = None
             self._boot_why = "桥接监听 %s:%d 失败：%s" % (host, port, e)
+            now = time.perf_counter()
             if self._boot_t0 <= 0.0:
-                self._boot_t0 = time.perf_counter()
+                self._boot_t0 = now
                 self.on_log("[测谎] 桥接监听失败：%s —— 重试中" % e)
-            elif time.perf_counter() - self._boot_t0 >= 5.0:
-                self._boot_t0 = 0.0
-                self.on_log("[测谎] 5s 内一直监听不上 %s:%d：%s —— 本次不内嵌"
-                            % (host, port, e))
-                self._refresh_start_gate()
+            elif now - self._boot_t0 >= 5.0:
+                # 同上：端口被外部程序长期占着时也不放弃，转慢速轮询等它松手。
+                self._boot_t0 = now
+                if not self._boot_slow:
+                    self._boot_slow = True
+                    self.on_log("[测谎] 仍监听不上 %s:%d：%s —— 之后每 5s 再看一次"
+                                % (host, port, e))
+                    self._refresh_start_gate()
+                QTimer.singleShot(5000, self._bootstrap_bridge)
                 return
-            QTimer.singleShot(500, self._bootstrap_bridge)
+            QTimer.singleShot(5000 if self._boot_slow else 500,
+                              self._bootstrap_bridge)
             return
         threading.Thread(target=br.run, daemon=True, name="lie-bridge").start()
         self._bridge, self._lie_watcher = br, watcher
@@ -2619,10 +2637,12 @@ class HudWindow(QMainWindow):
         # 但 `auto_detect()` 每个端口探 1.5s，重试 10 次就是 15s（冲破 5s 窗口），
         # 所以扫到一次就记在 `_probe_port`，之后只重开这个端口。
         from core.input_driver import InputDriver, auto_detect
+        cached = False
         if inp.get("port"):
             port = inp["port"]
         elif self._probe_port:
             port = self._probe_port
+            cached = True
         else:
             port = auto_detect()
             if not port:
@@ -2636,6 +2656,10 @@ class HudWindow(QMainWindow):
                             random_delay_ms=inp.get("random_delay_ms", 8),
                             log=log)
         except Exception as e:
+            # 缓存的端口打不开 → 丢掉缓存，下一轮重新 auto_detect。板子拔插后
+            # Windows 会重新编号（COM6 可能变 COM8），死守旧号等于永远打不开。
+            if cached:
+                self._probe_port = ""
             return False, "打开串口 %s 失败：%s" % (port, e)
         if not getattr(d, "verified", False):
             # 能打开但不回 ID = 真没握手；压根打不开 = 被别的进程占着（多半是旧实例）。
@@ -2645,7 +2669,12 @@ class HudWindow(QMainWindow):
             except Exception:
                 pass
             if not opened:
+                if cached:
+                    self._probe_port = ""
                 return False, ("串口 %s 被占用（多半是上一个控制台还没关干净）" % port)
+            # 能打开但不握手：**不清缓存**。端口是存在的，多半是板子固件还没起来，
+            # 下一轮再用同一个口就行；清掉会让慢速轮询每轮都重扫（每口探 1.5s），
+            # UI 会明显卡顿。COM 号真变了会走上面「打不开」那条，那里才清。
             return False, "%s 上没有 Pico 握手（没插板子 / 固件没跑）" % port
         self._driver = d
         self.on_log("[测谎] Pico 就绪：%s（打怪与测谎共用这一个串口）" % d.port)
