@@ -322,6 +322,14 @@ DEFAULTS: dict = {
     #   精检真怪 CCORR 0.63~0.70 → fine 0.75 时同样 0 只
     #   粗检 gate 0.35 时只剩 4 个候选；NMS0.35 能把 198 个压到 49 个
     "mobdetect": {
+        # 检测后端（2026-12-10 新增，文档 03 §4 之外的后端切换点）：
+        #   "template" = 03 §4 的粗精双级模板金字塔（默认，随时能切回来做对照）
+        #   "yolo"     = core/yolo_matcher.py，ONNX Runtime 前向
+        # 两者对 DetectWorker / MobTracker / CombatFSM 的接口完全一致，
+        # 切换只影响「怪物框从哪来」，上层一行不用改。
+        # 选 yolo 时下面 coarse_*/verify_*/fine_*/scales/mirror_blocks/subpixel
+        # 这些模板专用参数全部不生效（不要在这里调它们，调了也不会有反应）。
+        "backend": "template",
         # 0.6x 是 03 §4 的方案值（用户要求与文档保持一致，不用 0.8x 折中）。
         # 代价：降采样直接吃分。同一只红蜗牛 f03 原图 0.590 / 0.8x 0.524 / 0.6x 0.512，
         # 所以 0.6x 下 gate 必须相应下调才可能出怪（实测见 tools/probe_detect.py 输出）。
@@ -373,6 +381,27 @@ DEFAULTS: dict = {
         ],
         "max_tpl_ratio": 0.5,        # 模板超过搜索区这个比例就跳过（大 BOSS 图集块）
         "roi_pad": 0.30,             # 精检 ROI 相对模板的外扩比例（容忍粗检定位误差）
+    },
+
+    # ---------------- YOLO 检测后端（mobdetect.backend="yolo" 时才读） ----------------
+    # 数据集：套件 WZ_YOLO_Suite 的 generate_dataset（MCP），直接读 Unity 客户端
+    #         `D:\冒险岛online\mxdclassic`，地图 104040000，7 类，1800 张。
+    # 训练：  tools/train_yolo.py（--data 指向套件产出的 data.yaml）
+    # 对拍：  tools/probe_yolo.py（同一批帧跑前后端，比命中数/框 IoU/单批耗时）
+    "yolo": {
+        "model_path": os.path.join(ROOT, "models", "mob_wz_v1.onnx"),
+        # class_id → mob_id 的唯一真值，跟 onnx 一起由 train_yolo.py 导出。
+        # 不为 None 时优先读它，否则用 <onnx 同名>.classes.json
+        "classes": os.path.join(ROOT, "models", "mob_wz_v1.classes.json"),
+        # 960 而不是 640：本图怪 34~64px，1366 宽缩到 640 后只剩 16~30px，
+        # 小目标会漏。960 时 24~45px。实测速度见 probe_yolo 报告。
+        "imgsz": 960,
+        "conf": 0.25,                # 分数下限（YOLO11 输出已过 sigmoid，无 objectness）
+        "iou": 0.45,                 # 同类内 NMS 的 IoU 阈值（跨类不互压）
+        "max_det": 64,               # 单帧最多出多少框（满屏 20 只怪 × 余量）
+        # auto / cpu / dml / cuda。auto 会在 DML→CUDA→CPU 里挑第一个可用的。
+        # 本机当前 onnxruntime 只有 CPU EP，auto 会落到 CPU（实测见 report）。
+        "provider": "auto",
     },
 
     # ---------------- L3 MOT（03 §5~§7） ----------------

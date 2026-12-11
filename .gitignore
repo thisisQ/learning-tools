@@ -45,3 +45,15 @@ tools/lie/_tmp_*.png
 
 # 工作区记忆（会话工具写的，不属于代码）
 /.workbuddy/
+
+# YOLO 数据集与训练产物（合成图近 1 GB，可用套件 MCP generate_dataset 重新生成）
+# data/wz_yolo 由 WZ_YOLO_Suite 的 generate_dataset 产出，不进仓库
+data/wz_yolo/
+data/yolo_mobs/
+data/_yolo_test/
+runs/
+models/*.onnx
+models/*.classes.json
+logs/_mcp_*.log
+logs/_train_*.log
+logs/_pip_*.log

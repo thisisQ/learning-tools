@@ -36,8 +36,10 @@
     ]
   },
   "patrol": {
-    "platforms": [],
-    "mode": "hold",
+    "platforms": [
+      12
+    ],
+    "mode": "platform",
     "autostart": true,
     "hold": {
       "k": 1.0
@@ -56,5 +58,20 @@
     "esc_hz": 5.0,
     "esc_cooldown": 3.0,
     "unimonitor_exe": "C:/Users/43432/Desktop/冒险岛资源/UnifiedMonitor_v1.3.2_win64/UnifiedMonitor/UnifiedMonitor.exe"
+  },
+  "skills": {
+    "active": "ranged"
+  },
+  "mobdetect": {
+    "backend": "yolo"
+  },
+  "yolo": {
+    "model_path": "E:\\wbspace\\newtools\\models\\mob_wz_v1.onnx",
+    "classes": "E:\\wbspace\\newtools\\models\\mob_wz_v1.classes.json",
+    "imgsz": 960,
+    "conf": 0.25,
+    "iou": 0.45,
+    "max_det": 64,
+    "provider": "auto"
   }
 }
