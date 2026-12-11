@@ -37,7 +37,7 @@
   },
   "patrol": {
     "platforms": [
-      12
+      6
     ],
     "mode": "platform",
     "autostart": true,
@@ -62,13 +62,13 @@
     "active": "melee"
   },
   "yolo": {
-    "model_path": "E:/wbspace/newtools/models/mob_wz_v6.onnx",
+    "weights": "E:/wbspace/newtools/models/mob_wz_v6.pt",
     "classes": "E:/wbspace/newtools/models/mob_wz_v6.classes.json",
     "imgsz": 960,
     "conf": 0.25,
     "iou": 0.45,
     "max_det": 64,
-    "provider": "auto"
+    "device": "cuda"
   },
   "mainview": {
     "backend": "hybrid",

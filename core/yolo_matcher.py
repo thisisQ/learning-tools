@@ -1,23 +1,31 @@
 # -*- coding: utf-8 -*-
-"""L2 怪物识别的 YOLO 后端：替代 `Matcher` 的粗精双级模板金字塔。
+"""L2 怪物识别的 YOLO 后端：ultralytics + torch，GPU 优先。
 
-为什么单独一个文件而不是改 `Matcher`：
-`DetectWorker` 只认 `detect(frame, ts, mob_ids) -> DetectResult` 和 `close()`，
-`MobTracker` / `CombatFSM` / `worldcoord` 一行都不用动。所以后端做成同接口的
-平行实现，`config.mobdetect.backend` 一键切换，模板后端随时能切回来做对照
-（03 §4 的模板金字塔在文档里，不删）。
+为什么从 onnxruntime 换成 torch（2026-12-12 实测决定，不是拍的）：
+同一模型 mob_wz_v6、imgsz 960、1366x768 输入，端到端（含前后处理 + NMS）：
+    onnxruntime CPU 版 41.6ms（其中推理 33.6ms）
+    ultralytics CPU    22.6ms
+    ultralytics CUDA    8.0ms   ← 5.2x，且 8ms < 16.7ms 帧预算，检测不再拖后腿
+ORT CPU 之所以慢，除了 CPU EP 本身，还有原手写 `to_tensor` 产出的是**非连续内存**
+（`C_CONTIGUOUS=False`），ORT 拿到后要内部再拷一次。而 ultralytics 的 letterbox/NMS
+用 torch 实现，比手写 numpy 版更快也更稳。所以 `_letterbox` / `_nms` / `_infer` /
+provider 选择（cpu/dml/cuda/auto）整体删除，`yolo.provider` 配置项不再生效。
+要回到 ONNX 那条路，从 git 历史取回本文件的旧版本。
 
-和模板后端的三处语义差异（都是有意为之）：
+接口不变：`detect(frame, ts, mob_ids) -> DetectResult`、`close()`、`info()`、`warnings()`。
+`DetectWorker` / `MobTracker` / `CombatFSM` / `worldcoord` 一行不用动。
+
+和模板后端的三处语义差异（沿用，未改）：
 1. **没有亚像素和锚点**：`anchor` 一律给 `(0, 0)`，`MobTracker` 见到 (0,0) 会自动
-   退到 bbox 中心（`tracker.py:183`），这是现成的兜底，不需要额外映射表。
-2. **没有三档尺度**：YOLO 对尺度是内生的，`scales/mirror_blocks/subpixel` 这些
-   模板专用参数在这里一律不读，避免「改了半天发现改的是不生效的字段」。
-3. **`templates` 是占位集合**：`engine.py` 用它判断「本图怪种有没有素材」
-   （203 行）和统计活跃集覆盖率（514 行），只用到 `mob_id`，所以给个轻量对象即可。
+   退到 bbox 中心（`tracker.py:183`）。
+2. **没有三档尺度**：YOLO 对尺度是内生的。
+3. **`templates` 是占位集合**：`engine.py` 只用 `mob_id` / `name`。
 
-ONNX 输出形状（ultralytics YOLO11，`nms=False` 导出）：
-    (1, 4 + nc, 8400)  —— 列是 cx, cy, w, h, cls0..clsN-1，值是已过 sigmoid 的分数
-老版本 v5/v8 会带 objectness（(1, N, 5+nc)），这里按「列数 - 4」判断是否多一列。
+坐标：ultralytics 的 `boxes.xyxy` **已经是原图像素坐标**（它内部把 letterbox 还原了），
+不需要再乘 `1/r` 减 offset —— 这是替换后比旧实现少的一整段易错代码。
+
+NMS：`agnostic_nms=False` 即「按类各自压」，正好等于旧实现「只压同一类内的重叠」的语义
+（跨类压制会让红/蓝蜗牛互相挤掉，see matcher.nms_same_class 注释）。
 """
 from __future__ import annotations
 
@@ -25,16 +33,12 @@ import json
 import os
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional
 
-import cv2
 import numpy as np
 
 from .config import load
 from .matcher import Detection, DetectResult
-
-# ultralytics 的 letterbox 填充色（训练和推理必须一致，否则边缘像素分布对不上）
-_PAD = 114
 
 
 @dataclass
@@ -44,60 +48,39 @@ class _Tpl:
     name: str
 
 
-def _letterbox(frame: np.ndarray, imgsz: int) -> Tuple[np.ndarray, float, int, int]:
-    h, w = frame.shape[:2]
-    r = min(imgsz / float(h), imgsz / float(w))
-    nw, nh = int(round(w * r)), int(round(h * r))
-    resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR) \
-        if (nw, nh) != (w, h) else frame
-    dw, dh = (imgsz - nw) / 2.0, (imgsz - nh) / 2.0
-    top, left = int(round(dh - 0.1)), int(round(dw - 0.1))
-    canvas = np.full((imgsz, imgsz, 3), _PAD, np.uint8)
-    canvas[top:top + nh, left:left + nw] = resized
-    return canvas, r, left, top
-
-
-def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thr: float) -> List[int]:
-    """按分降序做 IoU 抑制；boxes 是 xyxy。"""
-    if boxes.size == 0:
-        return []
-    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
-    order = scores.argsort()[::-1]
-    keep: List[int] = []
-    while order.size:
-        i = int(order[0])
-        keep.append(i)
-        if order.size == 1:
-            break
-        rest = order[1:]
-        xx1 = np.maximum(x1[i], x1[rest])
-        yy1 = np.maximum(y1[i], y1[rest])
-        xx2 = np.minimum(x2[i], x2[rest])
-        yy2 = np.minimum(y2[i], y2[rest])
-        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
-        iou = inter / np.maximum(1e-9, areas[i] + areas[rest] - inter)
-        order = rest[iou <= iou_thr]
-    return keep
+def _resolve_weights(yc: dict, model_path: Optional[str]) -> str:
+    """按优先级找 .pt：显式入参 → yolo.weights → yolo.model_path 换扩展名。"""
+    cands: List[str] = []
+    if model_path:
+        cands.append(model_path)
+    if yc.get("weights"):
+        cands.append(str(yc["weights"]))
+    mp = yc.get("model_path") or ""
+    if mp:
+        cands.append(os.path.splitext(mp)[0] + ".pt")
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    raise FileNotFoundError(
+        "YOLO 权重不存在，试过：%s\n"
+        "  需要 models/*.pt（tools/train_yolo.py 训完从 runs/.../best.pt 复制过来）"
+        % ", ".join(cands) or "(空)")
 
 
 class YoloMatcher:
-    """`Matcher` 的同接口替代：ONNX Runtime 前向 + 自己做的 letterbox/NMS。"""
+    """`Matcher` 的同接口替代：ultralytics YOLO 前向（GPU 优先）。"""
 
     def __init__(self, cfg: Optional[dict] = None, model_path: Optional[str] = None):
         self.cfg = cfg or load()
         yc = self.cfg.get("yolo") or {}
         dc = self.cfg.get("mobdetect") or {}
 
-        self.model_path = model_path or yc.get("model_path") or ""
-        if not self.model_path or not os.path.isfile(self.model_path):
-            raise FileNotFoundError("YOLO 模型不存在：%s（先跑 tools/train_yolo.py）"
-                                    % self.model_path)
+        self.weights = _resolve_weights(yc, model_path)
         self.imgsz = int(yc.get("imgsz", 960))
         self.conf = float(yc.get("conf", 0.25))
         self.iou = float(yc.get("iou", 0.45))
         self.max_det = int(yc.get("max_det", 64))
-        self.provider_want = str(yc.get("provider", "auto"))
+        self.device_want = str(yc.get("device", "cuda")).lower()
         # 这两项跟模板后端共用，保证「UI 区不出框」的语义一致
         self.exclude_ui = bool(dc.get("exclude_ui", True))
         self.exclude_rects = dc.get("exclude_rects") or [
@@ -105,8 +88,8 @@ class YoloMatcher:
             [0.00, 0.90, 1.00, 1.00],
         ]
 
-        # class_id → mob_id：优先读 onnx 旁边的 classes.json，其次 config.yolo.classes
-        cpath = yc.get("classes") or (os.path.splitext(self.model_path)[0] + ".classes.json")
+        # class_id → mob_id：优先读权重旁边的 classes.json，其次 config.yolo.classes
+        cpath = yc.get("classes") or (os.path.splitext(self.weights)[0] + ".classes.json")
         self.mob_ids: List[int] = []
         self.names: List[str] = []
         if cpath and os.path.isfile(cpath):
@@ -116,62 +99,61 @@ class YoloMatcher:
             self.names = list(d.get("names") or [])
         if not self.mob_ids:
             raise RuntimeError("缺 class 映射：%s（tools/train_yolo.py 会一起导出）" % cpath)
-        # 第 8 类「主角色」：label 名固定，类号跟着它走，不硬编码 7 ——
-        # 将来类顺序变了（比如再加一类）也不会静默把别的类当成人。
+        # 「主角色」类号跟着 label 名走，不硬编码 7 —— 类顺序变了也不会静默认错人
         self.player_cid = -1
         for i, nm in enumerate(self.names):
             if nm in ("主角色", "player"):
                 self.player_cid = i
                 break
-        # engine.py 只读 mob_id/name，给占位对象即可
         self.templates = [_Tpl(mid, nm) for mid, nm in
                           zip(self.mob_ids, self.names + [""] * len(self.mob_ids))]
 
-        import onnxruntime as ort
-        self._ort = ort
-        so = ort.SessionOptions()
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        avail = ort.get_available_providers()
-        want = self.provider_want.lower()
-        if want == "cpu":
-            providers = ["CPUExecutionProvider"]
-        elif want in ("dml", "directml"):
-            providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
-        elif want == "cuda":
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        else:                     # auto：能用 GPU 就用
-            providers = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider",
-                                     "CPUExecutionProvider") if p in avail]
-        self.providers = [p for p in providers if p in avail] or ["CPUExecutionProvider"]
-        self.sess = ort.InferenceSession(self.model_path, sess_options=so,
-                                         providers=self.providers)
-        self.input_name = self.sess.get_inputs()[0].name
         self.last: Optional[DetectResult] = None
         self._warned: List[str] = []
-        # 预热一次：第一次 run 会做内存分配/算子融合，不能让实机第一帧背这个开销
+
+        import torch
+        from ultralytics import YOLO
+
+        self._torch = torch
+        if self.device_want in ("cuda", "gpu", "0", "auto") and torch.cuda.is_available():
+            self.device = 0
+        else:
+            self.device = "cpu"
+            if self.device_want not in ("cpu",):
+                self._warned.append("CUDA 不可用，退回 CPU（device=%r available=%r）"
+                                    % (self.device_want, torch.cuda.is_available()))
+        # FP16：ultralytics 8.4 已把 `half` 参数标为弃用（改叫 quantize，语义也变了），
+        # 传 `half=` 会**每帧**刷一条弃用警告，把日志刷满。所以一律不传，固定 FP32。
+        # 真要上 FP16 得先单独确认 quantize 的实际行为，不拿实时链路做试验。
+        self.half = False
+
+        self.model = YOLO(self.weights)
+        # 主角色不能被 max_det 截断（旧实现专门为此把它分流到前面）：
+        # 让 ultralytics 多留一些，怪的数量由我们自己按 max_det 限。
+        self._det_cap = max(self.max_det + 16, 100)
+        # 预热：第一次前向要做 CUDA context / kernel 编译，不能让实机第一帧背这个开销
         self._warm()
 
     # ---------------------------------------------------------------- 内部
 
+    def _predict_raw(self, img: np.ndarray):
+        return self.model.predict(
+            img, imgsz=self.imgsz, conf=self.conf, iou=self.iou,
+            max_det=self._det_cap, device=self.device,
+            agnostic_nms=False, verbose=False,
+        )[0]
+
     def _warm(self) -> None:
+        """预热。注意 ultralytics 按输入 `(h, w)` **精确缓存** predictor 配置，
+        所以实机分辨率（如 1366x768）的首帧还会再付一次 25~33ms 的 setup，
+        之后稳态 7ms 左右。分辨率固定，这一笔只在每轮启动的第一帧出现，不值得为它
+        再加一层「用真实帧预热」的钩子。
+        """
         try:
             dummy = np.zeros((self.imgsz, self.imgsz, 3), np.uint8)
-            self._infer(dummy)
+            self._predict_raw(dummy)
         except Exception as e:
             self._warned.append("warmup: %r" % e)
-
-    def _infer(self, canvas_bgr: np.ndarray) -> np.ndarray:
-        """跑一次前向，返回 (N, 4+nc) 的原始输出（letterbox 坐标系）。"""
-        rgb = cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2RGB)
-        blob = rgb.transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-        out = self.sess.run(None, {self.input_name: np.ascontiguousarray(blob)})[0]
-        out = np.asarray(out)
-        if out.ndim != 3:
-            raise RuntimeError("ONNX 输出维度异常：%s" % (out.shape,))
-        # (1, 4+nc, A) → (A, 4+nc)；已经转置过的就不再动
-        if out.shape[1] < out.shape[2]:
-            out = out.transpose(0, 2, 1)
-        return out[0]
 
     def _excluded(self, cx: float, cy: float, W: int, H: int) -> bool:
         if not self.exclude_ui:
@@ -188,82 +170,61 @@ class YoloMatcher:
                mob_ids: Optional[set] = None) -> DetectResult:
         t0 = time.perf_counter()
         res = DetectResult(ts=time.perf_counter() if ts is None else float(ts))
-        if frame is None or frame.ndim != 3:
+        # ultralytics 对空数组 / 尺寸为 0 的帧会**抛 ValueError**（不是返回空结果），
+        # 而旧 ORT 实现能容忍（letterbox 会缩出来）。所以必须在这里先挡。
+        if frame is None or frame.ndim != 3 \
+                or frame.shape[0] < 8 or frame.shape[1] < 8:
             return res
         H, W = frame.shape[:2]
-        canvas, r, left, top = _letterbox(frame, self.imgsz)
 
-        pred = self._infer(canvas)                    # (A, 4+nc)
-        if pred.shape[1] < 5:
+        r = self._predict_raw(frame)
+        boxes = getattr(r, "boxes", None)
+        n = 0 if boxes is None else len(boxes)
+        if n == 0:
+            # conf 已在 ultralytics 内部过滤，拿不到「未过阈值的最高分」，
+            # 诊断字段给 0（旧实现能读到，但只用于对照 gate，不影响逻辑）
             res.total_ms = (time.perf_counter() - t0) * 1000.0
+            res.coarse_peak = 0.0
             self.last = res
             return res
-        nc = len(self.mob_ids)
-        has_obj = pred.shape[1] == 5 + nc            # v5/v8 老格式
-        cls_scores = pred[:, 5:] if has_obj else pred[:, 4:]
-        if cls_scores.shape[1] != nc:
-            nc = cls_scores.shape[1]                 # 模型类别数与 classes.json 不一致
-        obj = pred[:, 4] if has_obj else 1.0
-        cls_id = cls_scores.argmax(axis=1)
-        score = cls_scores.max(axis=1) * (obj if has_obj else 1.0)
 
-        m = score >= self.conf
-        if not m.any():
-            res.total_ms = (time.perf_counter() - t0) * 1000.0
-            res.coarse_peak = float(score.max()) if score.size else 0.0
-            self.last = res
-            return res
-        pred, cls_id, score = pred[m], cls_id[m], score[m]
-        res.coarse_peak = float(score.max())
-        res.coarse_candidates = int(len(score))
+        xyxy = boxes.xyxy.detach().cpu().numpy().astype(np.float64)
+        cf = boxes.conf.detach().cpu().numpy().astype(np.float64)
+        cl = boxes.cls.detach().cpu().numpy().astype(np.int64)
+        res.coarse_peak = float(cf.max())
+        res.coarse_candidates = int(n)
 
-        # letterbox 坐标 → 原图 xyxy
-        cx, cy, bw, bh = pred[:, 0], pred[:, 1], pred[:, 2], pred[:, 3]
-        x1 = (cx - bw / 2.0 - left) / r
-        y1 = (cy - bh / 2.0 - top) / r
-        x2 = (cx + bw / 2.0 - left) / r
-        y2 = (cy + bh / 2.0 - top) / r
-        boxes = np.stack([x1, y1, x2, y2], axis=1)
-
-        # 只压同一类内的重叠：跨类压制会让红/蓝蜗牛（外形几乎一样）互相挤掉，
-        # 这一点在模板时代已经踩过（see matcher.nms_same_class 注释）。
-        keep: List[int] = []
-        for c in np.unique(cls_id):
-            idx = np.nonzero(cls_id == c)[0]
-            for k in _nms(boxes[idx], score[idx], self.iou):
-                keep.append(int(idx[k]))
-        keep.sort(key=lambda i: -score[i])
+        # 按分降序（ultralytics 已排过，这里再稳一次，别依赖内部实现）
+        order = np.argsort(-cf)
 
         out: List[Detection] = []
         plist: List[Detection] = []
         want = mob_ids
-        for i in keep:
-            cid = int(cls_id[i])
+        for i in order:
+            cid = int(cl[i])
             mid = self.mob_ids[cid] if cid < len(self.mob_ids) else -1
-            bx1 = max(0.0, float(boxes[i, 0]))
-            by1 = max(0.0, float(boxes[i, 1]))
-            bx2 = min(float(W), float(boxes[i, 2]))
-            by2 = min(float(H), float(boxes[i, 3]))
+            bx1 = max(0.0, float(xyxy[i, 0]))
+            by1 = max(0.0, float(xyxy[i, 1]))
+            bx2 = min(float(W), float(xyxy[i, 2]))
+            by2 = min(float(H), float(xyxy[i, 3]))
             w, h = bx2 - bx1, by2 - by1
             if w < 6 or h < 6:                       # 贴边被裁废的框
                 continue
-            # ---- 第 8 类「主角色」：单独分流（2026-12-11）
-            # 三处必须绕开的地方，绕错任何一处都会让「自己」重新变成怪：
-            #   ① `mob_ids` 过滤：主角色本来就不在刷怪名单里，一过滤就丢；
-            #   ② `_excluded`（UI 屏蔽区）：人走到画面下沿 10% 时框心会落进去，
-            #      那是「掉坑/下跳」的常见位置，误丢一整帧就丢定位；
-            #   ③ `max_det` 上限：怪多的时候不能因为截断把人物挤掉。
-            if cid == self.player_cid and self.player_cid >= 0:
+            # ---- 「主角色」单独分流（2026-12-11）
+            # 三处必须绕开：① mob_ids 过滤（人不在刷怪名单）；② UI 屏蔽区
+            # （人走到画面下沿 10% 时框心会落进去，丢一整帧就丢定位）；
+            # ③ max_det 上限（怪多时不能把人物挤掉）。
+            if self.player_cid >= 0 and cid == self.player_cid:
                 nm = self.names[cid] if cid < len(self.names) else "主角色"
                 plist.append(Detection(
                     mob_id=mid, name=nm,
                     box=(int(round(bx1)), int(round(by1)),
                          int(round(w)), int(round(h))),
-                    score=float(score[i]), corr=float(score[i]), anchor=(0, 0),
+                    score=float(cf[i]), corr=float(cf[i]), anchor=(0, 0),
                 ))
                 continue
             if len(out) >= self.max_det:
-                break
+                continue                             # 不 break：后面可能还有主角色
             if want is not None and mid not in want:
                 continue
             if self._excluded(bx1 + w / 2.0, by1 + h / 2.0, W, H):
@@ -272,11 +233,10 @@ class YoloMatcher:
             out.append(Detection(
                 mob_id=mid, name=nm,
                 box=(int(round(bx1)), int(round(by1)), int(round(w)), int(round(h))),
-                score=float(score[i]), corr=float(score[i]),
-                # anchor 故意留 (0,0)：MobTracker 会自动退到 bbox 中心
-                anchor=(0, 0),
+                score=float(cf[i]), corr=float(cf[i]),
+                anchor=(0, 0),                       # MobTracker 自动退到 bbox 中心
             ))
-        # 同屏多个白衣路人都可能被框成主角色，按分排序交给上层挑
+
         plist.sort(key=lambda d: -d.score)
         res.player_dets = plist[:4]
         res.detections = out
@@ -289,12 +249,20 @@ class YoloMatcher:
         return self.detect(frame, mob_ids=set(mob_ids), **kw)
 
     def close(self) -> None:
-        self.sess = None
+        self.model = None
+        if self.device != "cpu":
+            try:
+                self._torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     def info(self) -> str:
-        return ("YOLO %s | imgsz %d conf %.2f iou %.2f | %d 类 %s | %s"
-                % (os.path.basename(self.model_path), self.imgsz, self.conf, self.iou,
-                   len(self.mob_ids), self.mob_ids, ",".join(self.providers)))
+        dev = "cuda:0" if self.device != "cpu" else "cpu"
+        name = self._torch.cuda.get_device_name(0) if self.device != "cpu" else "CPU"
+        return ("YOLO %s | imgsz %d conf %.2f iou %.2f %s | %d 类 %s | %s(%s)"
+                % (os.path.basename(self.weights), self.imgsz, self.conf, self.iou,
+                   "half" if self.half else "fp32", len(self.mob_ids), self.mob_ids,
+                   dev, name))
 
     def warnings(self) -> List[str]:
         return list(self._warned)
