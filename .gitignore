@@ -66,3 +66,13 @@ logs/_train_*.log
 logs/_pip_*.log
 /_*.jpg
 /_*.json
+
+# 运行时 / 备份垃圾（2026-12-12 用户要求）：纯本地产物，不进仓库
+#   @AutomationLog.txt         —— 自动化工具的日志
+#   _real_dogs_meta.npy        —— 雪犬素材渲染时的中间元数据（生成物，可重建）
+#   *.bak                      —— config 改动前的临时备份（仓库里没有已跟踪的 .bak）
+#   data/mouse_accel_backup.json —— 启动时备份的系统鼠标加速度（本机设置，不外传）
+@AutomationLog.txt
+_real_dogs_meta.npy
+*.bak
+data/mouse_accel_backup.json
