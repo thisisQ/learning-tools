@@ -558,9 +558,11 @@ def selftest() -> int:
         m.get("behind_x")] == [95, 60, 20, 0],
        "近战通用 95/60/20/后0（刀光实测 92~98）", m)
     r = tb.get("ranged") or {}
+    # 2026-12-11：260 → 240（269/280 是 12-03 旧客户端 750x500 抓帧实测的，
+    # 换 Unity 1366x768 后没重测；一局 49 刀里 >95px 占 41%，用户拍板收到 240）
     ck([r.get("reach_x"), r.get("reach_y_up"), r.get("reach_y_down"),
-        r.get("behind_x")] == [260, 60, 40, 0],
-       "远程通用 260/60/40/后0（弹道实测 269/280，用户取 260）", r)
+        r.get("behind_x")] == [240, 60, 40, 0],
+       "远程通用 240/60/40/后0（旧 260 是换客户端前的数，用户 12-11 拍板 240）", r)
     _bf = [(k, v.get("name")) for k, v in tb.items()
            if v.get("mode") == "front" and (v.get("behind_x") or 0) != 0]
     ck(not _bf, "前向类身后一律 0（回身交给 rear_attack_box）", _bf)

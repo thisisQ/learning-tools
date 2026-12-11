@@ -471,7 +471,14 @@ class MobTracker:
                  rear_rect: Optional[Tuple[float, float, float, float]] = None
                  ) -> MonsterTarget:
         cur = time.perf_counter() if now is None else float(now)
-        px, py = (player_pos if player_pos else (t.cx, t.cy))
+        if player_pos is not None:
+            px, py = float(player_pos[0]), float(player_pos[1])
+        else:
+            # 玩家没定位：旧写法拿怪**自己的**中心当玩家 → `dist` 恒等于 0，
+            # 日志和索敌都会读成「怪就踩在脚下」（2026-12-11 实机一局里
+            # `[出手] 距0` 40 刀，全是人物丢定位的那几帧）。给 inf：
+            # 排序时自然沉底，日志里由 engine 打成 `近?`，不会再伪装成一个距离。
+            px, py = float(t.cx), float(t.cy)
         # 判定一律吃 float 锚点（外推后带亚像素），否则每帧取整会把 <0.5px 的
         # 位移全丢掉，框看着在动、距离和盒内外却纹丝不动（用户 2026-12-10 点出）。
         if t.anchor_f is not None:
@@ -480,7 +487,8 @@ class MobTracker:
             ax, ay = float(t.anchor[0]), float(t.anchor[1])
         else:
             ax, ay = t.cx, t.cy
-        dist = ((ax - px) ** 2 + (ay - py) ** 2) ** 0.5
+        dist = (((ax - px) ** 2 + (ay - py) ** 2) ** 0.5
+                if player_pos is not None else float("inf"))
         in_range = True
         needs_turn = False
         if attack_rect is not None:

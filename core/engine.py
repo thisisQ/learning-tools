@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -37,6 +38,7 @@ from typing import Dict, Optional, Tuple
 
 from .combat import CombatFSM, WorldState, to_rect
 from .config import get as _cfg_get
+from .matcher import _iou
 from .motion import MotionController
 
 # 首帧等待：全库怪物扫描 470ms + 模型加载，6 秒没结果基本就是窗口不对
@@ -341,7 +343,7 @@ class VisionEngine:
         except Exception:
             return 0.0
 
-    def _mob_stat(self, dr, now: float) -> None:
+    def _mob_stat(self, dr, now: float, player_bbox=None) -> None:
         """`[怪]` 节流统计（2s 一条）。
 
         原来只有「换图首条」那行（`_mob_logged` 一次性），平时命中几只、检测
@@ -351,13 +353,29 @@ class VisionEngine:
           · 延迟      从抓帧到结果到手的时间（框滞后的主因）
           · 回收      轨迹被回收次数（断联重起号的量）
           · 新号      新建轨迹数（正常进屏也会有，和回收一起看）
+          · 自身N     与**玩家框** IoU≥0.5 的检测数（最高分）——**只统计不拦截**。
+
+        「自身N」为什么只统计（2026-12-11 用户提的自身误检）：48 帧实机对拍
+        （12-10 + 换白装后当场 8 帧）里，玩家身上一个框都没有，最大 IoU 0.00，
+        最近的一只怪 145px 外。既然现象不存在，就不加过滤分支；等哪天换了
+        骑宠/变身/会变形的时装，这个数会自己跳出来说话，那时再精准开过滤。
         """
         st = getattr(self, "_mob_acc", None)
         if st is None:
-            st = self._mob_acc = {"hit": 0, "n": 0, "drop": 0, "born": 0, "lat": []}
+            st = self._mob_acc = {"hit": 0, "n": 0, "drop": 0, "born": 0, "lat": [],
+                                  "self": 0, "selfmax": 0.0}
             self._mob_stat_t = now
-        st["hit"] += len(getattr(dr, "detections", ()) or ())
+        dets = getattr(dr, "detections", ()) or ()
+        st["hit"] += len(dets)
         st["n"] += 1
+        if player_bbox:
+            for _d in dets:
+                try:
+                    if _iou(_d.box, player_bbox) >= 0.5:
+                        st["self"] += 1
+                        st["selfmax"] = max(st["selfmax"], float(_d.score))
+                except Exception:
+                    pass
         try:
             st["lat"].append((now - float(dr.ts)) * 1000.0)
         except Exception:
@@ -371,9 +389,10 @@ class VisionEngine:
         self._mob_stat_t = now
         lat = sorted(st["lat"])
         med = lat[len(lat) // 2] if lat else 0.0
-        self.log("[怪] 2s %d批 命中%.1f/批 池%d 延迟中位%.0fms(最大%.0f) 回收%d 新号%d"
+        self.log("[怪] 2s %d批 命中%.1f/批 池%d 延迟中位%.0fms(最大%.0f) 回收%d 新号%d 自身%d(最高%.2f)"
                  % (st["n"], st["hit"] / max(1, st["n"]), len(self.tracker.tracks),
-                    med, (lat[-1] if lat else 0.0), st["drop"], st["born"]))
+                    med, (lat[-1] if lat else 0.0), st["drop"], st["born"],
+                    st["self"], st["selfmax"]))
         self._mob_acc = None
 
     def can_hit(self) -> bool:
@@ -527,7 +546,7 @@ class VisionEngine:
                                         ("（有模板 %d）" % n_have) if ids else "（无怪种数据，扫全库）",
                                         len(dr.detections),
                                         "%.0fms" % dr.total_ms))
-                        self._mob_stat(dr, t)
+                        self._mob_stat(dr, t, getattr(res, "player_bbox", None))
                     else:
                         # 没有新检测的帧也要把框推到此刻：检测 3Hz、画面 15fps，
                         # 中间那 4 帧不动就是一格一格跳（视觉上「跟不上」）。
@@ -560,7 +579,12 @@ class VisionEngine:
                                      else "%.0f" % _st["dy_min"], _st["got"],
                                      # 选中那只的距离 + 在左/右侧：核对「够不够近、
                                      # 有没有明明更近却先去追面朝方向那只」（2026-12-03）
-                                     "" if _st.get("pick_d") is None else
+                                     # 玩家没定位时 distance 是 inf（2026-12-11），
+                                     # 直接 %.0f 会打出「近inf」，这里显式打成 `?`。
+                                     "" if not (
+                                         _st.get("pick_d") is not None
+                                         and math.isfinite(float(_st["pick_d"])))
+                                     else
                                      "(近%.0f 在%s)" % (
                                          _st["pick_d"],
                                          "右" if _st.get("pick_side") == "right" else "左"),

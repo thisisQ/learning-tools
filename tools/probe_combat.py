@@ -595,10 +595,16 @@ def _test_states(ck: Check) -> None:
     from core.engine import VisionEngine
     shell = SimpleNamespace(cache={})
     ck(VisionEngine.can_hit(shell) is False, "can_hit：没有快照 → False")
-    shell.cache["ws"] = WorldState(player_found=True, target=_tgt(
+    shell.cache["ws"] = WorldState(player_found=True, player_xy=(700.0, 400.0),
+                                   target=_tgt(
         is_in_attack_range=False, needs_turn=True, distance=200, center=(600, 400)))
     ck(VisionEngine.can_hit(shell) is True,
        "can_hit：怪只在身后盒（needs_turn）也算能打，必须打断走位")
+    # 玩家没定位（player_xy=None）→ 没有真盒子，走位不许被「冻结 bool」打断（2026-12-11）
+    shell.cache["ws"] = WorldState(player_found=False, player_xy=None, target=_tgt(
+        is_in_attack_range=True, distance=0, center=(600, 400)))
+    ck(VisionEngine.can_hit(shell) is False,
+       "can_hit：玩家未定位 → 不打断走位（没盒子就没有能打这回事）")
     shell.cache["ws"] = WorldState(player_found=True, target=_tgt(
         is_in_attack_range=False, needs_turn=False, distance=600, center=(900, 400)))
     ck(VisionEngine.can_hit(shell) is False, "can_hit：两个盒都不在 → 不打断（继续靠近）")
@@ -963,7 +969,71 @@ def _test_states(ck: Check) -> None:
     fsmG2.enter(BotState.ATTACKING)
     ck(fsmG2._last_hit_track is None, "切进攻击态、还没出手 → 仍是 None（不背旧账）")
 
-    # 13) 跨帧换人竞态（实跑日志挖出来的）
+    # 14) 玩家未定位 = 没有真盒子 = 不许出手（2026-12-11 实机挖出来的）
+    #     链路：人物识别丢一帧 → `res.player_pos=None`、`attack_box=None`
+    #       → `attack_rect/rear_rect` 双双为空 → `in_box_now` 退回**冻结 bool**
+    #       （`snapshot()` 里 `in_range=True` 是初值，无盒时不覆盖 → 恒 True）
+    #       → 照样出手；同时快照把玩家坐标取成怪自己的中心 → `距0`、朝向恒 `right`。
+    #     实机一局 377 刀里 40 刀（10.6%）全是这形态：`距0 无盒 溢出x-1 y-1 朝右`。
+    print("\n§2.5 玩家未定位（无攻击盒）")
+    FRONT2 = (700.0, 356.0, 960.0, 456.0)      # 前盒，宽 260（抽回身后的那只在 820）
+    _f, _b, _d, _p = _mk_fsm()
+    # ① 两个盒都没有 + 玩家未定位：老的「永动机」路径，必须 False
+    ws_np = WorldState(now=time.perf_counter(), player_xy=None, player_found=False,
+                       target=_tgt(is_in_attack_range=True, needs_turn=False,
+                                   distance=0, anchor=(600, 440)))
+    ck(ws_np.in_box_now() is False,
+       "玩家未定位 + 两盒皆空 → 打不了（不再退回冻结 bool）")
+    ck(ws_np.can_reach() is False, "玩家未定位 → can_reach() 也是 False")
+    # ② 有盒但玩家未定位：同样 False（盒子依赖玩家坐标，是假的）
+    ws_np2 = WorldState(now=time.perf_counter(), player_xy=None, player_found=False,
+                        attack_rect=FRONT2, rear_rect=None,
+                        target=_tgt(is_in_attack_range=True, distance=0,
+                                    anchor=(820, 440)))
+    ck(ws_np2.in_box_now() is False, "玩家未定位 + 有盒 → 仍然打不了")
+    # ③ tick 不出手、状态不退、日志要说人话
+    _logs_np: List[str] = []
+    _f.log = _logs_np.append
+    _f.state = BotState.ATTACKING
+    _f.attack_cd_until = 0.0
+    _b["ws"] = ws_np2
+    _d.clear()
+    _f.tick()
+    ck(("tap", "ctrl") not in _d.seq(), "玩家未定位那一拍不许按攻击键")
+    ck(_f.state is BotState.ATTACKING,
+       "玩家未定位 → 保持攻击态等定位回来（不许退巡逻乱走）", _f.state)
+    ck(any("玩家未定位" in s for s in _logs_np),
+       "玩家未定位要打日志（否则看着只是「站着不动」）", _logs_np[:1])
+    # ④ 定位回来后立刻恢复出手（不是永久卡死）
+    _f.attack_cd_until = 0.0
+    _b["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 400.0),
+                          attack_rect=FRONT2, player_found=True,
+                          target=_tgt(is_in_attack_range=True, distance=120,
+                                      anchor=(820, 440)))
+    _d.clear()
+    _f.tick()
+    ck(("tap", "ctrl") in _d.seq(), "定位回来 → 同一拍就能恢复出手", _d.seq()[:3])
+    # ⑤ tracker：玩家没定位时 distance 给 inf，别再伪造「怪踩在脚下」
+    try:
+        from core.matcher import Detection
+        from core.tracker import MobTracker
+        tk = MobTracker({})
+        tk.step([Detection(mob_id=100101, name="蓝蜗牛", box=(780, 420, 34, 34),
+                           score=0.9, corr=0.99, block="")],
+                ts=time.perf_counter(), full_scan=True)
+        tr0 = tk.tracks[0]
+        s_np = tk.snapshot(tr0, player_pos=None)
+        ck(s_np.distance == float("inf"),
+           "snapshot：玩家未定位 → distance=inf（旧实现恒 0）", s_np.distance)
+        s_ok = tk.snapshot(tr0, player_pos=(700.0, 400.0))
+        ck(s_ok.distance < 400.0, "snapshot：玩家有坐标 → 距离正常算", s_ok.distance)
+        pick = tk.pick_target(player_pos=None, attack_rect=None,
+                              include_out_of_range=True)
+        ck(pick is not None, "pick_target：玩家未定位也不许抛异常（inf 参与排序）")
+    except Exception as e:                                  # noqa: BLE001
+        ck(False, "tracker inf 距离用例没跑起来: %s" % e)
+
+
     #     `interrupt_check` 用视觉帧 A 返回 True 打断走位，下一拍 `_read()` 拿到
     #     帧 B（目标换成 600px 外那只）→ 原来无条件进 ATTACKING，于是空转到
     #     「[打击] 出框 溢出 x639 → 退出」。现在要拿当拍 ws 再确认一次。

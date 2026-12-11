@@ -215,9 +215,21 @@ class WorldState:
         现在两边都走这里：`can_reach()` = `in_box_now()`、`_gap_of()` 也按同样
         两个盒取溢出，日志不再出现「距 102 / 溢出 275」。
 
+        **玩家没定位 = 没有真盒子 = 一律打不了**（2026-12-11，实测挖出来的）：
+        人物识别丢定位的那一帧，engine 拿不到 `res.player_pos`，`attack_box` 也是
+        `None`，于是 `attack_rect/rear_rect` 双双为空 —— 而下面那条「都为空就退回
+        冻结 bool」的兜底本来是给离线单测留的，在真机上就变成「人丢了照样挥刀」。
+        更糟的是 `tracker.snapshot()` 当时把玩家坐标取成怪自己的中心 → `距0`、
+        朝向恒 `right`，日志里就是 `[出手] 距0 无盒 溢出x-1 y-1 朝右`。
+        一局 377 刀里这种 40 刀（10.6%），全在人物丢失的那几秒。宁可等定位。
+
+        判据用 `player_xy is None` 而不是 `not player_found`：后者默认 False，
+        会拦到「只传 player_xy、没显式传 player_found」的离线老用例。
         `attack_rect` / `rear_rect` 都没给时（离线自测的老用例）退回 bool 字段，
         语义不变。`t` 不传就取 `fresh_target()`。
         """
+        if self.player_xy is None:
+            return False
         if t is None:
             t = self.fresh_target()
         if t is None:
@@ -1511,6 +1523,14 @@ class CombatFSM:
         # 都要重新转身挥一刀，空挥就是这么滚出来的。
         # 冷却期只等，不改状态、不发键、不写日志；后摇一过再判。
         if now < self.attack_cd_until:
+            return
+        # 0.5) **玩家没定位就不做决策**（2026-12-11）：没有玩家坐标就没有攻击盒，
+        #      `in_box_now()` 会直接否掉，但这里要**主动**说话 —— 否则日志上只看到
+        #      「站着不动」，分不清是「怪都没了」还是「人物识别丢了」。
+        #      状态保持不变（不是退巡逻）：定位一回来这一刀就接上。
+        if ws.player_xy is None:
+            if getattr(ws, "target", None) is not None:
+                self._hold_log("atk_noplayer", "[打击] 跳过：玩家未定位（无攻击盒）")
             return
         t = ws.fresh_target()
         # 1) 当拍真的在盒里 → 出手。`in_box_now` 用**当拍锚点**现算前盒/回身盒，
