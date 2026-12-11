@@ -2558,19 +2558,23 @@ class HudWindow(QMainWindow):
             return False
 
     def _poll_bridge_link(self) -> None:
-        """盯着 UnifiedMonitor 连没连上：n_conn>0 且收到过包（它每 2s 一条 ping）。
+        """盯着 UnifiedMonitor 连没连上：`Bridge.alive()` = 8s 内收到过报文。
 
         2026-12-11 测谎程序改由用户手动启动后，连接时刻不确定 —— 原来「25s 没连上
         就停表 + 写挂机不受影响」已经不成立（现在没连上会被启动闸门拦下）。改成
         **一直盯**：没连上 1s 一次（你可能随时开测谎），连上后降到 10s 一次继续盯
         掉线（测谎程序重启时日志不会永远停在「已连上」骗人）。只在状态翻转时打日志。
+
+        判据是**收包时间**而不是 `n_conn/n_rx`：测谎每秒开一次短连接发 ping，
+        累计计数永久单调递增，拿它判活永远是 True（实测 40s 涨 40 次连接，
+        测谎从没连上时也在涨不了 —— 那两个数只说明「曾经来过」）。
         """
         br = self._bridge
         if br is None:
             if self._lie_wait is not None:
                 self._lie_wait.stop()
             return
-        linked = br.n_conn > 0 and br.n_rx > 0
+        linked = bool(br.alive(8.0))
         if linked and not self._lie_linked:
             self._lie_linked = True
             self.on_log("[测谎] 已连上桥接（rx=%d）：现在可以点「启动」了" % br.n_rx)
@@ -2592,7 +2596,12 @@ class HudWindow(QMainWindow):
           2. 桥接没建起来（24910 被别的进程占了 / 桥接模块载入失败）；
           3. `driver is None` → **Pico 没握手**（板子没插 / 固件没跑），下游断；
           4. 进程不在 → **测谎软件没开**，上游断；
-          5. 进程在但 `n_conn/n_rx` 是 0 → 开了还没连上（模型加载约 11s）。
+          5. `br.alive()` 假 → 进程在但**此刻没在连**（8s 内没收到心跳）：
+             可能是刚开还没连上，也可能开了又关了/重启了。
+
+        第 5 条**不能**用 `n_conn/n_rx`：那两个是累计计数，只涨不落，测谎关掉以后
+        仍然 > 0，闸门会一路放行（2026-12-11 实测：长连接下 `conn` 恒 1、`rx` 每
+        2s 涨 1，测谎关掉后两个数一个都不会回落）。
 
         纯函数（不碰 self、不查进程）：进程存活由调用方传进来，方便自测每个分支。
         """
@@ -2606,9 +2615,9 @@ class HudWindow(QMainWindow):
                     "确认固件在跑之后再开控制台")
         if not proc_alive:
             return "测谎软件没开 —— 先手动打开 UnifiedMonitor，等它加载完"
-        if br.n_conn <= 0 or br.n_rx <= 0:
-            return ("测谎软件开了但还没连上桥接（24910）—— 模型加载约 11s，"
-                    "等日志出现「已连上桥接」再点「启动」")
+        if not br.alive(8.0):
+            return ("测谎软件开着但没连上桥接（24910）—— 刚开的话等 1~2s 就会出现"
+                    "「已连上桥接」；已连过又断的，看它是不是被关掉或重启了")
         return None
 
     def start_vision(self) -> None:

@@ -354,6 +354,11 @@ class Bridge:
         self.n_drop = 0          # 被更新的点覆盖掉的条数
         self.n_nogeom = 0        # 找不到游戏窗口而丢弃的条数（内嵌后游戏可能还没开）
         self.n_conn = 0
+        # 最近一次收到任何报文的时间（time.time()）。**判活只认它**，不认上面的
+        # 累计计数：`n_conn/n_rx` 只会往上涨，测谎关了也停在旧值，拿它判「现在
+        # 连没连上」等于永远为真（2026-12-11 实测发现）。测谎长连接下每 2s 一条
+        # ping，8 秒静默就算断（见 alive()）。
+        self.last_rx_ts = 0.0
         self.sent_px = 0.0       # 累计发出的位移（px），用于位移比自检
         self.moved_px = 0.0      # 光标实际走过的路程（px）
         self._prev_cursor: Optional[Tuple[int, int]] = None
@@ -476,9 +481,25 @@ class Bridge:
                    "mouse_mode": obj.get("mouse_mode", "absolute")}
         conn.sendall((json.dumps(rep, ensure_ascii=False) + "\n").encode())
 
+    def alive(self, window: float = 8.0) -> bool:
+        """测谎**现在**还在连吗：window 秒内收到过任何报文。
+
+        实测（2026-12-11 18:47 那局控制台日志，`conn=1` 恒定、`rx` 每 2 秒 +1）：
+        测谎连上后是**一条长连接**，每 **2.0s** 一条 ping；连不上时才变成每秒新建
+        一次短连接。所以判活只能看收包时间，不能看连接数（`n_conn/n_rx` 只涨不落，
+        测谎关了也停在旧值）。
+
+        窗口给 8s = 心跳的 4 倍余量：2s 间隔太密，窗口开到 3s 时一次 GC/卡顿就会
+        把活的判成死的；8s 既容忍两次连续丢心跳，又能在测谎真关掉后 8 秒内拦住。
+        """
+        if self.last_rx_ts <= 0.0:
+            return False
+        return (time.time() - self.last_rx_ts) <= max(0.5, float(window))
+
     def _on_message(self, conn: socket.socket, obj: dict) -> None:
         op = obj.get("op")
         self.n_rx += 1
+        self.last_rx_ts = time.time()     # 判活只认这个（见 alive()）
         if op == "ping":
             self._reply(conn, obj.get("id"), obj)
             return
@@ -600,9 +621,14 @@ class Bridge:
                         esc = "  esc_hit=%d esc_press=%d esc_score=%.4f" % (
                             self.watcher.n_hit, self.watcher.n_press,
                             self.watcher.last_score)
-                    print("[stats] phase=%-7s rx=%d move=%d exec=%d drop=%d conn=%d "
+                    print("[stats] phase=%-7s hb=%s rx=%d move=%d exec=%d drop=%d conn=%d "
                           "sent=%.0fpx moved=%.0fpx ratio=%.2f pos=%s%s"
-                          % (self.phase, self.n_rx, self.n_move, self.n_exec,
+                          % (self.phase,
+                             # 距上次报文秒数：判活的唯一依据，实跑时一眼看出
+                             # 测谎还在不在（`-` = 从没连过，`9.9+` = 已断）
+                             "-" if self.last_rx_ts <= 0.0
+                             else "%.1f" % (time.time() - self.last_rx_ts),
+                             self.n_rx, self.n_move, self.n_exec,
                              self.n_drop, self.n_conn, self.sent_px, self.moved_px,
                              ratio,
                              "-" if self.last_xy is None else "%d,%d" % self.last_xy,
