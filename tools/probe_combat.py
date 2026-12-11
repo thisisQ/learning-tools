@@ -891,7 +891,79 @@ def _test_states(ck: Check) -> None:
     ck(fsmF.attack_cd_until - time.perf_counter() < 0.1,
        "face() 失败 → 只压 0.05s 冷却，下一拍立刻重试")
 
-    # 12) 跨帧换人竞态（实跑日志挖出来的）
+    # 12) 出手日志当拍几何 + 换目标标记（2026-12-11 用户拍板）
+    #     实跑两局都踩到：`[打击] 出框` 是**退出那一拍**写的，用的是当前锁定目标，
+    #     出现「刚打完 8px 的怪，立刻打出距 591 溢出 331」这种假出框。所以
+    #     ① 出手日志当场写 侧/锚/溢出（按攻击键之前那一瞬，不是 70ms 前）；
+    #     ② 退出时目标已换人 → 只写「换目标」，不产出「出框」。
+    print("\n§2.4 出手日志当拍几何 + _last_hit_track 换目标标记")
+    fsmG, boxG, dG, _pG = _mk_fsm()
+    logs_g: List[str] = []
+    fsmG.log = logs_g.append
+    fsmG.state = BotState.ATTACKING
+    fsmG._reach_log_t = 0.0
+
+    # ① 前盒出手：日志带「前」+ 锚 + 溢出 0
+    boxG["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120, track_id=7))
+    fsmG.attack_cd_until = 0.0
+    dG.clear()
+    fsmG.tick()
+    line = [s for s in logs_g if "[出手]" in s]
+    ck(bool(line) and " 前 " in line[0] and "锚(820,440)" in line[0]
+       and "溢出x0 y0" in line[0],
+       "前盒出手日志带 侧/锚/溢出（当拍几何）", line[:1])
+    ck(fsmG._last_hit_track == 7, "打中后记下这一刀的 track_id", fsmG._last_hit_track)
+
+    # ② 回身盒出手：日志写「后」，track_id 跟着更新
+    fsmG.attack_cd_until = 0.0
+    logs_g.clear()
+    boxG["ws"] = _ws_h(_tgt(anchor=(600, 440), distance=100, track_id=8,
+                            relative_direction="left", needs_turn=True))
+    dG.clear()
+    fsmG.tick()
+    line = [s for s in logs_g if "[出手]" in s]
+    ck(bool(line) and " 后 " in line[0], "回身盒出手日志写「后」", line[:1])
+    ck(fsmG._last_hit_track == 8, "换了目标后 _last_hit_track 跟着更新")
+
+    # ③ 退出时锁的已是别的目标 → 只写「换目标」，不产出「出框」
+    fsmG.attack_cd_until = 0.0
+    fsmG._reach_log_t = 0.0
+    logs_g.clear()
+    boxG["ws"] = _ws_h(_tgt(anchor=(200, 440), distance=520, track_id=99))
+    fsmG.tick()
+    ck(fsmG.state is not BotState.ATTACKING, "两盒外 → 退出攻击态", fsmG.state)
+    ck(any("换目标" in s for s in logs_g), "换目标要单独标出来", logs_g[:2])
+    ck(not any("[打击] 出框" in s for s in logs_g),
+       "换目标不许再产出「出框」（假出框的根源）")
+
+    # ④ 退出时还是同一目标真出盒 → 照常写「出框」
+    fsmG2, boxG2, dG2, _pG2 = _mk_fsm()
+    logs_g2: List[str] = []
+    fsmG2.log = logs_g2.append
+    fsmG2.state = BotState.ATTACKING
+    fsmG2._reach_log_t = 0.0
+    boxG2["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120, track_id=31))
+    fsmG2.attack_cd_until = 0.0
+    fsmG2.tick()
+    fsmG2.attack_cd_until = 0.0
+    fsmG2._reach_log_t = 0.0
+    logs_g2.clear()
+    boxG2["ws"] = _ws_h(_tgt(anchor=(200, 440), distance=520, track_id=31))
+    fsmG2.tick()
+    ck(any("[打击] 出框" in s for s in logs_g2),
+       "同一目标真出盒 → 仍写「出框」（这条才是真空挥证据）", logs_g2[:1])
+
+    # ⑤ 进/出 ATTACKING 清空；同一状态重复 enter 不许清（否则换目标检测失效）
+    fsmG2.state = BotState.ATTACKING     # ④ 已经退到 APPROACHING，先拉回攻击态
+    fsmG2._last_hit_track = 5
+    fsmG2.enter(BotState.ATTACKING)
+    ck(fsmG2._last_hit_track == 5, "同一状态重复 enter(ATTACKING) 不许清空")
+    fsmG2.enter(BotState.PATROLLING)
+    ck(fsmG2._last_hit_track is None, "切出攻击态 → 清空 _last_hit_track")
+    fsmG2.enter(BotState.ATTACKING)
+    ck(fsmG2._last_hit_track is None, "切进攻击态、还没出手 → 仍是 None（不背旧账）")
+
+    # 13) 跨帧换人竞态（实跑日志挖出来的）
     #     `interrupt_check` 用视觉帧 A 返回 True 打断走位，下一拍 `_read()` 拿到
     #     帧 B（目标换成 600px 外那只）→ 原来无条件进 ATTACKING，于是空转到
     #     「[打击] 出框 溢出 x639 → 退出」。现在要拿当拍 ws 再确认一次。

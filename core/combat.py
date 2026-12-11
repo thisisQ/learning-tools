@@ -924,6 +924,11 @@ class CombatFSM:
         # 空挥的来源之一。检测现在 20Hz，抖动前提消失；后摇内也不再重判（见
         # `_t_attack` 第 0 步），所以不再需要它兜断档。真复发再加回。
         self._strikes = 0               # 出手计数（[出手] 日志用）
+        # 上一刀真正打中的轨迹号（2026-12-11）。只为一件事：`_log_no_reach` 打「出框」
+        # 时如果当前锁定的目标已经不是刚打的那个，那这条「出框」是被换目标伪造的
+        # 假象（实测两局里的出框全是这种），必须标出来而不是混进空挥统计。
+        # 用 None 判断而不是 truthy —— track_id 理论上可以是 0（用户 2026-12-11 提醒）。
+        self._last_hit_track: Optional[int] = None
         # 逼近的「到位」容差。原来是 80 世界 px（5 格）——走到离怪还有 80px 就判定
         # 到位返回 True，下一拍又从当前位置重新算一遍，于是每拍只挪一点、永远不靠近，
         # 直到 3s 超时。真正的停止条件是 `interrupt_check`（怪进攻击框就打断），
@@ -1051,6 +1056,15 @@ class CombatFSM:
         if st is not self.state:
             self.counters["state_changes"] += 1
             self.log("[状态] %s → %s" % (self.state.value, st.value))
+        # 「上一刀打的是谁」只在**一次连续攻击**里有效（2026-12-11）。
+        # 进/出 ATTACKING 的边界必须清空，否则两种情况会撒谎：
+        #   · 刚进攻击态还没出手就出框 → 拿上一轮战斗的旧轨迹号，误报「换目标」；
+        #   · 出了攻击态去走位，下一轮再进来 → 同上。
+        # 注意只在**状态真的变化时**清，别写成「每次调用 enter(ATTACKING) 都清」——
+        # `_t_attack` 的多个分支都会调 enter(ATTACKING)，中途清掉会让换目标检测失效。
+        if st is not self.state and (st is BotState.ATTACKING
+                                    or self.state is BotState.ATTACKING):
+            self._last_hit_track = None
         self.state = st
         self.state_since = time.perf_counter()
 
@@ -1342,6 +1356,36 @@ class CombatFSM:
             return (-1.0, -1.0)
         return min(cands, key=lambda g: g[0] + g[1])
 
+    @staticmethod
+    def _box_side(ws: WorldState, t) -> Tuple[str, float, float]:
+        """怪此刻落在**前盒 / 后盒 / 两盒外**的哪一个，返回 (侧, 溢出x, 溢出y)。
+
+        出手日志要的就是这一刻的答案（2026-12-11 用户要求）：判定发生在 `_t_attack`，
+        而 `motion.attack()` 在 `turn_wait`（0.07s）之后才按下去 —— 这 70ms 里人可能
+        已经走过、怪已经跑出盒，`[出手]` 若只写「前盒」就成了事后美化。
+        所以这里在**按攻击键之前**现算，溢出 >0 就说明这一刀是擦着盒边挥出去的，
+        和退出时的 `[打击] 出框` 是两个时刻，不能混着读。
+        """
+        ax, ay = anchor_of(t)
+        front = rect_gap(ws.attack_rect, ax, ay) if ws.attack_rect else (-1.0, -1.0)
+        rear = rect_gap(ws.rear_rect, ax, ay) if ws.rear_rect else (-1.0, -1.0)
+        f_ok = front == (0.0, 0.0)
+        r_ok = rear == (0.0, 0.0)
+        if f_ok and r_ok:
+            # 两盒重叠（射程小于半格时理论可能）→ 报前盒，转身与否不影响这一刀
+            return ("前", 0.0, 0.0)
+        if f_ok:
+            return ("前", 0.0, 0.0)
+        if r_ok:
+            return ("后", 0.0, 0.0)
+        # 都不在 → 取更近的那个写方向 + 真实溢出（这才是「框外」的铁证）
+        cands = [("前", front), ("后", rear)]
+        cands = [c for c in cands if c[1][0] >= 0.0]
+        if not cands:
+            return ("无盒", -1.0, -1.0)
+        side, gap = min(cands, key=lambda c: c[1][0] + c[1][1])
+        return (side + "盒外", gap[0], gap[1])
+
     def _log_no_reach(self, ws: WorldState, t) -> None:
         """攻击态因「两个盒子里都没有它」退出时说话（2026-12-03）。
 
@@ -1355,11 +1399,23 @@ class CombatFSM:
           · `距 x` 和 `溢出 x` 差得离谱 → 两次判定不是同一拍（那才是 bug）
 
         0.4s 限流：一场混战每秒最多两三行，不会把日志淹掉。
+
+        **先判是不是「换目标」**（2026-12-11）：本行是**退出那一拍**才写的，
+        最多比出刀晚 0.4s，且用的是**当前锁定目标**。实测一局两条「出框」，
+        一条是刚打完 8px 的怪、锁换上 579px 外的新目标（打出「距591 溢出331」），
+        一条是走位把盒子推走 41px —— 都是换目标的假象，会被当成空挥统计。
+        所以当前目标 != 上一刀真打中的那个时，只写一行「换目标」并 return，
+        不产出 `出框`，让「出框」重新只表示「这一刀的目标真出盒了」。
         """
         now = time.perf_counter()
         if now - self._reach_log_t < 0.4:
             return
         self._reach_log_t = now
+        tid = getattr(t, "track_id", None)
+        if self._last_hit_track is not None and tid != self._last_hit_track:
+            self.log("[打击] 换目标（不是这一刀的目标）刚打 轨迹%s → 现锁 轨迹%s"
+                     % (self._last_hit_track, tid))
+            return
         ax, ay = anchor_of(t)
         ox, oy = self._gap_of(ws, t)
         rect = ws.attack_rect
@@ -1420,7 +1476,12 @@ class CombatFSM:
             self.attack_cd_until = time.perf_counter() + 0.05
             return False
         time.sleep(self.turn_wait)
+        # 出手前最后一眼：**按攻击键的这一瞬**怪还在不在盒里（2026-12-11）。
+        # 判定在 sleep 之前，键在 70ms 之后才按下去 —— 这中间人走两步、怪跑一步，
+        # 都可能让这一刀擦着盒边挥出去。日志要写这一瞬，不写 70ms 前的好消息。
+        side, ox, oy = self._box_side(ws, t)
         self.motion.attack()
+        self._last_hit_track = getattr(t, "track_id", None)
         self.attack_cd_until = time.perf_counter() + self.attack_delay
         if self.lock_facing is not None:
             try:
@@ -1432,10 +1493,11 @@ class CombatFSM:
         # 没有它就分不清「这一刀打的是活怪」还是「对着外推的位置挥」。
         age = ("-" if t is None else
                "%.2fs前" % max(0.0, now - float(getattr(t, "last_update_ts", now))))
-        self.log("[出手] #%d 轨迹%s 距%d 朝%s 观测%s"
+        self.log("[出手] #%d 轨迹%s 距%d %s 锚(%d,%d) 溢出x%.0f y%.0f 观测%s 朝%s"
                  % (self._strikes, getattr(t, "track_id", "-") or "-",
-                    int(float(getattr(t, "distance", 0.0) or 0.0)),
-                    "右" if want == "right" else "左", age))
+                    int(float(getattr(t, "distance", 0.0) or 0.0)), side,
+                    anchor_of(t)[0], anchor_of(t)[1], ox, oy, age,
+                    "右" if want == "right" else "左"))
         return True
 
     def _t_attack(self, ws: WorldState) -> None:
