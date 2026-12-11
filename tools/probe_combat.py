@@ -1033,6 +1033,53 @@ def _test_states(ck: Check) -> None:
     except Exception as e:                                  # noqa: BLE001
         ck(False, "tracker inf 距离用例没跑起来: %s" % e)
 
+    # 15) 自身误检过滤（2026-12-11 下午，用户穿白装的实机录像）
+    #     连续录 100s / 500 帧：与玩家框 IoU≥0.35 的检测 68 次，最高分 0.939，
+    #     看图确认框住的正是用户自己的白衣服身体（蓝蜗牛42/花蘑菇14/木妖4…）。
+    #     过滤判据是**双条件**：中心在玩家框（外扩 8px）内 **且** IoU≥0.35。
+    print("\n§2.6 自身误检过滤（strip_self_dets）")
+
+    from core.engine import strip_self_dets
+    PB = (775.0, 410.0, 38.0, 55.0)          # 实测玩家框 38x55（名字牌定脚底）
+
+    def _det(box, score=0.9):
+        return SimpleNamespace(box=box, score=score, mob_id=100101, name="木妖")
+
+    # ① 35x35 正好落在玩家框内（实测 IoU 0.59 那种）→ 必须丢
+    keep, drop = strip_self_dets([_det((778, 418, 35, 35), 0.86)], PB)
+    ck(not keep and len(drop) == 1,
+       "自身误检：框落在玩家身体里（IoU0.59）→ 丢掉", (len(keep), len(drop)))
+
+    # ② 贴脸真怪：只擦到一点（IoU 0.16）、中心虽在 pad 内但 IoU 不够 → 保留
+    keep, drop = strip_self_dets([_det((800, 430, 34, 34), 0.65)], PB)
+    ck(len(keep) == 1 and not drop, "贴脸真怪（IoU0.16）→ 保留",
+       [(k.box, len(drop)) for k in keep])
+
+    # ③ 大框横扫过去（只擦玩家一角、中心在 pad 外）→ 保留，不许误杀
+    keep, drop = strip_self_dets([_det((700, 400, 110, 70), 0.55)], PB)
+    ck(len(keep) == 1 and not drop, "大框只擦过玩家（中心在框外）→ 保留",
+       [(k.box, len(drop)) for k in keep])
+
+    # ④ 同一批混着假框和真怪 → 只丢假的，真怪一只不少
+    batch = [_det((778, 418, 35, 35), 0.86), _det((900, 440, 35, 35), 0.92)]
+    keep, drop = strip_self_dets(batch, PB)
+    ck(len(keep) == 1 and keep[0].box == (900, 440, 35, 35) and len(drop) == 1,
+       "混批：丢自身、留真怪", [(k.box) for k in keep])
+
+    # ⑤ 人物没定位（玩家框 None）→ 一只都不许丢（宁可不滤，也不能凭空丢怪）
+    keep, drop = strip_self_dets([_det((778, 418, 35, 35), 0.86)], None)
+    ck(len(keep) == 1 and not drop, "玩家框缺失 → 不过滤", (len(keep), len(drop)))
+
+    # ⑥ 空检测 / 畸形框不许抛异常
+    ck(strip_self_dets([], PB) == ([], []), "空批量 → 返回空")
+    keep, drop = strip_self_dets([SimpleNamespace(box=None, score=0.5)], PB)
+    ck(len(keep) == 1, "畸形框（box=None）→ 保留不炸")
+
+    # ⑦ 实战线程的包装与模块函数同口径
+    _eng = VisionEngine.__new__(VisionEngine)
+    keep_m, drop_m = _eng._strip_self_dets([_det((778, 418, 35, 35), 0.86)], PB)
+    ck(not keep_m and len(drop_m) == 1, "VisionEngine._strip_self_dets 与模块口径一致")
+
 
     #     `interrupt_check` 用视觉帧 A 返回 True 打断走位，下一拍 `_read()` 拿到
     #     帧 B（目标换成 600px 外那只）→ 原来无条件进 ATTACKING，于是空转到

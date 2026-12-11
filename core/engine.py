@@ -44,6 +44,47 @@ from .motion import MotionController
 # 首帧等待：全库怪物扫描 470ms + 模型加载，6 秒没结果基本就是窗口不对
 READY_TIMEOUT = 6.0
 
+# ---- 自身误检过滤（2026-12-11 用户拍板）
+# 判据是**双条件**，不是只看 IoU：
+#   框中心落在玩家框（外扩 SELF_PAD）内  AND  IoU ≥ SELF_IOU_MIN
+# 换白装后 YOLO 会把主角身体认成 蓝蜗牛/花蘑菇/木妖/红蜗牛：连续录 100s /
+# 500 帧实测 68 次 IoU≥0.35（最高分 0.939、最大 IoU 0.64），锚点就在脚下，
+# pick_target 选最近 → 锁死自己 → 对着空气挥刀（同局 [出手] 距≤10 占 33%）。
+# 真怪贴脸时框会**戳出**玩家框、中心也偏出去（实测那批 IoU≤0.30），双条件
+# 正好把它们留下；而且丢一帧检测只是让轨迹记一次 miss，不删轨迹。
+SELF_IOU_MIN = 0.35
+SELF_PAD = 8.0
+
+
+def strip_self_dets(dets, player_bbox, iou_min: float = SELF_IOU_MIN,
+                    pad: float = SELF_PAD):
+    """丢掉「把玩家自己整块包住」的检测，返回 (保留, 丢弃)。
+
+    实战线程和 HUD 预览线程共用这一个口径 —— 两处各写一遍的话，预览里还会
+    把主角画成一个怪框，看着像没修好。
+    """
+    if not dets or not player_bbox:
+        return list(dets or ()), []
+    try:
+        x0, y0, w, h = [float(v) for v in player_bbox]
+    except Exception:
+        return list(dets or ()), []
+    keep, drop = [], []
+    for d in dets:
+        try:
+            bx, by, bw, bh = [float(v) for v in d.box]
+        except Exception:
+            keep.append(d)
+            continue
+        cx, cy = bx + bw / 2.0, by + bh / 2.0
+        inside = (x0 - pad <= cx <= x0 + w + pad
+                  and y0 - pad <= cy <= y0 + h + pad)
+        if inside and _iou(d.box, player_bbox) >= iou_min:
+            drop.append(d)
+        else:
+            keep.append(d)
+    return keep, drop
+
 
 def _miss_text(tag: str, frames: int, miss: int, why: dict,
                rescued: int = 0) -> str:
@@ -343,7 +384,15 @@ class VisionEngine:
         except Exception:
             return 0.0
 
-    def _mob_stat(self, dr, now: float, player_bbox=None) -> None:
+    # ---- 自身误检过滤：口径见模块级 `strip_self_dets`
+    SELF_IOU_MIN = SELF_IOU_MIN
+    SELF_PAD = SELF_PAD
+
+    def _strip_self_dets(self, dets, player_bbox):
+        """丢掉「把玩家自己整块包住」的检测，返回 (保留, 丢弃)。"""
+        return strip_self_dets(dets, player_bbox, self.SELF_IOU_MIN, self.SELF_PAD)
+
+    def _mob_stat(self, dr, now: float, player_bbox=None, dropped=()) -> None:
         """`[怪]` 节流统计（2s 一条）。
 
         原来只有「换图首条」那行（`_mob_logged` 一次性），平时命中几只、检测
@@ -353,12 +402,12 @@ class VisionEngine:
           · 延迟      从抓帧到结果到手的时间（框滞后的主因）
           · 回收      轨迹被回收次数（断联重起号的量）
           · 新号      新建轨迹数（正常进屏也会有，和回收一起看）
-          · 自身N     与**玩家框** IoU≥0.5 的检测数（最高分）——**只统计不拦截**。
+          · 滤自身N   被 `_strip_self_dets` 挡掉的「主角被检成怪」个数（最高分）
 
-        「自身N」为什么只统计（2026-12-11 用户提的自身误检）：48 帧实机对拍
-        （12-10 + 换白装后当场 8 帧）里，玩家身上一个框都没有，最大 IoU 0.00，
-        最近的一只怪 145px 外。既然现象不存在，就不加过滤分支；等哪天换了
-        骑宠/变身/会变形的时装，这个数会自己跳出来说话，那时再精准开过滤。
+        「滤自身」这条原来是只统计不拦截（2026-12-11 上午 8 帧对拍 0 命中，
+        以为现象不存在）。同日下午连续录 100s / 500 帧后**证伪**：与玩家框
+        IoU≥0.35 共 68 次，最高分 0.939、最大 IoU 0.64，看图确认框住的正是
+        用户自己的白衣服身体 —— 于是改成真过滤，这里只留计数做回归观察。
         """
         st = getattr(self, "_mob_acc", None)
         if st is None:
@@ -368,14 +417,12 @@ class VisionEngine:
         dets = getattr(dr, "detections", ()) or ()
         st["hit"] += len(dets)
         st["n"] += 1
-        if player_bbox:
-            for _d in dets:
-                try:
-                    if _iou(_d.box, player_bbox) >= 0.5:
-                        st["self"] += 1
-                        st["selfmax"] = max(st["selfmax"], float(_d.score))
-                except Exception:
-                    pass
+        for _d in dropped or ():
+            try:
+                st["self"] += 1
+                st["selfmax"] = max(st["selfmax"], float(_d.score))
+            except Exception:
+                pass
         try:
             st["lat"].append((now - float(dr.ts)) * 1000.0)
         except Exception:
@@ -389,7 +436,7 @@ class VisionEngine:
         self._mob_stat_t = now
         lat = sorted(st["lat"])
         med = lat[len(lat) // 2] if lat else 0.0
-        self.log("[怪] 2s %d批 命中%.1f/批 池%d 延迟中位%.0fms(最大%.0f) 回收%d 新号%d 自身%d(最高%.2f)"
+        self.log("[怪] 2s %d批 命中%.1f/批 池%d 延迟中位%.0fms(最大%.0f) 回收%d 新号%d 滤自身%d(最高%.2f)"
                  % (st["n"], st["hit"] / max(1, st["n"]), len(self.tracker.tracks),
                     med, (lat[-1] if lat else 0.0), st["drop"], st["born"],
                     st["self"], st["selfmax"]))
@@ -533,20 +580,25 @@ class VisionEngine:
                     self.worker.submit(frame, t, mob_ids=ids)
                     dr = self.worker.poll()
                     if dr is not None and not dr.error:
+                        # 先滤掉「玩家自己被检成怪」的框再用（2026-12-11）：
+                        # 不滤的话它会成为最近目标，走位/出手全对着自己脚下。
+                        pb = (getattr(res, "player_bbox", None)
+                              if getattr(res, "player_found", False) else None)
+                        dets, self_drop = self._strip_self_dets(dr.detections, pb)
                         # out_ts=t：这批检测是 dr.ts 时刻的，到手时已经过了 300ms，
                         # 返回的轨迹必须投影到「此刻」才配得上 HUD 正在画的最新帧
                         # （否则框永远拖在怪后面，用户 2026-12-10 实测）。
-                        self.tracker.step(dr.detections, ts=dr.ts,
+                        self.tracker.step(dets, ts=dr.ts,
                                           full_scan=(ids is None), out_ts=t)
-                        if not self._mob_logged and dr.detections:
+                        if not self._mob_logged and dets:
                             self._mob_logged = True
                             n_have = len((ids or ()) & {tp.mob_id for tp in self.matcher.templates})
                             self.log("[怪] 本图 %d 种%s → 命中 %d 只 / %s"
                                      % (len(ids or ()),
                                         ("（有模板 %d）" % n_have) if ids else "（无怪种数据，扫全库）",
-                                        len(dr.detections),
+                                        len(dets),
                                         "%.0fms" % dr.total_ms))
-                        self._mob_stat(dr, t, getattr(res, "player_bbox", None))
+                        self._mob_stat(dr, t, pb, self_drop)
                     else:
                         # 没有新检测的帧也要把框推到此刻：检测 3Hz、画面 15fps，
                         # 中间那 4 帧不动就是一格一格跳（视觉上「跟不上」）。

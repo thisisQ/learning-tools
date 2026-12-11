@@ -1845,14 +1845,21 @@ class VisionWorker(QThread):
                     worker.submit(frame, t, mob_ids=ids)
                     dr = worker.poll()
                     if dr is not None and not dr.error:
-                        tracker.step(dr.detections, ts=dr.ts,
+                        # 预览也要滤「玩家自己被检成怪」（2026-12-11）：口径与实战
+                        # 线程共用 strip_self_dets，否则预览里还画着一个套在主角
+                        # 身上的怪框，看起来像没修好。
+                        from core.engine import strip_self_dets
+                        _pb = (getattr(res, "player_bbox", None)
+                               if getattr(res, "player_found", False) else None)
+                        _dets, _ = strip_self_dets(dr.detections, _pb)
+                        tracker.step(_dets, ts=dr.ts,
                                      full_scan=(ids is None), out_ts=t)
-                        if not mob_logged and dr.detections:
+                        if not mob_logged and _dets:
                             mob_logged = True
                             self._log("[怪] 本图 %d 种%s → 命中 %d 只 / %.0fms"
                                       % (len(ids or ()),
                                          "" if ids else "（无怪种数据，扫全库）",
-                                         len(dr.detections), dr.total_ms))
+                                         len(_dets), dr.total_ms))
                     else:
                         # 无新检测的帧也把框推到此刻（同 engine，防框一格一格跳）
                         tracker.extrapolate(t)
