@@ -2613,6 +2613,7 @@ class HudWindow(QMainWindow):
             self.on_log("[启] 找到游戏窗口 %d" % hw)
         self._alive = True
         self._focus_paused = False           # 失焦自动暂停，焦点回来自动恢复
+        self._focus_lost_logged = False      # 失焦只在第一次打一条（见 _poll_combat）
         self._start_identify()
 
     def _focus_game(self, why: str = "") -> None:
@@ -2772,17 +2773,29 @@ class HudWindow(QMainWindow):
                 from core.window import foreground_hwnd, title_of
                 fg = int(foreground_hwnd())
                 if fg != int(self.hw):
-                    if not getattr(self, "_focus_paused", False):
-                        if not getattr(self.eng, "paused", False):
-                            self._focus_paused = True
-                            self.eng.set_paused(True)
+                    # 只在「第一次失焦」时打一条。原来这条挂在 `if not _focus_paused`
+                    # 里面：引擎已被 F10 / 测谎暂停时 `_focus_paused` 永远是 False，
+                    # 于是每帧（10Hz）都打一次「游戏不在前台」，实测爆了 414 条。
+                    if (not getattr(self, "_focus_paused", False)
+                            and not getattr(self.eng, "paused", False)):
+                        self._focus_paused = True
+                        self.eng.set_paused(True)
+                    if not getattr(self, "_focus_lost_logged", False):
+                        self._focus_lost_logged = True
                         self.on_log("[焦点] 游戏不在前台（当前「%s」）：已暂停按键，"
                                     "切回游戏自动继续" % (title_of(fg) or "?"))
                     return
+                if getattr(self, "_focus_lost_logged", False):
+                    self._focus_lost_logged = False
                 if getattr(self, "_focus_paused", False):
-                    self._focus_paused = False
-                    self.eng.set_paused(False)
-                    self.on_log("[焦点] 已回到游戏：继续")
+                    # 2026-12-11 修：测谎期间焦点回来**不许**自动放开。
+                    # `_lie_hold` 时的暂停是 `_poll_lie` 设的，它要等确认框出现
+                    # 才恢复（`_lie_resume`）。这里无条件 `set_paused(False)`
+                    # 会把按键放开，人就在测谎界面上乱走、直接把测谎做废。
+                    if not getattr(self, "_lie_hold", False):
+                        self._focus_paused = False
+                        self.eng.set_paused(False)
+                        self.on_log("[焦点] 已回到游戏：继续")
             except Exception:
                 pass
         v = getattr(self.eng, "vision", None) if self.eng is not None else None
@@ -2890,6 +2903,9 @@ class HudWindow(QMainWindow):
         self._lie_hold = False
         if self.eng is None:
             return
+        # 测谎结束时焦点早就在游戏上了（确认框分支还专门判过前台），
+        # 别让失焦标记卡着，否则下一次真失焦时「是否已暂停」判断会错。
+        self._focus_paused = False
         self.eng.set_paused(False)
         self.title.setText("战斗中（恢复中…）")
         self.on_log("[测谎] 结束（%s）：恢复打怪" % why)

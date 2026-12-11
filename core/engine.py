@@ -115,6 +115,33 @@ def _dump_miss(path: str, tag: str, frames: int, miss: int, why: dict,
         pass
 
 
+def pick_sig(st: dict) -> tuple:
+    """`[锁]` 日志的去重签名（2026-12-11 精简日志用）。
+
+    只有**决策相关**的量化值进来：间距 dy 按 8px、选中距离按 16px 量化 ——
+    视觉本来就有 ±10px 抖动，不量化等于「差 1px 也算变化」，去重就失效了。
+
+    必须挡 inf：玩家未定位时 `pick_d` 是 inf（见 tracker.pick_target 注释），
+    `int(inf)` 会直接 OverflowError —— 被外层 except 吃掉就变成每帧
+    「[视] 锁敌异常」，日志比原来更糟。
+    """
+    _dym = st.get("dy_min")
+    _pdk = st.get("pick_d")
+
+    def _q(v, step):
+        if v is None:
+            return None
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return None
+        return int(v) // step if math.isfinite(v) else None
+
+    return (st["pool"], st["box"], st["turn"], st["far_same"], st["far_cut"],
+            st["stale"], _q(_dym, 8), st["got"], bool(st.get("hold")),
+            bool(st.get("drop")), _q(_pdk, 16), st.get("pick_side"))
+
+
 class NoopDriver:
     """只记录不按键的驱动（--live 不带 --send、GUI 未接管时用）。"""
 
@@ -557,9 +584,12 @@ class VisionEngine:
                 miss_run = 0
                 if getattr(res, "rescued", False):
                     prev_rescued += 1
-            # 每 10 秒落一次快照（文件 + 日志双写），不管丢没丢都写：
+            # 每 60 秒落一次快照（文件 + 日志双写），不管丢没丢都写：
             # 否则「零丢失」和「视觉线程没跑」在文件里长得一样。
-            if t - t_report >= 10.0:
+            # 2026-12-11 用户要求精简：10s → 60s。10 秒一条「零丢失」在 191 分钟的
+            # 实测里就是 1146 行；真出问题时先爆的是「[人] 连续 N 帧未找到 / 恢复」，
+            # 快照只是留底，不需要这么密。
+            if t - t_report >= 60.0:
                 t_report = t
                 _dump_miss(miss_path, "快照", frame_total, miss_total, miss_why,
                            prev_rescued)
@@ -674,29 +704,40 @@ class VisionEngine:
                         # 必须带上框外目标，否则 APPROACHING 永远进不去：
                         # 战斗层要「屏幕里有怪但还打不到」这件事，自己去判要不要走。
                         include_out_of_range=True, now=t)
-                    # 诊断：为什么「一只都选不到」（人站着不打怪）。0.5s 限流。
+                    # 诊断：为什么「一只都选不到」（人站着不打怪）。
+                    # 2026-12-11 用户要求精简：只在**结果有变化**时打（0.5s 下限），
+                    # 平稳时每 30s 一条心跳。原来固定 0.5s 一条 → 实测一局 8453 条，
+                    # 其中绝大多数是同一签名反复刷（池12 盒2 转身1 … → 选1），
+                    # 对排查零贡献，只是把 run.log 冲成 132 行/分。
+                    # dy_min 按 8px、pick_d 按 16px 量化：视觉本来就有 ±10px 抖动，
+                    # 不量化的话「差 1px」也算变化，等于没去重。
                     _st = getattr(self.tracker, "last_pick_stats", None)
-                    if _st and (t - getattr(self, "_pool_log_at", 0.0)) >= 0.5:
-                        self._pool_log_at = t
-                        self.log("[锁] 池%d 盒%d 转身%d 同层框外%d 切%d 陈旧%d "
-                                 "dy最小%s → 选%d%s%s" % (
-                                     _st["pool"], _st["box"], _st["turn"],
-                                     _st["far_same"], _st["far_cut"], _st["stale"],
-                                     "-" if _st["dy_min"] is None
-                                     else "%.0f" % _st["dy_min"], _st["got"],
-                                     # 选中那只的距离 + 在左/右侧：核对「够不够近、
-                                     # 有没有明明更近却先去追面朝方向那只」（2026-12-03）
-                                     # 玩家没定位时 distance 是 inf（2026-12-11），
-                                     # 直接 %.0f 会打出「近inf」，这里显式打成 `?`。
-                                     "" if not (
-                                         _st.get("pick_d") is not None
-                                         and math.isfinite(float(_st["pick_d"])))
-                                     else
-                                     "(近%.0f 在%s)" % (
-                                         _st["pick_d"],
-                                         "右" if _st.get("pick_side") == "right" else "左"),
-                                     " 持锁" if _st.get("hold")
-                                     else (" 解锁" if _st.get("drop") else "")))
+                    if _st:
+                        _sig = pick_sig(_st)
+                        _since = t - getattr(self, "_pool_log_at", 0.0)
+                        if ((_sig != getattr(self, "_pool_sig", None) and _since >= 0.5)
+                                or _since >= 30.0):
+                            self._pool_sig = _sig
+                            self._pool_log_at = t
+                            self.log("[锁] 池%d 盒%d 转身%d 同层框外%d 切%d 陈旧%d "
+                                     "dy最小%s → 选%d%s%s" % (
+                                         _st["pool"], _st["box"], _st["turn"],
+                                         _st["far_same"], _st["far_cut"], _st["stale"],
+                                         "-" if _st["dy_min"] is None
+                                         else "%.0f" % _st["dy_min"], _st["got"],
+                                         # 选中那只的距离 + 在左/右侧：核对「够不够近、
+                                         # 有没有明明更近却先去追面朝方向那只」（2026-12-03）
+                                         # 玩家没定位时 distance 是 inf（2026-12-11），
+                                         # 直接 %.0f 会打出「近inf」，这里显式打成 `?`。
+                                         "" if not (
+                                             _st.get("pick_d") is not None
+                                             and math.isfinite(float(_st["pick_d"])))
+                                         else
+                                         "(近%.0f 在%s)" % (
+                                             _st["pick_d"],
+                                             "右" if _st.get("pick_side") == "right" else "左"),
+                                         " 持锁" if _st.get("hold")
+                                         else (" 解锁" if _st.get("drop") else "")))
             except Exception as e:
                 self.log("[视] 锁敌异常: %s" % e)
 

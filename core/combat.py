@@ -935,7 +935,22 @@ class CombatFSM:
         # 实测一局 882 刀里只命中 27 刀（3%），而「怪已死、锚点外推贴边」正是
         # 空挥的来源之一。检测现在 20Hz，抖动前提消失；后摇内也不再重判（见
         # `_t_attack` 第 0 步），所以不再需要它兜断档。真复发再加回。
-        self._strikes = 0               # 出手计数（[出手] 日志用）
+        self._strikes = 0               # 出手计数（[出手] 汇总用）
+        # 出手日志（2026-12-11 用户要求精简）：正常刀**不逐刀打**，只累计，
+        # 每 60s 汇总一条。原来每刀一行（一局 4802 条，占 run.log 第二大头），
+        # 而 99% 的刀几何完全正常，逐条打等于把真正异常（转身键发失败）埋掉。
+        # `_hit_last` 留最近一刀的原文：真需要看「当拍锚点/溢出/观测年龄」时，
+        # 汇总行会把它带出来；probe_combat 也直接断言这个字段（不靠日志）。
+        self._hit_last = ""
+        self._hit_n = 0                 # 自上次汇总以来的刀数
+        self._hit_dsum = 0              # 距离总和（算均距）
+        self._hit_side = [0, 0]         # [朝右, 朝左]
+        self._hit_report_t = time.perf_counter()
+        # 状态迁移日志去重（2026-12-11）：同一对迁移 5s 内只打一行，窗口内
+        # 攒的重复次数补在行尾。抖动次数本身是关键指标（直接决定空挥），
+        # 不能简单丢掉，所以「去重」= 合并，不是删数。
+        self._st_t: Dict[tuple, float] = {}
+        self._st_dup: Dict[tuple, int] = {}
         # 上一刀真正打中的轨迹号（2026-12-11）。只为一件事：`_log_no_reach` 打「出框」
         # 时如果当前锁定的目标已经不是刚打的那个，那这条「出框」是被换目标伪造的
         # 假象（实测两局里的出框全是这种），必须标出来而不是混进空挥统计。
@@ -1067,7 +1082,22 @@ class CombatFSM:
     def enter(self, st: BotState) -> None:
         if st is not self.state:
             self.counters["state_changes"] += 1
-            self.log("[状态] %s → %s" % (self.state.value, st.value))
+            # 2026-12-11 用户要求精简：同一对迁移 5s 内只打一行。实测一局
+            # `攻击歼灭→巡逻中` 361 次、`攻击歼灭→靠近怪物` 235 次，每抖一次
+            # 都写一行 → 状态日志成第一噪音源。但抖动次数本身是决定空挥的
+            # 关键指标，所以是**合并**不是丢弃：窗口内攒的次数挂到下一行尾巴。
+            _prev = self.state.value
+            _key = (_prev, st.value)
+            _now = time.perf_counter()
+            _n = self._st_dup.get(_key, 0) + 1
+            if _now - self._st_t.get(_key, -1e9) >= 5.0:
+                self._st_t[_key] = _now
+                self._st_dup[_key] = 0
+                self.log("[状态] %s → %s%s"
+                         % (_prev, st.value,
+                            ("（5s 内 %d 次）" % _n) if _n > 1 else ""))
+            else:
+                self._st_dup[_key] = _n
         # 「上一刀打的是谁」只在**一次连续攻击**里有效（2026-12-11）。
         # 进/出 ATTACKING 的边界必须清空，否则两种情况会撒谎：
         #   · 刚进攻击态还没出手就出框 → 拿上一轮战斗的旧轨迹号，误报「换目标」；
@@ -1501,15 +1531,30 @@ class CombatFSM:
             except Exception:
                 pass
         self._strikes += 1
-        # 观测年龄要打出来：`attack_max_age` 就是「多旧的观测还允许挥刀」，
+        # 观测年龄要留下来：`attack_max_age` 就是「多旧的观测还允许挥刀」，
         # 没有它就分不清「这一刀打的是活怪」还是「对着外推的位置挥」。
         age = ("-" if t is None else
                "%.2fs前" % max(0.0, now - float(getattr(t, "last_update_ts", now))))
-        self.log("[出手] #%d 轨迹%s 距%d %s 锚(%d,%d) 溢出x%.0f y%.0f 观测%s 朝%s"
-                 % (self._strikes, getattr(t, "track_id", "-") or "-",
-                    int(float(getattr(t, "distance", 0.0) or 0.0)), side,
-                    anchor_of(t)[0], anchor_of(t)[1], ox, oy, age,
-                    "右" if want == "right" else "左"))
+        _dist = int(float(getattr(t, "distance", 0.0) or 0.0))
+        # 2026-12-11 用户要求精简：正常刀**不逐刀打**，只累计 + 记住最近一刀，
+        # 每 60s 汇总一条。一局 4802 条逐刀日志里 99% 几何正常，真正要看的是
+        # 「转身键发送失败」那种异常（上面分支照旧逐条打）；汇总行的「最近」
+        # 段保留当拍锚点/溢出/观测年龄，需要核对某刀时翻得到。
+        self._hit_last = ("#%d 轨迹%s 距%d %s 锚(%d,%d) 溢出x%.0f y%.0f 观测%s 朝%s"
+                          % (self._strikes, getattr(t, "track_id", "-") or "-",
+                             _dist, side, anchor_of(t)[0], anchor_of(t)[1], ox, oy, age,
+                             "右" if want == "right" else "左"))
+        self._hit_n += 1
+        self._hit_dsum += _dist
+        self._hit_side[0 if want == "right" else 1] += 1
+        if time.perf_counter() - self._hit_report_t >= 60.0:
+            self._hit_report_t = time.perf_counter()
+            self.log("[出手] 60s %d刀 均距%d 朝右%d 朝左%d | 最近 %s"
+                     % (self._hit_n, int(self._hit_dsum / max(1, self._hit_n)),
+                        self._hit_side[0], self._hit_side[1], self._hit_last))
+            self._hit_n = 0
+            self._hit_dsum = 0
+            self._hit_side = [0, 0]
         return True
 
     def _t_attack(self, ws: WorldState) -> None:

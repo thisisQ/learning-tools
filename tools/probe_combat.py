@@ -848,7 +848,10 @@ def _test_states(ck: Check) -> None:
     fsmH.tick()
     ck(fsmH.state is BotState.ATTACKING, "前盒内 → 保持 ATTACKING", fsmH.state)
     ck(("tap", "ctrl") in dH.seq(), "前盒内那一拍出手", dH.seq()[:3])
-    ck(any("[出手]" in s for s in logs_h), "出手要打 [出手] 日志")
+    # 2026-12-11 起正常刀不逐刀写日志（60s 汇总一条），本刀几何记在 `_hit_last`。
+    ck(" 前 " in getattr(fsmH, "_hit_last", ""),
+       "出手要记录本刀几何（_hit_last，供 60s 汇总/排查）",
+       [getattr(fsmH, "_hit_last", "")])
 
     # ② 前盒外、回身盒里 → 也认出「转身就能打到」，方向按目标侧
     fsmH.attack_cd_until = 0.0
@@ -909,26 +912,27 @@ def _test_states(ck: Check) -> None:
     fsmG.state = BotState.ATTACKING
     fsmG._reach_log_t = 0.0
 
-    # ① 前盒出手：日志带「前」+ 锚 + 溢出 0
+    # ① 前盒出手：记录带「前」+ 锚 + 溢出 0（2026-12-11 起存字段，不逐刀写日志）
     boxG["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120, track_id=7))
     fsmG.attack_cd_until = 0.0
     dG.clear()
+    logs_g.clear()
     fsmG.tick()
-    line = [s for s in logs_g if "[出手]" in s]
+    line = [fsmG._hit_last] if fsmG._hit_last else []
     ck(bool(line) and " 前 " in line[0] and "锚(820,440)" in line[0]
        and "溢出x0 y0" in line[0],
-       "前盒出手日志带 侧/锚/溢出（当拍几何）", line[:1])
+       "前盒出手记录带 侧/锚/溢出（当拍几何）", line[:1])
     ck(fsmG._last_hit_track == 7, "打中后记下这一刀的 track_id", fsmG._last_hit_track)
 
-    # ② 回身盒出手：日志写「后」，track_id 跟着更新
+    # ② 回身盒出手：记录写「后」，track_id 跟着更新
     fsmG.attack_cd_until = 0.0
     logs_g.clear()
     boxG["ws"] = _ws_h(_tgt(anchor=(600, 440), distance=100, track_id=8,
                             relative_direction="left", needs_turn=True))
     dG.clear()
     fsmG.tick()
-    line = [s for s in logs_g if "[出手]" in s]
-    ck(bool(line) and " 后 " in line[0], "回身盒出手日志写「后」", line[:1])
+    line = [fsmG._hit_last] if fsmG._hit_last else []
+    ck(bool(line) and " 后 " in line[0], "回身盒出手记录写「后」", line[:1])
     ck(fsmG._last_hit_track == 8, "换了目标后 _last_hit_track 跟着更新")
 
     # ③ 退出时锁的已是别的目标 → 只写「换目标」，不产出「出框」
@@ -1148,8 +1152,9 @@ def _test_states(ck: Check) -> None:
     ck(taps[:2] == ["left", "ctrl"],
        "过冷却：先转身再出刀（顺序不能反）", taps[:3])
     ck(locks2 == ["left"], "锁朝向在出手之后调（不预告下一次转身）", locks2)
-    ck(any("[出手]" in s and "观测" in s for s in logsU),
-       "[出手] 带观测年龄（分辨打的是活怪还是尸体）", logsU[:1])
+    ck("观测" in getattr(fsmU, "_hit_last", ""),
+       "出手记录带观测年龄（分辨打的是活怪还是尸体）",
+       [getattr(fsmU, "_hit_last", "")])
 
     # 转身等待真的发生了（不是 0.04s 那种「发出去了但没翻完」）
     ck(fsmU.turn_wait >= 0.06, "turn_wait 至少 60ms（0.04 不够客户端翻完身）",
