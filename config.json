@@ -56,11 +56,10 @@
     "dead": 0.5,
     "esc_thr": 0.03,
     "esc_hz": 5.0,
-    "esc_cooldown": 3.0,
-    "unimonitor_exe": "C:/Users/43432/Desktop/冒险岛资源/UnifiedMonitor_v1.3.2_win64/UnifiedMonitor/UnifiedMonitor.exe"
+    "esc_cooldown": 3.0
   },
   "skills": {
-    "active": "ranged"
+    "active": "melee"
   },
   "yolo": {
     "model_path": "E:/wbspace/newtools/models/mob_wz_v6.onnx",

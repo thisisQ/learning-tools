@@ -77,10 +77,9 @@ LIE_POLL_DT = 0.1     # 检测间隔（秒）。确认框实测只存在 0.65s�
                       # 5Hz 只够采 3 次，10Hz 提到 6 次；单次 match 3~4ms，10Hz 占 4% 单核
 LIE_HOLD_MAX = 40.0   # 兜底：提示 2.6s + 测谎 18~22s + 结果框，40s 一定够
 
-# 测谎程序（UnifiedMonitor）。它启动后自己加载 11s 模型，然后作为客户端连 24910；
-# 路径放盘上共享资源目录，不复制进仓库（版本会更新，两处不同步更麻烦）。
-DEFAULT_UNIMONITOR = (r"C:/Users/43432/Desktop/冒险岛资源/"
-                      r"UnifiedMonitor_v1.3.2_win64/UnifiedMonitor/UnifiedMonitor.exe")
+# 测谎程序（UnifiedMonitor）2026-12-11 起**由用户手动启动**，脚本不再拉起它
+# （原来这里有个 DEFAULT_UNIMONITOR 路径 + subprocess.Popen，已删）。
+# 脚本只负责在 24910 监听，等它自己连进来；没连上就不许点「启动」。
 
 GREEN = (110, 220, 110)
 RED = (90, 90, 235)
@@ -1917,8 +1916,8 @@ class HudWindow(QMainWindow):
         self._driver = None                  # 打怪与测谎共用的 InputDriver（提前打开 COM5）
         self._bridge = None                  # core.liebridge.Bridge 实例
         self._lie_watcher = None             # 桥接的确认框检测（负责按 ESC）
-        self._lie_wait: Optional[QTimer] = None    # 等 UnityMonitor 连上
-        self._lie_ticks = 0
+        self._lie_wait: Optional[QTimer] = None    # 盯 UnityMonitor 连没连上（1s/10s）
+        self._lie_linked = False             # 上一次看到的连接状态（只在翻转时打日志）
         self._labels: Dict[str, QLabel] = {}
         self._view_img = None                # 最近一帧（原始像素），贴图时按控件尺寸缩放
         self._cur_map: Optional[int] = None
@@ -2507,7 +2506,6 @@ class HudWindow(QMainWindow):
                     % (host, port, geom.title,
                        "只记录不动鼠标" if dry
                        else "Pico " + str(getattr(self._driver, "port", "?"))))
-        self._spawn_unimonitor(lie)
         self._lie_wait = QTimer(self)
         self._lie_wait.timeout.connect(self._poll_bridge_link)
         self._lie_wait.start(1000)
@@ -2543,25 +2541,13 @@ class HudWindow(QMainWindow):
         self._driver = d
         self.on_log("[测谎] Pico 就绪：%s（打怪与测谎共用这一个串口）" % d.port)
 
-    def _spawn_unimonitor(self, lie: dict) -> None:
-        exe = os.path.normpath(lie.get("unimonitor_exe") or DEFAULT_UNIMONITOR)
-        if not os.path.isfile(exe):
-            self.on_log("[测谎] 找不到测谎程序：%s" % exe)
-            return
-        if (self._proc_running("UnifiedMonitorCore.exe")
-                or self._proc_running("UnifiedMonitor.exe")):
-            self.on_log("[测谎] 测谎程序已在运行，不重复启动")
-            return
-        try:
-            subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
-        except Exception as e:
-            self.on_log("[测谎] 启动测谎程序失败：%s" % e)
-            return
-        self.on_log("[测谎] 已启动测谎程序（模型加载约 11s，加载完会自己连 24910）")
-
     @staticmethod
     def _proc_running(name: str) -> bool:
-        """按映像名查进程。tasklist 带 CREATE_NO_WINDOW，pythonw 下不会闪黑框。"""
+        """按映像名查进程。tasklist 带 CREATE_NO_WINDOW，pythonw 下不会闪黑框。
+
+        2026-12-11 起它只被「启动前闸门」用（原来还被 `_spawn_unimonitor` 用来
+        避免重复启动，那套自动拉起已按用户要求删除）。
+        """
         try:
             out = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq " + name, "/NH"],
@@ -2572,22 +2558,58 @@ class HudWindow(QMainWindow):
             return False
 
     def _poll_bridge_link(self) -> None:
-        """1Hz 看 UnityMonitor 连上没有：n_conn>0 且收到过包（它每 2s 一条 ping）。"""
+        """盯着 UnifiedMonitor 连没连上：n_conn>0 且收到过包（它每 2s 一条 ping）。
+
+        2026-12-11 测谎程序改由用户手动启动后，连接时刻不确定 —— 原来「25s 没连上
+        就停表 + 写挂机不受影响」已经不成立（现在没连上会被启动闸门拦下）。改成
+        **一直盯**：没连上 1s 一次（你可能随时开测谎），连上后降到 10s 一次继续盯
+        掉线（测谎程序重启时日志不会永远停在「已连上」骗人）。只在状态翻转时打日志。
+        """
         br = self._bridge
         if br is None:
             if self._lie_wait is not None:
                 self._lie_wait.stop()
             return
-        if br.n_conn > 0 and br.n_rx > 0:
-            self.on_log("[测谎] UnityMonitor 已连上桥接（rx=%d）：测谎一弹就能接管"
-                        % br.n_rx)
-            self._lie_wait.stop()
-            return
-        self._lie_ticks += 1
-        if self._lie_ticks >= 25:
-            self.on_log("[测谎] 等测谎程序连接超时（25s）：可能还在加载或没开，"
-                        "挂机不受影响")
-            self._lie_wait.stop()
+        linked = br.n_conn > 0 and br.n_rx > 0
+        if linked and not self._lie_linked:
+            self._lie_linked = True
+            self.on_log("[测谎] 已连上桥接（rx=%d）：现在可以点「启动」了" % br.n_rx)
+        elif not linked and self._lie_linked:
+            self._lie_linked = False
+            self.on_log("[测谎] 桥接断开（测谎程序关了或重启了）：点「启动」会被拦")
+        interval = 10000 if linked else 1000
+        if self._lie_wait is not None and self._lie_wait.interval() != interval:
+            self._lie_wait.setInterval(interval)
+
+    @staticmethod
+    def _lie_link_reason(lie: dict, br, driver, proc_alive: bool) -> Optional[str]:
+        """测谎链路没就绪的原因；返回 None 才允许点「启动」（2026-12-11 用户拍板）。
+
+        用户原话：「测谎不开就别开脚本；测谎没桥接上开发板也不要开」。
+        所以四个口径从近到远挨个查，**谁缺说谁**，不要笼统说一句「链路异常」：
+
+          1. 配置关了内嵌桥接 → 脚本根本没有接管能力；
+          2. 桥接没建起来（24910 被别的进程占了 / 桥接模块载入失败）；
+          3. `driver is None` → **Pico 没握手**（板子没插 / 固件没跑），下游断；
+          4. 进程不在 → **测谎软件没开**，上游断；
+          5. 进程在但 `n_conn/n_rx` 是 0 → 开了还没连上（模型加载约 11s）。
+
+        纯函数（不碰 self、不查进程）：进程存活由调用方传进来，方便自测每个分支。
+        """
+        if not (lie or {}).get("bridge", True):
+            return "配置关了内嵌桥接（lie.bridge=false），测谎没法接管"
+        if br is None:
+            return ("桥接没起来（24910 被别的程序占了，或桥接模块载入失败）"
+                    "—— 看上面 [测谎] 那几行日志")
+        if driver is None:
+            return ("Pico 没握手（板子没插 / 固件没跑）—— 插好开发板、"
+                    "确认固件在跑之后再开控制台")
+        if not proc_alive:
+            return "测谎软件没开 —— 先手动打开 UnifiedMonitor，等它加载完"
+        if br.n_conn <= 0 or br.n_rx <= 0:
+            return ("测谎软件开了但还没连上桥接（24910）—— 模型加载约 11s，"
+                    "等日志出现「已连上桥接」再点「启动」")
+        return None
 
     def start_vision(self) -> None:
         """点「启动」先只识别地图，**不操作角色**（用户 2026-12-03）。
@@ -2601,6 +2623,16 @@ class HudWindow(QMainWindow):
         启动后才动作（不自动跑）：先确认窗口还在，找不到就当场说清楚 ——
         允许"先开控制台、后开游戏"的顺序。
         """
+        # 启动闸门（2026-12-11 用户拍板 1·2）：测谎软件没开、或链路没通到开发板，
+        # **一律不许启动**。放在最前面 —— 连窗口都不用找，先把「有没有接管能力」
+        # 说清楚，免得人看着画面在跑、测谎弹出时却一动不动。
+        lie_why = self._lie_link_reason(
+            dict(self.cfg.get("lie") or {}), self._bridge, self._driver,
+            self._proc_running("UnifiedMonitor.exe")
+            or self._proc_running("UnifiedMonitorCore.exe"))
+        if lie_why:
+            self.on_log("[启] 不许启动：%s" % lie_why)
+            return
         if not self.hw:
             from core.window import find_by_keyword
             kw = (self.cfg.get("window") or {}).get("title_keyword", "冒险岛")
