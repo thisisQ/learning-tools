@@ -1,0 +1,128 @@
+{
+ "pet": "Item/Pet/5000006",
+ "equip": [
+  "Character/PetEquip/01802032"
+ ],
+ "frames": {
+  "move_0": {
+   "file": "move_0.png",
+   "w": 47,
+   "h": 40,
+   "anchor": [
+    20,
+    40
+   ],
+   "frame": "move/0"
+  },
+  "move_1": {
+   "file": "move_1.png",
+   "w": 45,
+   "h": 39,
+   "anchor": [
+    20,
+    39
+   ],
+   "frame": "move/1"
+  },
+  "move_2": {
+   "file": "move_2.png",
+   "w": 44,
+   "h": 38,
+   "anchor": [
+    20,
+    38
+   ],
+   "frame": "move/2"
+  },
+  "prone_1": {
+   "file": "prone_1.png",
+   "w": 47,
+   "h": 35,
+   "anchor": [
+    20,
+    35
+   ],
+   "frame": "prone/1"
+  },
+  "nap_1": {
+   "file": "nap_1.png",
+   "w": 51,
+   "h": 25,
+   "anchor": [
+    24,
+    23
+   ],
+   "frame": "nap/1"
+  },
+  "jump_0": {
+   "file": "jump_0.png",
+   "w": 45,
+   "h": 37,
+   "anchor": [
+    20,
+    39
+   ],
+   "frame": "jump/0"
+  },
+  "stand1_0": {
+   "file": "stand1_0.png",
+   "w": 41,
+   "h": 37,
+   "anchor": [
+    20,
+    37
+   ],
+   "frame": "stand1/0"
+  },
+  "eat_0": {
+   "file": "eat_0.png",
+   "w": 44,
+   "h": 37,
+   "anchor": [
+    20,
+    37
+   ],
+   "frame": "eat/0"
+  },
+  "hand_0": {
+   "file": "hand_0.png",
+   "w": 45,
+   "h": 37,
+   "anchor": [
+    21,
+    37
+   ],
+   "frame": "hand/0"
+  },
+  "hungry_0": {
+   "file": "hungry_0.png",
+   "w": 44,
+   "h": 34,
+   "anchor": [
+    19,
+    33
+   ],
+   "frame": "hungry/0"
+  },
+  "rise_1": {
+   "file": "rise_1.png",
+   "w": 37,
+   "h": 45,
+   "anchor": [
+    8,
+    45
+   ],
+   "frame": "rise/1"
+  },
+  "fly_1": {
+   "file": "fly_1.png",
+   "w": 44,
+   "h": 38,
+   "anchor": [
+    20,
+    38
+   ],
+   "frame": "fly/1"
+  }
+ }
+}

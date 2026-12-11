@@ -50,6 +50,12 @@ tools/lie/_tmp_*.png
 # data/wz_yolo 由 WZ_YOLO_Suite 的 generate_dataset 产出，不进仓库
 data/wz_yolo/
 data/yolo_mobs/
+
+# 雪犬训练素材（2026-12-11 用户要求长期保留）：**不要**加进任何忽略规则。
+# data/unpack_pet = 5000006 雪犬 + 01802032 装备的 rect/pivot/refs + 113 张图集页（1.9MB），
+#   解包源不可再生（客户端一升级就拿不到同一份），必须留在仓库里；
+# data/pet_sprite = 按 pivot 渲染好的 12 帧贴片 + index.json（56KB）。
+# 重建链：pet_meta.py → render_pet.py → paste_pets.py（v6 的 963MB 合成集由 paste_pets 重建）
 data/_yolo_test/
 runs/
 models/*.onnx

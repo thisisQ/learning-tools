@@ -1,0 +1,906 @@
+[
+ {
+  "key": "Item/Pet/5000006:0",
+  "tag": "snowdog",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\snowdog.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_7c8b1482ddd3557d622d300e924453a5.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802954:0",
+  "tag": "petequip_01802954",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802954.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802579:0",
+  "tag": "petequip_01802579",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802579.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802684:0",
+  "tag": "petequip_01802684",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802684.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802653:0",
+  "tag": "petequip_01802653",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802653.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802030:0",
+  "tag": "petequip_01802030",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802030.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802464:0",
+  "tag": "petequip_01802464",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802464.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802953:0",
+  "tag": "petequip_01802953",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802953.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802418:0",
+  "tag": "petequip_01802418",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802418.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802018:0",
+  "tag": "petequip_01802018",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802018.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802006:0",
+  "tag": "petequip_01802006",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802006.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802007:0",
+  "tag": "petequip_01802007",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802007.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802584:0",
+  "tag": "petequip_01802584",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802584.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802624:0",
+  "tag": "petequip_01802624",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802624.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802023:0",
+  "tag": "petequip_01802023",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802023.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802065:0",
+  "tag": "petequip_01802065",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802065.png",
+  "w": 512,
+  "h": 512,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802021:0",
+  "tag": "petequip_01802021",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802021.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802084:0",
+  "tag": "petequip_01802084",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802084.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802031:0",
+  "tag": "petequip_01802031",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802031.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01803151:0",
+  "tag": "petequip_01803151",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01803151.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802100:0",
+  "tag": "petequip_01802100",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802100.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802038:0",
+  "tag": "petequip_01802038",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802038.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802685:0",
+  "tag": "petequip_01802685",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802685.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802002:0",
+  "tag": "petequip_01802002",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802002.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802435:0",
+  "tag": "petequip_01802435",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802435.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802014:0",
+  "tag": "petequip_01802014",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802014.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802451:0",
+  "tag": "petequip_01802451",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802451.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802683:0",
+  "tag": "petequip_01802683",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802683.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802371:0",
+  "tag": "petequip_01802371",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802371.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802053:0",
+  "tag": "petequip_01802053",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802053.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802520:0",
+  "tag": "petequip_01802520",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802520.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802616:0",
+  "tag": "petequip_01802616",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802616.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802039:0",
+  "tag": "petequip_01802039",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802039.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802008:0",
+  "tag": "petequip_01802008",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802008.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802522:0",
+  "tag": "petequip_01802522",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802522.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802001:0",
+  "tag": "petequip_01802001",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802001.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802922:0",
+  "tag": "petequip_01802922",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802922.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802705:0",
+  "tag": "petequip_01802705",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802705.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802645:0",
+  "tag": "petequip_01802645",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802645.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802011:0",
+  "tag": "petequip_01802011",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802011.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802967:0",
+  "tag": "petequip_01802967",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802967.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802419:0",
+  "tag": "petequip_01802419",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802419.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802370:0",
+  "tag": "petequip_01802370",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802370.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802016:0",
+  "tag": "petequip_01802016",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802016.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802004:0",
+  "tag": "petequip_01802004",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802004.png",
+  "w": 512,
+  "h": 512,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802696:0",
+  "tag": "petequip_01802696",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802696.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802047:0",
+  "tag": "petequip_01802047",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802047.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01803148:0",
+  "tag": "petequip_01803148",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01803148.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802704:0",
+  "tag": "petequip_01802704",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802704.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802757:0",
+  "tag": "petequip_01802757",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802757.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802003:0",
+  "tag": "petequip_01802003",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802003.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802028:0",
+  "tag": "petequip_01802028",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802028.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802026:0",
+  "tag": "petequip_01802026",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802026.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802062:0",
+  "tag": "petequip_01802062",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802062.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802921:0",
+  "tag": "petequip_01802921",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802921.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802465:0",
+  "tag": "petequip_01802465",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802465.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802610:0",
+  "tag": "petequip_01802610",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802610.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802005:0",
+  "tag": "petequip_01802005",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802005.png",
+  "w": 512,
+  "h": 512,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802466:0",
+  "tag": "petequip_01802466",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802466.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802646:0",
+  "tag": "petequip_01802646",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802646.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802042:0",
+  "tag": "petequip_01802042",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802042.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802433:0",
+  "tag": "petequip_01802433",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802433.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802987:0",
+  "tag": "petequip_01802987",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802987.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802923:0",
+  "tag": "petequip_01802923",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802923.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802012:0",
+  "tag": "petequip_01802012",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802012.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802369:0",
+  "tag": "petequip_01802369",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802369.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802647:0",
+  "tag": "petequip_01802647",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802647.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802623:0",
+  "tag": "petequip_01802623",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802623.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802617:0",
+  "tag": "petequip_01802617",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802617.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802032:0",
+  "tag": "petequip_01802032",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802032.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802450:0",
+  "tag": "petequip_01802450",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802450.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802578:0",
+  "tag": "petequip_01802578",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802578.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802822:0",
+  "tag": "petequip_01802822",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802822.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802029:0",
+  "tag": "petequip_01802029",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802029.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802033:0",
+  "tag": "petequip_01802033",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802033.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802054:0",
+  "tag": "petequip_01802054",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802054.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802695:0",
+  "tag": "petequip_01802695",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802695.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802045:0",
+  "tag": "petequip_01802045",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802045.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01803149:0",
+  "tag": "petequip_01803149",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01803149.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802434:0",
+  "tag": "petequip_01802434",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802434.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802068:0",
+  "tag": "petequip_01802068",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802068.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802759:0",
+  "tag": "petequip_01802759",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802759.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802521:0",
+  "tag": "petequip_01802521",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802521.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802703:0",
+  "tag": "petequip_01802703",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802703.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01803150:0",
+  "tag": "petequip_01803150",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01803150.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802580:0",
+  "tag": "petequip_01802580",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802580.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802609:0",
+  "tag": "petequip_01802609",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802609.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802015:0",
+  "tag": "petequip_01802015",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802015.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802025:0",
+  "tag": "petequip_01802025",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802025.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802034:0",
+  "tag": "petequip_01802034",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802034.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802036:0",
+  "tag": "petequip_01802036",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802036.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802009:0",
+  "tag": "petequip_01802009",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802009.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802024:0",
+  "tag": "petequip_01802024",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802024.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802618:0",
+  "tag": "petequip_01802618",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802618.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802020:0",
+  "tag": "petequip_01802020",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802020.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802955:0",
+  "tag": "petequip_01802955",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802955.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802019:0",
+  "tag": "petequip_01802019",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802019.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802067:0",
+  "tag": "petequip_01802067",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802067.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802013:0",
+  "tag": "petequip_01802013",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802013.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802017:0",
+  "tag": "petequip_01802017",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802017.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802452:0",
+  "tag": "petequip_01802452",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802452.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802697:0",
+  "tag": "petequip_01802697",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802697.png",
+  "w": 128,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802082:0",
+  "tag": "petequip_01802082",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802082.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802022:0",
+  "tag": "petequip_01802022",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802022.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802035:0",
+  "tag": "petequip_01802035",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802035.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802611:0",
+  "tag": "petequip_01802611",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802611.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802083:0",
+  "tag": "petequip_01802083",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802083.png",
+  "w": 64,
+  "h": 64,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802758:0",
+  "tag": "petequip_01802758",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802758.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802027:0",
+  "tag": "petequip_01802027",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802027.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802000:0",
+  "tag": "petequip_01802000",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802000.png",
+  "w": 256,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802037:0",
+  "tag": "petequip_01802037",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802037.png",
+  "w": 256,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802420:0",
+  "tag": "petequip_01802420",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802420.png",
+  "w": 128,
+  "h": 128,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ },
+ {
+  "key": "Character/PetEquip/01802010:0",
+  "tag": "petequip_01802010",
+  "png": "E:/wbspace/newtools/data/unpack_pet\\petequip_01802010.png",
+  "w": 512,
+  "h": 256,
+  "bundle": "spritesheet_20e010fab3671bb1376e25716a42edd6.bundle"
+ }
+]
