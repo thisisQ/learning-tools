@@ -57,3 +57,5 @@ models/*.classes.json
 logs/_mcp_*.log
 logs/_train_*.log
 logs/_pip_*.log
+/_*.jpg
+/_*.json
