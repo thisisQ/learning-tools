@@ -958,6 +958,24 @@ def _test_states(ck: Check) -> None:
     ck(fsmU.turn_wait >= 0.06, "turn_wait 至少 60ms（0.04 不够客户端翻完身）",
        fsmU.turn_wait)
 
+    # 13.1) 每刀无条件转身（2026-12-11 用户拍板 1）
+    #       旧代码是 `have = ...; if want != have: face()` —— have 是**读出来**的。
+    #       视觉一旦把当前朝向判反，want == have 成立就一个转身键都不发，
+    #       人物还在旧方向 → 背身挥空。现在 `face()` 幂等，每刀都发。
+    fsmX, boxX, dX, _pX = _mk_fsm()
+    fsmX.log = lambda s: None
+    fsmX.lock_facing = lambda want, sec: None
+    fsmX.state = BotState.ATTACKING
+    fsmX.attack_cd_until = 0.0
+    # 人「已经」朝左、怪也在左 → want == have，旧代码会跳过 face
+    boxX["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
+                          relative_direction="left"), facing=-1)
+    dX.clear()
+    fsmX.tick()
+    tapsX = [e[2] for e in dX.events if e[1] == "tap"]
+    ck(tapsX[:2] == ["left", "ctrl"],
+       "want == 读到的朝向时也照样发转身键（不信读数，只信指令）", tapsX[:3])
+
 
 def _test_hold(ck: Check) -> None:
     """定点守桩（文档外补丁）：桩位 + 半径 + 偏离回位。"""

@@ -411,19 +411,19 @@ def selftest() -> int:
     ck(r2.player_pos is None and r2.facing_direction == keep,
        "§7.3 丢人时 player_pos=None 且朝向沿用上一帧", r2.facing_direction)
 
-    # 5) §4.2 朝向仲裁
+    # 5) §4.2 朝向仲裁 —— 2026-12-11 起**视觉只产诊断值，不改 current_facing**。
+    #    current_facing 的唯一来源是 lock()（＝每刀下发的 face(want)）。
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    fe.arbitrate(0.90, 0.20, None, 0.0)
-    ck(fe.current_facing == "left", "§4.2 强置信度瞬时翻转（0.90 vs 0.20）", fe.current_facing)
-    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
+    f, _c, _l, vu = fe.arbitrate(0.90, 0.20, None, 0.0)
+    ck(fe.visual_facing == "left" and vu and fe.current_facing == "right" and f == "right",
+       "视觉高分只写诊断值 visual_facing=left，不碰 current_facing",
+       (fe.visual_facing, f, vu))
     fe.arbitrate(0.20, 0.90, None, 0.0)
-    ck(fe.current_facing == "right", "§4.2 反向强置信度同样瞬时", fe.current_facing)
-    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    fe.arbitrate(0.62, 0.58, None, 0.0)
-    first = fe.current_facing
-    fe.arbitrate(0.62, 0.58, None, 0.05)
-    ck(first == "right" and fe.current_facing == "left",
-       "§4.2 低分要连续 2 帧才翻（滞后滤波）", (first, fe.current_facing))
+    ck(fe.visual_facing == "right" and fe.current_facing == "right",
+       "反向高分同样只写诊断值", fe.visual_facing)
+    _f, _c, _l, vu = fe.arbitrate(0.40, 0.38, None, 0.0)
+    ck(not vu and fe.visual_facing == "right",
+       "分数不够（0.40/0.38）→ 视觉不投票，诊断值保持上一帧", (fe.visual_facing, vu))
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
     fe.lock("right", 0.45, now=0.0)
     f, _c, locked, _v = fe.arbitrate(0.99, 0.05, "left", 0.10)
@@ -431,27 +431,34 @@ def selftest() -> int:
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
     f, _c, _l, _v = fe.arbitrate(0.55, 0.52, "left", 0.0)
     ck(f == "left", "§4.3 按键旁路：分数不够也立刻翻", f)
-
-    # 5.2) 通吃（毒）模板拦截（2026-12-10）
-    #      实际踩的坑：left 模板裁成对称正脸，朝右也拿 1.000 → cand 恒 left 且命中
-    #      imm 瞬时翻转，按键/vx/保持三条兜底全被压死（实战「背身也照左挥」）。
+    # lock() 是 current_facing 的唯一来源 —— 它写的就是「最后一次真正发出去的 face(want)」
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    fe.current_facing = "right"
-    f, c, _l, vu = fe.arbitrate(1.000, 0.278, None, 0.0)
-    ck(f == "right" and not vu and fe.trap_hits == 1,
-       "毒模板（1.000/0.278）整票作废，不翻向、不投视觉票", (f, round(c, 2), vu))
+    fe.lock("left", 0.45, now=0.0)
+    ck(fe.current_facing == "left", "lock(facing) 直接钉住朝向（战斗路径的唯一来源）",
+       fe.current_facing)
+    fe.arbitrate(0.99, 0.05, None, 0.5)
+    ck(fe.current_facing == "left", "锁过期后视觉仍不改朝向（只更新诊断）", fe.current_facing)
+
+    # 5.2) 通吃（毒）模板拦截 —— 2026-12-11 判据修正：**两侧都高**才算。
+    #      旧判据「max>=0.995 且 min<=0.60」把左 0.9995 / 右 0.5126 这种
+    #      方向信息完全够用的正常票误杀了，之后视觉永久不投票、facing 死在默认值。
+    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
+    f, _c, _l, vu = fe.arbitrate(1.000, 0.980, None, 0.0)
+    ck(not vu and fe.trap_hits == 1 and fe.visual_facing is None,
+       "双高（1.000/0.980）判通吃：诊断票作废、不写 visual_facing",
+       (fe.trap_hits, vu, fe.visual_facing))
     ck(len(fe.warn_msgs) == 1 and "通吃" in fe.warn_msgs[0],
-       "毒模板会攒一条「通吃」告警给日志", fe.warn_msgs[:1])
-    fe.arbitrate(1.000, 0.278, None, 1.0)
+       "通吃会攒一条告警给日志", fe.warn_msgs[:1])
+    fe.arbitrate(1.000, 0.980, None, 1.0)
     ck(len(fe.warn_msgs) == 1, "5s 内同一条告警不重复（限流）", len(fe.warn_msgs))
     ck(fe.pop_warnings() and not fe.pop_warnings(), "pop_warnings 取走即清空")
 
-    # 真模板必须照常生效（别把「高分」一律当毒）
+    # 一侧满分 + 另一侧半血 = 有方向信息的正常形态，**必须不误杀**（实测常态）
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    fe.current_facing = "right"
-    f, _c, _l, vu = fe.arbitrate(0.92, 0.35, None, 0.0)
-    ck(f == "left" and vu and fe.trap_hits == 0,
-       "正常模板（0.92/0.35）仍瞬时翻转，不被误拦", (f, vu))
+    _f, _c, _l, vu = fe.arbitrate(0.9995, 0.5126, None, 0.0)
+    ck(fe.trap_hits == 0 and vu and fe.visual_facing == "left",
+       "一侧满分+另一侧半血（0.9995/0.5126）不算通吃，照常投诊断票",
+       (fe.trap_hits, vu, fe.visual_facing))
     # key_bonus 能把 0.90 抬到 1.02，通吃判据必须用**原始分**，否则每帧都误判
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
     fe.arbitrate(0.90, 0.20, "left", 0.0)

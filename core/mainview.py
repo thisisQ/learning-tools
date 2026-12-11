@@ -41,18 +41,18 @@ from . import skills
 MODE_PLATE = "plate"      # 02 §3.1 模式 1：名牌/勋章长条
 MODE_FULL = "full"        # 02 §3.1 模式 2：帽子到名牌的全身竖框
 
-# 02 §4.2 的四档门限（默认值，可被 config.mainview.facing 覆盖）
-FACE_VISIBLE = 0.60
+# 02 §4.2 的门限（默认值，可被 config.mainview.facing 覆盖）。
+# 2026-12-11 视觉降级为「只做诊断」后，瞬时翻转（imm_*）与滞后确认（confirm_frames）
+# 这两档不再存在 —— 它们的存在前提是「视觉能改朝向」，而这个前提已经被拿掉了。
 FACE_MIN_SCORE = 0.60
 FACE_MIN_MARGIN = 0.025
-FACE_IMM_SCORE = 0.75
-FACE_IMM_MARGIN = 0.10
-FACE_CONFIRM = 2
-# 通吃（毒）模板拦截（2026-12-10 文档外补丁，见 FacingEngine.arbitrate）
-# 一侧接近满分、另一侧却很低 —— 真实的方向模板做不到这点（满分＝这块像素就在画面里，
-# 与朝向无关）。典型是裁成了一颗左右对称的正脸：朝左朝右都 1.000。
-FACE_TRAP_SCORE = 0.995
-FACE_TRAP_LOW = 0.60
+# 通吃（毒）模板拦截（2026-12-10 补丁，判据 2026-12-11 修正）
+# 毒模板的特征是「两张模板对同一块像素都给高分」= 方向信息为零（左右对称的正脸、
+# 或者干脆是同一张贴图）。判据必须看**低的那一侧**：
+#   旧判据 max>=0.995 && min<=0.60 → 把「一侧满分 + 另一侧半血」这种**正常**情况
+#   也判成毒（实测左 0.9995 / 右 0.5126，方向信息其实完全够用），整票作废后
+#   视觉永久不投票，`facing` 死在默认值上。现在只看 min。
+FACE_TRAP_LOW = 0.90
 
 
 # --------------------------------------------------------------------------- 数据模型
@@ -407,23 +407,24 @@ class NametagModel:
 # --------------------------------------------------------------------------- 朝向引擎
 
 class FacingEngine:
-    """02 §4：四模态仲裁 + 双门限滞后 + §5 攻击动作锁。"""
+    """02 §4：朝向仲裁 + §5 攻击动作锁。
+
+    2026-12-11 起职责有变化：**视觉只产诊断值，不改朝向**（用户拍板 1+2）。
+    真正决定朝向的是 `lock()` 写入的指令值 —— 也就是 `CombatFSM._strike` 每刀
+    下发的 `face(want)`。所以这个类现在管的是「朝向状态 + 视觉观察窗口」。
+    """
 
     def __init__(self, fcfg: Optional[dict] = None, tpl_dir: str = "") -> None:
         c = fcfg or {}
-        self.visible = float(c.get("visible", FACE_VISIBLE))
         self.min_score = float(c.get("min_score", FACE_MIN_SCORE))
         self.min_margin = float(c.get("min_margin", FACE_MIN_MARGIN))
-        self.imm_score = float(c.get("imm_score", FACE_IMM_SCORE))
-        self.imm_margin = float(c.get("imm_margin", FACE_IMM_MARGIN))
-        self.confirm_frames = int(c.get("confirm_frames", FACE_CONFIRM))
         self.lock_sec = float(c.get("lock_sec", 0.45))
         self.key_immediate = bool(c.get("key_immediate", True))
         self.key_bonus = float(c.get("key_bonus", 0.12))
         self.vx_min = float(c.get("vx_min", 12.0))    # px/s，低于它当静止
         self.roi_pad = float(c.get("roi_pad", 1.6))
-        # 通吃模板拦截（2026-12-10）：一侧 ≥trap_score 而另一侧 ≤trap_low 的票整票作废
-        self.trap_score = float(c.get("trap_score", FACE_TRAP_SCORE))
+        # 通吃模板拦截（判据 2026-12-11 修正）：**两侧都 ≥trap_low** 才算无方向信息。
+        # 旧判据「一侧高 + 另一侧低」是误杀 —— 那恰恰是有方向信息的正常形态。
         self.trap_low = float(c.get("trap_low", FACE_TRAP_LOW))
         self.trap_hits = 0
         self._trap_log_t = -1e9
@@ -431,9 +432,12 @@ class FacingEngine:
 
         self.current_facing = "right"
         self.confidence = 0.0
+        # 视觉方向只做诊断（2026-12-11 用户拍板：视觉不参与战斗决策）。
+        # 战斗路径读的是 current_facing = 「最后一次下发的 face(want)」，
+        # 它幂等且每刀都发，所以一定等于真实朝向；视觉只留个观察窗口。
+        self.visual_facing: Optional[str] = None
+        self.visual_conf = 0.0
         self.lock_until = 0.0
-        self._pending_dir: Optional[str] = None
-        self._pending_count = 0
         self._last_pos: Optional[Tuple[float, float]] = None
         self._last_ts: Optional[float] = None
         self.vx = 0.0
@@ -507,12 +511,16 @@ class FacingEngine:
     # ---------------- §5.2 攻击动作锁
     def lock(self, facing: Optional[str] = None, duration_sec: Optional[float] = None,
              now: Optional[float] = None) -> None:
+        """把朝向钉在**指令值**上（2026-12-11 起这是 current_facing 的唯一来源）。
+
+        调用方是 `CombatFSM._strike`：每刀都 `face(want)` 之后再 `lock(want)`，
+        所以 current_facing 恒等于最后一次真正发出去的方向键，不存在「视觉猜错」
+        或「外推漂移」的空间 —— 战斗路径的 `ws.facing` 因此可以无条件信任。
+        """
         t = time.perf_counter() if now is None else float(now)
         dur = self.lock_sec if duration_sec is None else max(0.0, float(duration_sec))
         if facing in ("left", "right"):
             self.current_facing = facing
-        self._pending_dir = None
-        self._pending_count = 0
         self.lock_until = max(self.lock_until, t + dur)
 
     def is_locked(self, now: Optional[float] = None) -> bool:
@@ -538,81 +546,61 @@ class FacingEngine:
     def arbitrate(self, s_left: Optional[float], s_right: Optional[float],
                   key_dir: Optional[str] = None, now: Optional[float] = None
                   ) -> Tuple[str, float, bool, bool]:
-        """返回 (facing, confidence, locked, visual_used)。"""
+        """返回 (facing, confidence, locked, visual_used)。
+
+        2026-12-11（用户拍板 1+2）：**视觉票不再改写 current_facing**，
+        只更新诊断字段 visual_facing / visual_conf。战斗路径读的 current_facing
+        只有一个来源 —— 最后一次 `lock()`，也就是最后一次下发的 `face(want)`。
+
+        为什么敢这么切：`motion.face()` 是 30ms 的 tap 方向键，**幂等** ——
+        不管人物此刻朝哪，按一次 want 就一定转过去。所以「最后发出去的方向」
+        恒等于真实朝向。而视觉判朝向三轮都失败（对称正脸恒 1.000 / 头部特写
+        0.9995 vs 0.5126 —— 冒险岛头部左右共用同一张贴图，裁头永远没有方向信息）。
+        一个必然正确的指令，胜过一条猜了会错的视觉。
+        """
         t = time.perf_counter() if now is None else float(now)
         if t < self.lock_until:                      # §5.2：锁中一律不翻
             return self.current_facing, self.confidence, True, False
 
-        # §4.3 硬件旁路：方向键明确按下且与当前朝向相反 → 立刻翻转
+        # §4.3 硬件旁路：方向键明确按下 → 立刻翻转（玩家真按了键，这是真值，保留）
         if (self.key_immediate and key_dir in ("left", "right")
                 and key_dir != self.current_facing):
             self.current_facing = key_dir
             self.confidence = 1.0
-            self._pending_dir = None
-            self._pending_count = 0
             return self.current_facing, 1.0, False, False
 
-        # §4.2 通吃（毒）模板拦截 —— 必须在加 key_bonus **之前**用原始分判
-        # （0.90 + 0.12 会被抬成 1.02，凭空造出一个「满分」）。
-        trap = False
+        visual_used = False
         if s_left is not None and s_right is not None:
             sl_raw, sr_raw = float(s_left), float(s_right)
-            trap = (max(sl_raw, sr_raw) >= self.trap_score
-                    and min(sl_raw, sr_raw) <= self.trap_low)
-            if trap:
-                # 整票作废：不翻向、不投视觉票，自然落到下面的「按键 > 运动学 > 保持」
+            # 通吃（毒）模板：**两侧都高** → 方向信息为零。只看低的那一侧，
+            # 因为「一侧满分 + 另一侧半血」恰恰是有方向信息的正常形态（实测常态）。
+            if min(sl_raw, sr_raw) >= self.trap_low:
                 self.trap_hits += 1
-                self.confidence = min(self.confidence, 0.35)
-                # 清掉正在攒的翻转票：毒模板攒的 2 帧「确认」也是毒票，
-                # 留着会在视觉恢复后第一帧把朝向带歪。
-                self._pending_dir = None
-                self._pending_count = 0
+                self.visual_facing = None
+                self.visual_conf = min(sl_raw, sr_raw)
                 if t - self._trap_log_t >= 5.0:
                     self._trap_log_t = t
                     self.warn_msgs.append(
-                        "[朝] 模板通吃 左%.2f/右%.2f，方向信息为零 → 视觉票作废"
-                        "（建议按固定几何重裁左右模板）" % (sl_raw, sr_raw))
+                        "[朝] 模板通吃 左%.2f/右%.2f，两侧都高 → 方向信息为零，仅诊断"
+                        % (sl_raw, sr_raw))
                     del self.warn_msgs[:-6]
-        if s_left is not None and s_right is not None and not trap:
-            sl, sr = float(s_left), float(s_right)
-            if key_dir == "left":
-                sl += self.key_bonus
-            elif key_dir == "right":
-                sr += self.key_bonus
-            best = max(sl, sr)
-            diff = abs(sl - sr)
-            cand = "left" if sl > sr else "right"
+            else:
+                sl, sr = sl_raw, sr_raw
+                if key_dir == "left":
+                    sl += self.key_bonus
+                elif key_dir == "right":
+                    sr += self.key_bonus
+                best = max(sl, sr)
+                diff = abs(sl - sr)
+                if best >= self.min_score and diff >= self.min_margin:
+                    # 只记诊断：这是「视觉认为」的方向，不参与任何决策
+                    self.visual_facing = "left" if sl > sr else "right"
+                    self.visual_conf = max(0.3, min(1.0, best))
+                    visual_used = True
 
-            # 1) 强置信度瞬时翻转
-            if best >= self.imm_score and diff >= self.imm_margin:
-                self.current_facing = cand
-                self.confidence = max(0.5, min(1.0, best))
-                self._pending_dir = None
-                self._pending_count = 0
-                return self.current_facing, self.confidence, False, True
-
-            # 2) 常规滞后防抖
-            if best >= self.min_score and diff >= self.min_margin:
-                self.confidence = max(0.3, min(1.0, best))
-                if cand != self.current_facing:
-                    if self._pending_dir == cand:
-                        self._pending_count += 1
-                        if self._pending_count >= self.confirm_frames:
-                            self.current_facing = cand
-                            self._pending_count = 0
-                            self._pending_dir = None
-                    else:
-                        self._pending_dir = cand
-                        self._pending_count = 1
-                else:
-                    self._pending_dir = None
-                    self._pending_count = 0
-                return self.current_facing, self.confidence, False, True
-
-            # 3) 特征不可见 → 视觉不投票（文档 §4.2 的 VISIBLE 门槛）
-            self.confidence = min(self.confidence, 0.35)
-
-        # 4) 视觉不可用：按键 > 运动学 > 保持
+        # 视觉不可用时的兜底：按键 > 运动学 > 保持。
+        # 这两条只在**非战斗**时有意义 —— 每刀都 lock(want)，锁定期直接返回，
+        # 战斗期间走不到这里。
         if key_dir in ("left", "right"):
             if key_dir != self.current_facing:
                 self.current_facing = key_dir
@@ -623,7 +611,7 @@ class FacingEngine:
             if cand != self.current_facing:
                 self.current_facing = cand
                 self.confidence = 0.5
-        return self.current_facing, self.confidence, False, False
+        return self.current_facing, self.confidence, False, visual_used
 
     def pop_warnings(self) -> List[str]:
         """取走待打印的告警（通吃模板等）。FacingEngine 本身没有日志通道，
@@ -1148,11 +1136,13 @@ class MainViewDetector:
     def info(self) -> str:
         f = self.facing
         if f.has_visual:
-            fl = "左%d右%d %dx%d" % (len(f.tpl_left), len(f.tpl_right), f.tpl_w, f.tpl_h)
+            fl = "左%d右%d %dx%d（仅诊断，不参与决策）" % (
+                len(f.tpl_left), len(f.tpl_right), f.tpl_w, f.tpl_h)
             if f.tpl_warn:
                 fl += "（%s）" % f.tpl_warn
         else:
-            fl = "无（降级到按键/运动学）"
+            # 2026-12-11 起没有模板是**正常状态**：朝向由每刀下发的 face(want) 决定
+            fl = "无（正常：朝向＝每刀下发的 face(want)，视觉只做观察）"
             if f.tpl_warn:
                 fl += " %s" % f.tpl_warn
         return "%s | 朝向模板 %s | 粗搜 %.2fx 门限 %.2f 票≥%d 单块≥%.2f" % (

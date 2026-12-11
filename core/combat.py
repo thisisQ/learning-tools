@@ -1347,28 +1347,38 @@ class CombatFSM:
     def _strike(self, ws: WorldState, t, want: str, hold: bool = False) -> bool:
         """出手：**冷却判断 → 转身 → 攻击 → 锁朝向**，顺序是硬要求。
 
-        原来（以及 2026-12-10 抽出 `_strike` 时原样保留的）顺序是
-        `face()` / `lock_facing()` 写在冷却判断**前面**，用户实测「怪在背面也打」，
-        链路是三步：
+        第一版顺序把 `face()` / `lock_facing()` 写在冷却判断**前面**，用户实测
+        「怪在背面也打」，链路是三步：
 
           ① 上一刀还在僵直/冷却时进来，先发了 `face(want)` —— 游戏正在播攻击
              动作，这次转身键被吞掉，人物实际没转；
           ② 紧跟着的 `lock_facing(want)` 把视觉朝向**直接改写**成 want
-             （mainview.FacingEngine.lock → `current_facing = facing`，且锁定期内
-             `arbitrate()` 一律返回它、`visual_used=False`）；
-          ③ 下一拍 `ws.facing` 报的就是 want → `want == have` → 跳过 `face()` 直接
-             `attack()`，人其实还朝旧方向 → 背对着怪挥空气。
+             （mainview.FacingEngine.lock → `current_facing = facing`，
+             且锁定期内 `arbitrate()` 一律返回它、`visual_used=False`）；
+          ③ 下一拍 `ws.facing` 报的就是 want → 判定「已经在正确方向」→ 跳过
+             `face()` 直接 `attack()`，人其实还朝旧方向 → 背对着怪挥空气。
 
         现在：冷却期直接返回，**一个朝向相关的键都不发**；真到出手那一拍才转身、
         等 `turn_wait` 让客户端翻过来、再攻击，最后才锁朝向（锁只保护**这一刀**的
-        动作期，不该预告下一次转身）。
+        动作期，不该预告下一次转身）。而「已经在正确方向」这个判断已经整个删掉
+        （见下方注释），所以第 ③ 步那种「读错朝向 → 不发键」的路径也不存在了。
         """
         now = time.perf_counter()
         if now < self.attack_cd_until:
             return False
-        have = "right" if ws.facing >= 0 else "left"
-        if want != have:
-            self.motion.face(want)
+        # **无条件转身**（2026-12-11 用户拍板 1）。
+        #
+        # 原来这里是 `have = "right" if ws.facing >= 0 else "left"; if want != have: face()`，
+        # 想省掉一次 30ms 的 tap。但它把「朝向对不对」押在 `ws.facing` 读数上：
+        # 视觉一旦把当前朝向判反（毒模板恒 left / 头部模板被 trap 误杀后死在默认值），
+        # `want == have` 成立 → **一个转身键都不发** → 人物还在旧方向 → 背身挥空。
+        # 而 `motion.face()` 是幂等的：不管此刻朝哪，tap 一次 want 就一定转过去。
+        # 省 30ms 换整条故障链，不划算。
+        #
+        # 代价：每刀都等 turn_wait（默认 0.07s）。已确认过判断——先保朝向绝对不错，
+        # 实机如果觉得连击发涩，再单独调 turn_wait，不要动这里的顺序。
+        if self.motion.face(want):
+            # face() 返回 False（发送失败）就别白等 —— 这一刀打空也比卡 70ms 好
             time.sleep(self.turn_wait)
         self.motion.attack()
         self.attack_cd_until = time.perf_counter() + self.attack_delay

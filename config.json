@@ -70,5 +70,42 @@
     "iou": 0.45,
     "max_det": 64,
     "provider": "auto"
+  },
+  "action": {
+    "hp": {
+      "on": false,
+      "value": 70.0,
+      "key": ""
+    },
+    "mp": {
+      "on": false,
+      "value": 50.0,
+      "key": ""
+    },
+    "rapid1": {
+      "on": false,
+      "value": 1.0,
+      "key": ""
+    },
+    "rapid2": {
+      "on": false,
+      "value": 1.0,
+      "key": ""
+    },
+    "rapid3": {
+      "on": false,
+      "value": 1.0,
+      "key": ""
+    },
+    "rapid4": {
+      "on": false,
+      "value": 1.0,
+      "key": ""
+    },
+    "fixed": {
+      "atk": "ctrl",
+      "jump": "alt",
+      "dash": ""
+    }
   }
 }
