@@ -18,9 +18,33 @@ from PIL import Image
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SPRITE_DIR = os.path.join(ROOT, "data", "pet_sprite")
 
-PERSON_CLS = "7"
 MIN_IOU_BLOCK = 0.10      # 与已有标注框重叠超过这个比例就换位置
 CANDIDATES = 12
+
+
+def person_class(dataset_dir):
+    """主角色类号跟着 label 名走 —— 类顺序变了也不会静默贴错位置。
+
+    生成器（WZ_YOLO_Suite）只产 data.yaml，没有 classes.json；两者都认，
+    都找不到才退回 7（历史 v6 类表的位置），并明确报出来。
+    """
+    import yaml
+    names = None
+    p = os.path.join(dataset_dir, "classes.json")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            names = json.load(f).get("names")
+    if not names:
+        y = os.path.join(dataset_dir, "data.yaml")
+        if os.path.exists(y):
+            with open(y, encoding="utf-8") as f:
+                names = yaml.safe_load(f).get("names")
+    if isinstance(names, dict):
+        names = [names[k] for k in sorted(names, key=lambda v: int(v))]
+    if names and "主角色" in names:
+        return str(names.index("主角色"))
+    print("[warn] 找不到「主角色」类号，退回 7 —— 若类表不是 v6 顺序，雪犬会贴错位置")
+    return "7"
 
 
 def load_sprites():
@@ -71,6 +95,8 @@ def paste_one(canvas, sprite, anchor, ax, ay):
 def process(src, dst, limit=None):
     spr = load_sprites()
     names = list(spr)
+    person_cls = person_class(src)
+    print("[person] 主角色类号 = %s" % person_cls)
     log = []
     for split in ("train", "val"):
         os.makedirs(os.path.join(dst, "images", split), exist_ok=True)
@@ -91,7 +117,7 @@ def process(src, dst, limit=None):
             out_lbl = os.path.join(dst, "labels", split, stem + ".txt")
             shutil.copyfile(lbl, out_lbl) if os.path.exists(lbl) else None
 
-            persons = [b for b in boxes if b[0] == PERSON_CLS]
+            persons = [b for b in boxes if b[0] == person_cls]
             if not persons:
                 shutil.copyfile(src_img, out_img)
                 stat["skip_no_person"] += 1

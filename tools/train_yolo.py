@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""训练本图怪物检测器并导出 ONNX（运行时只依赖 onnxruntime，不依赖 ultralytics）。
+"""训练本图怪物检测器，产出 best.pt + classes.json（运行时由 core/yolo_matcher.py 加载）。
 
 为什么 imgsz 默认 960 而不是 640：
 本图怪只有 34~64 px（蓝蜗牛 35×34、木妖 62×51），1366 宽缩到 640 后只剩 16~30 px，
@@ -33,7 +33,6 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--name", default="mob7_v1")
     ap.add_argument("--device", default="0")
-    ap.add_argument("--no-export", action="store_true")
     args = ap.parse_args()
 
     import torch
@@ -77,23 +76,24 @@ def main() -> None:
     best = os.path.join(ROOT, "runs", "yolo", args.name, "weights", "best.pt")
     print("[train] best=%s" % best)
 
-    if args.no_export:
-        return
-    m = YOLO(best)
-    onnx = m.export(format="onnx", imgsz=args.imgsz, opset=12,
-                    simplify=True, dynamic=False, half=False)
+    # classes.json 是 class_id → mob_id 的唯一真值，运行时按它把检测框映射回怪种类。
+    # 这一步独立于任何导出：运行时吃 .pt，永远不再需要 onnx，但映射永远要。
     dst_dir = os.path.join(ROOT, "models")
     os.makedirs(dst_dir, exist_ok=True)
-    dst = os.path.join(dst_dir, "%s.onnx" % args.name)
-    shutil.copy2(onnx, dst)
-    print("[export] %s" % dst)
+    dst = os.path.join(dst_dir, "%s.pt" % args.name)
+    if os.path.exists(best):
+        shutil.copy2(best, dst)
+        print("[weights] %s" % dst)
+    else:
+        print("[weights] !! 没找到 %s" % best)
 
-    # classes.json 跟 onnx 放一起：class_id -> mob_id 的唯一真值，运行时按它映射
     src = os.path.join(os.path.dirname(args.data), "classes.json")
     if os.path.exists(src):
         shutil.copy2(src, os.path.join(dst_dir, "%s.classes.json" % args.name))
         with open(src, encoding="utf-8") as f:
             print("[classes] %s" % json.load(f))
+    else:
+        print("[classes] !! 缺 %s —— 运行时无法把 class_id 映射回 mob_id" % src)
     print("[done] %s" % dst)
 
 
