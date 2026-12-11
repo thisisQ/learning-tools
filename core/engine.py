@@ -56,6 +56,37 @@ SELF_IOU_MIN = 0.35
 SELF_PAD = 8.0
 
 
+def frame_limiter(cfg: dict):
+    """按 `config.capture.fps` 生成抓帧节流器，返回无参的 `wait()`。
+
+    为什么要有这个：视觉循环原来是 `while: cap.grab()` **裸跑**，能跑多快跑多快。
+    1366x768 的 BitBlt 单帧 5~10ms，等于白吃一个核；而下序检测链单帧要 8~20ms，
+    60fps（16.7ms）本来就追不上 —— 结果是队列里堆的全是滞后帧、fps 统计虚高。
+    用户 2026-12-12 把上限定到 30fps：识别/走位更新率 33ms 一帧，CPU 占用减半。
+
+    `fps <= 0` 视为不限速（保留旧行为，方便 A/B 对比）。
+    计时基准在 sleep **之后**刷新，所以实际周期 = max(1/fps, 抓帧耗时)，不随时间漂。
+    """
+    try:
+        # 不能写 `.get("fps", 60) or 0` —— None 会被 `or 0` 变成 0，然后被当成
+        # 「不限速」，静默吃满一个核。None / 脏值一律按默认 60，0 才是显式不限速。
+        fps = float((cfg.get("capture") or {}).get("fps", 60))
+    except (TypeError, ValueError, AttributeError):
+        fps = 60.0
+    period = (1.0 / fps) if fps > 0 else 0.0
+    last = [time.perf_counter()]
+
+    def wait() -> None:
+        if period <= 0.0:
+            return
+        gap = period - (time.perf_counter() - last[0])
+        if gap > 0:
+            time.sleep(gap)
+        last[0] = time.perf_counter()
+
+    return wait
+
+
 def strip_self_dets(dets, player_bbox, iou_min: float = SELF_IOU_MIN,
                     pad: float = SELF_PAD):
     """丢掉「把玩家自己整块包住」的检测，返回 (保留, 丢弃)。
@@ -531,6 +562,9 @@ class VisionEngine:
     def _loop(self) -> None:  # noqa: C901
         cnt = 0
         t_fps = time.perf_counter()
+        # 帧率上限（config.capture.fps）。原来这个配置项定义了但**没有任何地方读**，
+        # 循环是裸跑——降到 30fps 是用户 2026-12-12 的要求。
+        _limit = frame_limiter(self.cfg)
         # 人物丢失统计（纯观测，不改 mainview 判据）。
         # 注意：这里才是真正在跑的视觉循环 —— ui/hud.py 的 VisionWorker 是
         # 没有界面入口的旁路（_start_readonly），点「启动」走的是本类的 _loop。
@@ -553,6 +587,7 @@ class VisionEngine:
         self.log("[人] 统计 %s → %s" % (_miss_state, miss_path))
 
         while not self.stop_ev.is_set():
+            _limit()
             frame = self.cap.grab()
             if frame is None:
                 time.sleep(0.05)

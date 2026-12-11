@@ -1780,8 +1780,12 @@ class VisionWorker(QThread):
         t_fps = time.perf_counter()
         last_emit = 0.0
         t_start = time.perf_counter()
+        # 预览循环同样受 capture.fps 约束（与实战 VisionEngine._loop 口径一致）
+        from core.engine import frame_limiter
+        _limit = frame_limiter(cfg)
 
         while not self._stop:
+            _limit()
             frame = cap.grab()
             if frame is None:
                 time.sleep(0.05)

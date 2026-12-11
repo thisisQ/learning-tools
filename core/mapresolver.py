@@ -41,6 +41,23 @@ _FULLWIDTH_MAP = {
 }
 _ROMAN = str.maketrans("ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ", "1234567890")
 
+# 末尾的 ASCII 罗马数字（OCR 把 Ⅴ 读成 V 的兜底）。
+#
+# 实测（2026-12-12，用户走进东部岩山Ⅴ）：OCR 每帧都读出「东部岩山V」——
+# 大写 ASCII V，和小地图标题里的 Ⅴ 视觉上是同一个字形，模型必然这么认。
+# 而 `_ROMAN` 只映射 Unicode 罗马数字，归一结果是 `东部岩山V`，库里是
+# `东部岩山5` → 精确匹配不中、`family_of` 也缩不出族（两者 startswith 不成立）
+# → 指纹全库扫也够不到 0.55，表现成**整张图"识别不出来"**、日志只刷「未命中」。
+#
+# 只转**末尾**的 Roman 串：名字中间的 I/V/X 一律不动，避免把英文名改坏。
+# 库里另有 12 张图名字本身就是 ASCII 罗马数字（废都森林I / 森林迷宫V …），
+# 转换后与阿拉伯数字/Unicode 版本零撞车（332 张全库实测）。
+# 先长后短，否则 III 会先被 I 吃掉。
+_ROMAN_TAIL = (
+    ("VIII", 8), ("VII", 7), ("XII", 12), ("III", 3), ("XI", 11), ("VI", 6),
+    ("IV", 4), ("IX", 9), ("II", 2), ("V", 5), ("X", 10), ("I", 1),
+)
+
 # OCR 把尾部的罗马数字 Ⅰ（或 1）读成的形近字符。
 # 实测「射手训练场Ⅰ」在 1x/2x/3x/4x/6x 六种倍数下**全部**读成「射手训练场！」，
 # 置信度 0.83~0.84 —— 不是看不清，是模型稳定地认错。这里只用来"砍掉末尾再找主干"，
@@ -65,7 +82,13 @@ def norm_name(s: str) -> str:
             out.append(chr(ord(ch) - 0xFEE0))
         else:
             out.append(ch)
-    return "".join(out).translate(_ROMAN)
+    s = "".join(out).translate(_ROMAN)
+    # 末尾 ASCII 罗马数字 → 阿拉伯数字（见 _ROMAN_TAIL 的说明）。已经 translate
+    # 过的名字末尾是数字，不会二次命中；中间位置的 I/V/X 不受影响。
+    for tok, n in _ROMAN_TAIL:
+        if len(s) > len(tok) and s.endswith(tok):
+            return s[:-len(tok)] + str(n)
+    return s
 
 
 class MapResolver:
