@@ -56,6 +56,22 @@ SELF_IOU_MIN = 0.35
 SELF_PAD = 8.0
 
 
+_LOST_SEC = 0.5     # 人物丢失/恢复的日志去抖窗口（秒）。原来写死 5 帧 ≈ 0.5s@10fps
+
+
+def _capture_fps_raw(cfg: dict):
+    """读 `config.capture.fps` 的原始值；脏值 / 缺配置返回 None。
+
+    不能写 `.get("fps", 60) or 0` —— None 会被 `or 0` 变成 0，然后被当成
+    「不限速」，静默吃满一个核。所以这里把「读不出来」和「显式写 0」分开：
+    读不出来 → None，显式 0 / 负数 → 原值返回，交给调用方决定含义。
+    """
+    try:
+        return float((cfg.get("capture") or {}).get("fps", 60))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
 def frame_limiter(cfg: dict):
     """按 `config.capture.fps` 生成抓帧节流器，返回无参的 `wait()`。
 
@@ -67,11 +83,8 @@ def frame_limiter(cfg: dict):
     `fps <= 0` 视为不限速（保留旧行为，方便 A/B 对比）。
     计时基准在 sleep **之后**刷新，所以实际周期 = max(1/fps, 抓帧耗时)，不随时间漂。
     """
-    try:
-        # 不能写 `.get("fps", 60) or 0` —— None 会被 `or 0` 变成 0，然后被当成
-        # 「不限速」，静默吃满一个核。None / 脏值一律按默认 60，0 才是显式不限速。
-        fps = float((cfg.get("capture") or {}).get("fps", 60))
-    except (TypeError, ValueError, AttributeError):
+    fps = _capture_fps_raw(cfg)
+    if fps is None:          # 脏值/缺配置 → 回落默认 60，绝不是「不限速」
         fps = 60.0
     period = (1.0 / fps) if fps > 0 else 0.0
     last = [time.perf_counter()]
@@ -85,6 +98,20 @@ def frame_limiter(cfg: dict):
         last[0] = time.perf_counter()
 
     return wait
+
+
+def lost_frames(cfg: dict) -> int:
+    """连续丢多少帧算「已丢失」（按 `_LOST_SEC` 换算，至少 3 帧）。
+
+    原来 `engine` 里写死 `miss_run == 5`，本意是「连续约 0.5s 再报一条防刷屏」。
+    锁到 30fps 之后 5 帧只有 0.167s，短暂遮挡就会刷密 —— 所以按实际帧率换算。
+    不限速（`fps <= 0`）或读不出来时按 60fps 算（= 30 帧）：
+    宁可多等一会儿，也不要在高帧率下把日志刷爆。
+    """
+    fps = _capture_fps_raw(cfg)
+    if fps is None or fps <= 0:
+        fps = 60.0
+    return max(3, int(round(_LOST_SEC * fps)))
 
 
 def strip_self_dets(dets, player_bbox, iou_min: float = SELF_IOU_MIN,
@@ -565,6 +592,9 @@ class VisionEngine:
         # 帧率上限（config.capture.fps）。原来这个配置项定义了但**没有任何地方读**，
         # 循环是裸跑——降到 30fps 是用户 2026-12-12 的要求。
         _limit = frame_limiter(self.cfg)
+        # 丢失/恢复的日志去抖窗口按**实际帧率**换算，不再是写死的 5 帧：
+        # 锁 30fps 后 5 帧只有 0.167s，短暂遮挡就会把日志刷密。
+        _lost_n = lost_frames(self.cfg)
         # 人物丢失统计（纯观测，不改 mainview 判据）。
         # 注意：这里才是真正在跑的视觉循环 —— ui/hud.py 的 VisionWorker 是
         # 没有界面入口的旁路（_start_readonly），点「启动」走的是本类的 _loop。
@@ -599,7 +629,9 @@ class VisionEngine:
                 self.log("[视] 人物识别异常: %s" % e)
                 time.sleep(0.05)
                 continue
-            # 人物丢失：连续 5 帧（≈0.5s）才报一条，避免单帧刷屏。
+            # 人物丢失：连续约 0.5s（帧数按 fps 换算，见 lost_frames）才报一条，
+            # 避免单帧刷屏。丢失与恢复共用同一个 _lost_n —— 只改一处的话，
+            # 丢 5~14 帧会出现「没报丢失、却突然报一条恢复」的悬空日志。
             # 原因键带上 zone 兜底标志：zone=0 = 粗搜票数已凑够、跳过了六分区
             # 兜底 → 「假簇凑 2 票锁错位置」；zone=1 = 真跑过兜底。两类修法不同。
             frame_total += 1
@@ -611,10 +643,10 @@ class VisionEngine:
                 _zp = _rj.split("zone=")
                 _key = ("%s(zone=%s)" % (_why, _zp[1][:1])) if len(_zp) > 1 else _why
                 miss_why[_key] = miss_why.get(_key, 0) + 1
-                if miss_run == 5:
+                if miss_run == _lost_n:
                     self.log("[人] 连续 %d 帧未找到：%s" % (miss_run, _rj))
             else:
-                if miss_run >= 5:
+                if miss_run >= _lost_n:
                     self.log("[人] 恢复，本次连续丢失 %d 帧" % miss_run)
                 miss_run = 0
                 if getattr(res, "rescued", False):
