@@ -1235,6 +1235,112 @@ def _test_states(ck: Check) -> None:
     tapsY = [e[2] for e in dY.events if e[1] == "tap"]
     ck(tapsY[:2] == ["left", "ctrl"], "朝向事实超过 TTL → 强制真转身", tapsY[:3])
 
+    # 14) 长按连击（2026-12-12，`attack_mode="hold"`，文档外补丁）
+    #     这里只验**按键序列**与状态标记；「客户端按住会不会自己连砍」只能实机
+    #     按住 3s 数刀，离线无法断言（用户拍板：先验再切默认值）。
+    print("\n§5.3 长按连击（attack_mode=hold）")
+
+    def _mk_hold():
+        f, b, d, _p = _mk_fsm(attack_mode="hold")
+        f.log = lambda s: None
+        f.lock_facing = lambda want, sec: None
+        f.state = BotState.ATTACKING
+        f.attack_cd_until = 0.0
+        return f, b, d
+
+    fsmK, boxK, dK = _mk_hold()
+    ck(fsmK.attack_mode == "hold", "attack_mode 读成 hold", fsmK.attack_mode)
+    ck(fsmK._atk_down is False, "一开始没有按着攻击键", fsmK._atk_down)
+    boxK["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
+                          relative_direction="left"), facing=1)
+    dK.clear()
+    fsmK.tick()
+    ck(dK.seq() == [("tap", "left"), ("down", "ctrl")],
+       "起手：先转身 tap 再按住攻击键（不是 tap ctrl）", dK.seq())
+    ck(fsmK._atk_down is True and fsmK._atk_dir == "left",
+       "起手后标记为「按住 left」", (fsmK._atk_down, fsmK._atk_dir))
+
+    # 已按住且同向 → 一拍什么键都不发（这是长按的全部意义：脚本侧 0ms）
+    dK.clear()
+    fsmK.tick()
+    ck(dK.seq() == [], "已按住且同向：一拍零按键", dK.seq())
+
+    # 续命：距上次 KD ≥0.45s 补一枪（固件 2s 看门狗；KD 幂等）
+    fsmK._atk_kd_t = time.perf_counter() - 0.5
+    dK.clear()
+    fsmK.tick()
+    ck(dK.seq() == [("down", "ctrl")], "距上次 KD ≥0.45s → 补一枪续命", dK.seq())
+
+    # 换向：先松 → 再转 → 再按住（按着攻击键发方向键会被客户端吞掉）
+    boxK["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120,
+                            relative_direction="right"), facing=1)
+    dK.clear()
+    fsmK.tick()
+    ck(dK.seq()[:3] == [("up", "ctrl"), ("tap", "right"), ("down", "ctrl")],
+       "换向：先松攻击键 → 转身 → 再按住（绝不按着键转身）", dK.seq())
+    ck(fsmK._atk_breaks == 1, "换向断按计数 +1", fsmK._atk_breaks)
+
+    # 起手保护窗：刚起手 0.12s 内连续出盒也不退（这一刀还没打完，锚点抖是常态）
+    fsmK._atk_t0 = time.perf_counter()
+    fsmK._atk_miss = 0
+    boxK["ws"] = _ws_h(_tgt(anchor=(2000, 440), distance=120,
+                            relative_direction="right"), facing=1)
+    for _ in range(4):
+        fsmK.tick()
+    ck(fsmK.state is BotState.ATTACKING,
+       "起手保护窗内连续出盒也不退态", fsmK.state)
+
+    # 保护窗过后：连续 _ATK_MISS_N 拍出盒才退（单拍抖动不许断按）
+    fsmK._atk_t0 = time.perf_counter() - 1.0
+    fsmK._atk_miss = 0
+    dK.clear()
+    fsmK.tick()
+    ck(fsmK.state is BotState.ATTACKING, "出盒第 1 拍：忍着不退（去抖）", fsmK.state)
+    fsmK.tick()
+    ck(fsmK.state is BotState.ATTACKING, "出盒第 2 拍：仍不退", fsmK.state)
+    fsmK.tick()
+    ck(fsmK.state is not BotState.ATTACKING, "连续 3 拍出盒 → 退态", fsmK.state)
+    ck(("up", "ctrl") in dK.seq() and fsmK._atk_down is False,
+       "退态时已经松开攻击键（防卡键）", dK.seq())
+    ck(fsmK._atk_miss_exit >= 1, "缺帧退态计数 +1（判 _ATK_MISS_N 够不够）",
+       fsmK._atk_miss_exit)
+
+    # 离开 ATTACKING 立刻放键（怪死 / 改追 / 脱困全走 enter 这一个出口）
+    fsmK.state = BotState.ATTACKING
+    fsmK.attack_cd_until = 0.0
+    fsmK._atk_down = True
+    fsmK._atk_dir = "right"
+    fsmK._atk_t0 = time.perf_counter()
+    dK.clear()
+    fsmK.enter(BotState.APPROACHING)
+    ck(("up", "ctrl") in dK.seq() and fsmK._atk_down is False,
+       "enter() 离开 ATTACKING → 立刻松攻击键", dK.seq())
+
+    # 暂停：driver 的 release_all() 会把键松开，FSM 的标记必须同步清
+    #（2026-12-12 抓的静默失效：不清就「软件以为按着」→ 恢复后一条 KD 都不补）
+    fsmK._atk_down = True
+    fsmK._atk_dir = "right"
+    fsmK._atk_t0 = time.perf_counter()
+    dK.clear()
+    fsmK.on_pause(True)
+    ck(("up", "ctrl") in dK.seq() and fsmK._atk_down is False,
+       "on_pause(True) → 放键 + 清 _atk_down（否则恢复后哑火）", dK.seq())
+
+    # 默认必须还是 tap（用户 2026-12-12 拍板 1：验完长按连击再切）
+    fsmZ, boxZ, dZ, _pZ = _mk_fsm()
+    fsmZ.log = lambda s: None
+    fsmZ.lock_facing = lambda want, sec: None
+    fsmZ.state = BotState.ATTACKING
+    fsmZ.attack_cd_until = 0.0
+    boxZ["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
+                          relative_direction="left"), facing=1)
+    dZ.clear()
+    fsmZ.tick()
+    ck(fsmZ.attack_mode == "tap", "默认 attack_mode 仍是 tap（安全侧）", fsmZ.attack_mode)
+    ck(("tap", "ctrl") in dZ.seq() and ("down", "ctrl") not in dZ.seq()
+       and fsmZ._atk_down is False,
+       "tap 模式照旧走原子 PRESS，不留下按住状态", dZ.seq())
+
 
 def _test_hold(ck: Check) -> None:
     """定点守桩（文档外补丁）：桩位 + 半径 + 偏离回位。"""

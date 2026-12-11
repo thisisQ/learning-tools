@@ -227,6 +227,38 @@ class MotionController:
             return False
         return True
 
+    # ---------------------------------------------------- 长按攻击（2026-12-12）
+    # `attack_mode="hold"` 用的两个原语。单独开方法而不是给 `attack()` 加
+    # `hold=True` 参数：tap 路径是**原子**的（固件端 `PRESS` 按下抬起一气呵成），
+    # 混进「按了不松」的语义会让所有调用点都得重新审一遍自己的释放责任 ——
+    # 这类改动最容易漏出永久卡键，而卡键意味着人物无限挥砍、只能拔线。
+
+    def attack_down(self) -> bool:
+        """按住攻击键（不抬起）。抬起只由 `release_attack()` 负责。
+
+        续命由调用方（`CombatFSM._hold_tick`）按 0.45s 重发本方法：固件 2.0s
+        收不到任何命令会对所有按下的键 `release_all()`（`code.py:WATCHDOG`）。
+        `KD` 是幂等的，重发不会抖，只是刷新固件的 `last_cmd`。
+        """
+        try:
+            self.driver.key_down(self.attack_key)
+            return True
+        except Exception as e:
+            self.log("[动作] 按住攻击键失败: %s" % e)
+            return False
+
+    def release_attack(self) -> None:
+        """松攻击键。**无条件发** `KU`，不看软件以为自己按没按。
+
+        照 `release_dir()` 的教训写（2026-12-10）：串口丢一条命令后，软件记的
+        状态就和硬件对不上，任何「软件认为没按 → 跳过」的判断都会让键永久按着。
+        `KU` 幂等，多发一条约 1ms，换永不残留。
+        """
+        try:
+            self.driver.key_up(self.attack_key)
+        except Exception:
+            pass
+
     def pickup(self) -> bool:
         try:
             self.driver.tap(self.pickup_key, hold=0.06)

@@ -1034,6 +1034,15 @@ class CombatEngine:
         d = self.driver
         if d is not None and hasattr(d, "set_paused"):
             d.set_paused(self.paused)
+        # 状态机也要知道（2026-12-12）：长按模式下 driver 的 `release_all()` 会把攻击键
+        # 松掉，而 FSM 的 `_atk_down` 还停在 True —— 恢复后它会认为「还按着」→ 一条 `KD`
+        # 都不补 → 人站着不动，日志却全是正常起手。这条静默失效只有 hold 才有。
+        f = self.fsm
+        if f is not None and hasattr(f, "on_pause"):
+            try:
+                f.on_pause(self.paused)
+            except Exception as e:
+                self.log("[战] 通知状态机暂停失败：%s" % e)
         return self.paused
 
     def replan(self, stops: Optional[list] = None, mode: Optional[str] = None,
