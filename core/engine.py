@@ -383,6 +383,10 @@ class VisionEngine:
         `is_in_attack_range`，于是「怪落在身后盒」时走位不打断 → 人继续按着方向键
         朝怪走过去，走到脸上被撞才停（2026-12-03 用户实测）。走位目标是怪的位置，
         一旦越过怪就必然掉进身后的后盒，这条分支恰恰是贴脸的主因。
+
+        2026-12-11 起直接调 `ws.in_box_now(t)`：战斗线程的出手判定、`[打击] 出框`
+        日志、这里的走位打断**共用同一个公式**。之前它读的是视觉线程算好的 bool，
+        和战斗线程现算的溢出量对不上，才会出现「距 102 / 溢出 275」同屏打架。
         """
         ws = self.cache.get("ws")
         if ws is None or not getattr(ws, "player_found", False):
@@ -390,8 +394,7 @@ class VisionEngine:
         t = getattr(ws, "target", None)
         if t is None or not getattr(t, "is_fresh_for_attack", False):
             return False
-        return bool(getattr(t, "is_in_attack_range", False)
-                    or getattr(t, "needs_turn", False))
+        return bool(ws.in_box_now(t))
 
     # ------------------------------------------------------------------ 主循环
     def _loop(self) -> None:  # noqa: C901
@@ -575,7 +578,10 @@ class VisionEngine:
                 bias=(float(getattr(wpos, "bias_world", 0.0) or 0.0)
                       if wpos is not None else 0.0),
                 facing=1 if res.facing_direction == "right" else -1,
-                attack_rect=to_rect(res.attack_box), target=tgt)
+                # 回身盒一起进 WorldState：战斗线程的 `in_box_now()` 要用它算
+                # 「转身就能打到」，否则身后那只会被当成出框（2026-12-11）。
+                attack_rect=to_rect(res.attack_box),
+                rear_rect=to_rect(res.rear_attack_box), target=tgt)
             self.frame = frame
 
             cnt += 1

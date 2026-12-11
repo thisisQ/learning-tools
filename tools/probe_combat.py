@@ -647,22 +647,22 @@ def _test_states(ck: Check) -> None:
     i_hit = seq.index(("tap", "ctrl")) if ("tap", "ctrl") in seq else -1
     ck(0 <= i_turn < i_hit, "怪在身后先点方向转身再出手", (seq[:4], i_turn, i_hit))
 
-    # 4) 怪消失（2026-12-10 改）：**刚打完一刀**目标才消失 → 驻留补刀，不许走开。
-    #    原来是「立刻回 PATROLLING」——那是「打一下就走开」的直接来源之一。
+    # 4) 怪消失（2026-12-11 第 2 条改语义）：**后摇内不重判**。
+    #    刚打完一刀、目标就消失 → 保持 ATTACKING 发呆，不发键、不退态；
+    #    后摇一过目标仍无 → 立刻回 PATROLLING。补刀驻留已删，绝不补刀。
     box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
                            target=None, player_found=True)
-    fsm.attack_cd_until = 0.0
+    # 刻意**不清** attack_cd_until：上一步刚出过刀，冷却还在
+    ck(time.perf_counter() < fsm.attack_cd_until, "前置：此刻确实在后摇里")
     d.clear()
     fsm.tick()
     ck(fsm.state is BotState.ATTACKING,
-       "刚打完一刀目标就消失 → 驻留补刀（不再立刻回 PATROLLING）", fsm.state)
-    ck(("tap", "ctrl") in d.seq(), "驻留那一拍要真出刀")
-    # 窗口过期 + 目标仍无 → 必须退出，不能无限空挥
-    fsm._atk_alive_until = 0.0
+       "后摇内目标消失 → 不动（不提前退态、不重新判）", fsm.state)
+    ck(("tap", "ctrl") not in d.seq(), "后摇内不许补刀")
+    fsm.attack_cd_until = 0.0
     fsm.tick()
     ck(fsm.state is BotState.PATROLLING,
-       "驻留窗口过期且目标仍无 → 回 PATROLLING", fsm.state)
-    ck(fsm._atk_alive_until == 0.0, "回巡逻时驻留窗口已归零")
+       "后摇一过目标仍无 → 回 PATROLLING", fsm.state)
 
     # 5) 同层远处怪 → APPROACHING
     d.clear()
@@ -809,11 +809,8 @@ def _test_states(ck: Check) -> None:
     ck(fsmC.state is BotState.PATROLLING,
        "出框且跨层（脚底差 200）→ 回巡逻，不追头顶怪", fsmC.state)
 
-    # 11) 补刀驻留（2026-12-10 用户拍板 0.40s）
-    #     实跑日志：「打一下就走开」。7 种怪的图检测一批 257~536ms，tracker 靠
-    #     速度外推补帧，目标在「新鲜/过期」间抖，`fresh_target()` 一断档状态机就
-    #     静默退回巡逻。同时锚点观测滞后 0.4~0.5s，怪走两步就漂出盒 3~29px。
-    print("\n§2.3 补刀驻留（attack_hold_sec / 贴边容差）")
+    # 老用例的通用快照：前盒 BOX、不带 rear_rect → `in_box_now` 退回
+    # `is_in_attack_range / needs_turn` 两个 bool（离线用例的老语义，语义不变）。
     BOX = (300.0, 366.0, 560.0, 466.0)      # 前盒，宽 260 高 100
 
     def _ws(tgt, facing=1):
@@ -821,67 +818,78 @@ def _test_states(ck: Check) -> None:
                           world_pos=(100.0, 400.0), facing=facing,
                           attack_rect=BOX, target=tgt, player_found=True)
 
+    # 11) 当拍盒判定 / 后摇冻结 / 转身失败（2026-12-11 用户拍板 2·3·6）
+    #     补刀驻留（attack_hold_sec + 贴边容差）已随 3Hz 慢批一起删除：
+    #     882 刀里只命中 27 刀，却是「怪已死、锚点外推贴边」时的空挥入口。
+    print("\n§2.3 当拍盒判定（in_box_now）+ 后摇冻结 + 转身失败放弃")
+    FRONT = (700.0, 356.0, 960.0, 456.0)      # 朝右前盒：reach_x=260
+    REAR = (440.0, 356.0, 700.0, 456.0)       # 回身盒 = 转身之后的前盒
+
+    def _ws_h(tgt, facing=1):
+        return WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
+                          world_pos=(100.0, 400.0), facing=facing,
+                          attack_rect=FRONT, rear_rect=REAR,
+                          target=tgt, player_found=True)
+
     logs_h: List[str] = []
     fsmH, boxH, dH, _pH = _mk_fsm()
     fsmH.log = logs_h.append
     fsmH.state = BotState.ATTACKING
-    boxH["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120))
+
+    # ① 锚点落在前盒里 → 正常出手
+    boxH["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120))
     dH.clear()
     fsmH.tick()
-    ck(fsmH.state is BotState.ATTACKING, "驻留：盒内可打 → 保持 ATTACKING", fsmH.state)
-    ck(("tap", "ctrl") in dH.seq(), "驻留：盒内那一拍正常出手", dH.seq()[:3])
-    ck(fsmH._atk_alive_until > time.perf_counter(),
-       "驻留：can_reach 命中一次 → 窗口已开")
-    ck(any("[出手]" in s for s in logs_h), "出手要打 [出手] 日志（原来一次不记）")
+    ck(fsmH.state is BotState.ATTACKING, "前盒内 → 保持 ATTACKING", fsmH.state)
+    ck(("tap", "ctrl") in dH.seq(), "前盒内那一拍出手", dH.seq()[:3])
+    ck(any("[出手]" in s for s in logs_h), "出手要打 [出手] 日志")
 
-    # 目标整体断档（fresh_target → None）→ 窗口内继续补刀，不许掉巡逻走开
+    # ② 前盒外、回身盒里 → 也认出「转身就能打到」，方向按目标侧
     fsmH.attack_cd_until = 0.0
-    boxH["ws"] = _ws(None)
+    boxH["ws"] = _ws_h(_tgt(anchor=(650, 440), distance=50, relative_direction="left"))
     dH.clear()
     fsmH.tick()
-    ck(fsmH.state is BotState.ATTACKING,
-       "驻留：目标断档 → 仍在攻击态（治「打一下就走去」）", fsmH.state)
-    ck(("tap", "ctrl") in dH.seq(), "驻留：断档那一拍照样出刀", dH.seq()[:3])
-    ck(any("驻留补刀" in s for s in logs_h), "驻留补刀要在日志里标出来")
+    ck(fsmH.state is BotState.ATTACKING, "回身盒内 → 也认「能打」（不算出框）", fsmH.state)
+    ck(("tap", "left") in dH.seq() and ("tap", "ctrl") in dH.seq(),
+       "回身盒目标：先转身再出手", dH.seq()[:4])
 
-    # 贴边出盒（溢出 20px）→ 仍在窗口内，继续打
+    # ③ 两盒外 → 立刻退出，且日志与闸门同源（溢出拿两个盒里更近的那个算）
     fsmH.attack_cd_until = 0.0
-    boxH["ws"] = _ws(_tgt(is_in_attack_range=False, anchor=(280, 440), distance=140))
+    fsmH._reach_log_t = 0.0
+    logs_h.clear()
+    boxH["ws"] = _ws_h(_tgt(is_in_attack_range=True, anchor=(200, 440), distance=520))
     dH.clear()
     fsmH.tick()
-    ck(fsmH.state is BotState.ATTACKING, "驻留：贴边出盒 20px → 不退出", fsmH.state)
-    ck(("tap", "ctrl") in dH.seq(), "驻留：贴边那一拍仍出刀", dH.seq()[:3])
+    ck(fsmH.state is not BotState.ATTACKING, "两盒外 → 立刻退出攻击态", fsmH.state)
+    ck(("tap", "ctrl") not in dH.seq(), "出框那一拍不许发攻击键", dH.seq()[:3])
+    hit = [s for s in logs_h if "[打击] 出框" in s]
+    ck(bool(hit) and "溢出 x240" in hit[0],
+       "出框日志的溢出 = 回身盒 440 − 锚 200（与闸门同一个公式）", hit[:1])
 
-    # 真离远（溢出 340px）→ 立刻退，不许空挥（05 §2 原规则）
+    # ④ 后摇冻结（第 2 条）：出刀之后、冷却期间目标跑出盒 → 什么都不做
+    fsmH.state = BotState.ATTACKING      # ③ 退到了 APPROACHING，先拉回来
     fsmH.attack_cd_until = 0.0
-    boxH["ws"] = _ws(_tgt(is_in_attack_range=False, distance=400,
-                          center=(900, 440), anchor=(900, 440)))
-    dH.clear()
+    boxH["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120))
     fsmH.tick()
-    ck(fsmH.state is not BotState.ATTACKING,
-       "离远 340px → 立刻退出攻击态（驻留不能变成无限空挥）", fsmH.state)
-    ck(fsmH._atk_alive_until == 0.0, "退出时驻留窗口要归零")
+    ck(time.perf_counter() < fsmH.attack_cd_until, "前置：刚出过刀、还在后摇")
+    boxH["ws"] = _ws_h(_tgt(anchor=(200, 440), distance=520))
+    dH.clear()
+    logs_h.clear()
+    fsmH.tick()
+    ck(fsmH.state is BotState.ATTACKING, "后摇内目标跑远 → 也不退态", fsmH.state)
+    ck(not dH.seq(), "后摇内一个键都不发", dH.seq()[:3])
+    ck(not any("[打击] 出框" in s for s in logs_h), "后摇内不写「出框」噪音")
 
-    # 窗口到期 → 断档也必须退（不续期）
-    fsmT, boxT, dT, _pT = _mk_fsm(attack_hold_sec=0.10)
-    fsmT.state = BotState.ATTACKING
-    boxT["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120))
-    fsmT.tick()
-    ck(fsmT.state is BotState.ATTACKING, "短窗口：先正常出手")
-    time.sleep(0.16)
-    boxT["ws"] = _ws(None)
-    fsmT.tick()
-    ck(fsmT.state is not BotState.ATTACKING,
-       "短窗口：0.16s 后断档 → 退出（补刀不续期，不无限空挥）", fsmT.state)
-
-    # enter(PATROLLING) 后窗口必须清掉：否则下次刚进攻击态白吃 0.4s 空挥
-    fsmE, boxE, dE, _pE = _mk_fsm()
-    fsmE.state = BotState.ATTACKING
-    boxE["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120))
-    fsmE.tick()
-    ck(fsmE._atk_alive_until > 0.0, "切走前：窗口是开的")
-    fsmE.enter(BotState.PATROLLING)
-    ck(fsmE._atk_alive_until == 0.0, "切出攻击态 → 窗口立即归零")
+    # ⑤ 转身键发不出去 → 放弃这一刀（第 6 条），不许背身空挥
+    fsmF, boxF, dF, _pF = _mk_fsm()
+    fsmF.state = BotState.ATTACKING
+    fsmF.motion.face = lambda *a, **kw: False
+    boxF["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120))
+    dF.clear()
+    fsmF.tick()
+    ck(("tap", "ctrl") not in dF.seq(), "face() 失败 → 不发攻击键（不背身空挥）", dF.seq()[:3])
+    ck(fsmF.attack_cd_until - time.perf_counter() < 0.1,
+       "face() 失败 → 只压 0.05s 冷却，下一拍立刻重试")
 
     # 12) 跨帧换人竞态（实跑日志挖出来的）
     #     `interrupt_check` 用视觉帧 A 返回 True 打断走位，下一拍 `_read()` 拿到
