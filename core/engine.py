@@ -178,6 +178,7 @@ class VisionEngine:
         # 再多缩一层只省几毫秒，却会因为"这帧没看见"而永久漏掉一个怪种。
         self.map_mobs: Optional[set] = None
         self._mob_logged = False        # 「本图怪种」那条日志每次换图只打一次
+        self._yp_n = 0                    # 最近一批 YOLO 认出几个主角色框（诊断）
         self.frame = None                 # 最新原始帧（GUI 拿去标注）
         self.mm_result = None
         self.mapid: Optional[int] = None
@@ -403,20 +404,28 @@ class VisionEngine:
           · 回收      轨迹被回收次数（断联重起号的量）
           · 新号      新建轨迹数（正常进屏也会有，和回收一起看）
           · 滤自身N   被 `_strip_self_dets` 挡掉的「主角被检成怪」个数（最高分）
+          · 主角色N   本批 YOLO 认出类 7 的批次数
 
         「滤自身」这条原来是只统计不拦截（2026-12-11 上午 8 帧对拍 0 命中，
         以为现象不存在）。同日下午连续录 100s / 500 帧后**证伪**：与玩家框
         IoU≥0.35 共 68 次，最高分 0.939、最大 IoU 0.64，看图确认框住的正是
         用户自己的白衣服身体 —— 于是改成真过滤，这里只留计数做回归观察。
+
+        2026-12-11 晚：类 7「主角色」上线后，「自己」在 `yolo_matcher.detect`
+        里就被分流进 `player_dets`，压根不进 `detections`。所以「滤自身」这个
+        计数器现在只反映**几何兜底**还剩多少活干（贴脸/残影），跟主角色框数
+        分开记，否则看不出是哪一层在起作用。
         """
         st = getattr(self, "_mob_acc", None)
         if st is None:
             st = self._mob_acc = {"hit": 0, "n": 0, "drop": 0, "born": 0, "lat": [],
-                                  "self": 0, "selfmax": 0.0}
+                                  "self": 0, "selfmax": 0.0, "player": 0}
             self._mob_stat_t = now
         dets = getattr(dr, "detections", ()) or ()
         st["hit"] += len(dets)
         st["n"] += 1
+        if getattr(dr, "player_dets", None):
+            st["player"] += 1
         for _d in dropped or ():
             try:
                 st["self"] += 1
@@ -436,10 +445,11 @@ class VisionEngine:
         self._mob_stat_t = now
         lat = sorted(st["lat"])
         med = lat[len(lat) // 2] if lat else 0.0
-        self.log("[怪] 2s %d批 命中%.1f/批 池%d 延迟中位%.0fms(最大%.0f) 回收%d 新号%d 滤自身%d(最高%.2f)"
+        self.log("[怪] 2s %d批 命中%.1f/批 池%d 延迟中位%.0fms(最大%.0f) 回收%d 新号%d "
+                 "主角色%d 几何剔%d(最高%.2f)"
                  % (st["n"], st["hit"] / max(1, st["n"]), len(self.tracker.tracks),
                     med, (lat[-1] if lat else 0.0), st["drop"], st["born"],
-                    st["self"], st["selfmax"]))
+                    st["player"], st["self"], st["selfmax"]))
         self._mob_acc = None
 
     def can_hit(self) -> bool:
@@ -572,16 +582,30 @@ class VisionEngine:
             # 这段空窗现在只有 ~1s（指纹判据修好后），不值得用全库去兜 ——
             # 全库 120 只实测 587ms/次，每帧扫会把视觉线程拖死（用户 2026-12-02 定）。
             try:
-                if self.mapid is None:
-                    pass
-                else:
-                    ids = self.map_mobs        # None = 本图数据里没有 life，退回全库
-                    self.active["ids"] = ids
-                    self.worker.submit(frame, t, mob_ids=ids)
-                    dr = self.worker.poll()
-                    if dr is not None and not dr.error:
+                # 2026-12-11：提交移出 `mapid is None` 门控。
+                # 没认出地图时 `mob_ids` 传**空集合**（不是 None！None = 不过滤 = 一次
+                # 吐出全库 120 类），这样这一批只收「主角色」类，一只怪都不建轨；
+                # 不这么做的话，开局到认图那 1s 内没有人物定位，
+                # `CombatEngine.start()` 的 `wait_ready()` 会一直等第一帧 WorldState。
+                ids = self.map_mobs if self.mapid is not None else set()
+                self.active["ids"] = ids
+                self.worker.submit(frame, t, mob_ids=ids)
+                dr = self.worker.poll()
+                if dr is not None and not dr.error:
+                    # YOLO 第 8 类「主角色」：每批交给 MainViewDetector 更新基准/兜底。
+                    # 它已经在 yolo_matcher 里被分流走，不在 dr.detections 里，
+                    # 所以下面的 `_strip_self_dets` 不需要再关心「自己」。
+                    pdets = getattr(dr, "player_dets", None) or ()
+                    self._yp_n = len(pdets)
+                    if pdets:
+                        try:
+                            self.mv.update_player_from_yolo(pdets, t)
+                        except Exception as e:
+                            self.log("[视] 主角色(YOLO)异常: %s" % e)
+                    if self.mapid is not None:
                         # 先滤掉「玩家自己被检成怪」的框再用（2026-12-11）：
                         # 不滤的话它会成为最近目标，走位/出手全对着自己脚下。
+                        # 类 7 已分流，这里只剩几何兜底（贴脸/残影仍可能被框成怪）。
                         pb = (getattr(res, "player_bbox", None)
                               if getattr(res, "player_found", False) else None)
                         dets, self_drop = self._strip_self_dets(dr.detections, pb)
@@ -600,10 +624,13 @@ class VisionEngine:
                                         "%.0fms" % dr.total_ms))
                         self._mob_stat(dr, t, pb, self_drop)
                     else:
-                        # 没有新检测的帧也要把框推到此刻：检测 3Hz、画面 15fps，
-                        # 中间那 4 帧不动就是一格一格跳（视觉上「跟不上」）。
-                        # 只投影不关联，不动 last_update_ts，observation 门控不受影响。
+                        # 认图前：只推进轨迹外推，不建轨（否则新图的怪会落到旧轨迹上）
                         self.tracker.extrapolate(t)
+                else:
+                    # 没有新检测的帧也要把框推到此刻：检测 3Hz、画面 15fps，
+                    # 中间那 4 帧不动就是一格一格跳（视觉上「跟不上」）。
+                    # 只投影不关联，不动 last_update_ts，observation 门控不受影响。
+                    self.tracker.extrapolate(t)
             except Exception as e:
                 self.log("[视] 怪物检测异常: %s" % e)
 

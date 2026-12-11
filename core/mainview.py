@@ -34,7 +34,7 @@ import cv2
 import numpy as np
 
 from .matcher import _nan_to_neg1, find_peaks
-from . import skills
+from . import playerstate, skills
 
 # --------------------------------------------------------------------------- 常量
 
@@ -78,6 +78,7 @@ class MainViewResult:
 
     # ---- 诊断字段
     nametag_box: Optional[Tuple[int, int, int, int]] = None
+    source: str = "nametag"      # 本帧定位来源：nametag / yolo（诊断 + 验收用）
     votes: int = 0
     template_score: float = 0.0
     color_ratio: float = 0.0
@@ -701,6 +702,18 @@ class MainViewDetector:
         self._reload_pending = False
         self.last_reload = ""
 
+        # ---- 定位后端（2026-12-11）
+        # nametag 只走名字牌；hybrid 名字牌为主 + YOLO 兜底（默认）；yolo 纯 YOLO。
+        # 为什么默认不是 yolo：YOLO 批次在 CPU 上约 5Hz，而主循环 15fps，
+        # 位置基准的频率一降，走位就在 16px 格子上抖；名字牌每帧都给，且 x 更准
+        # （实测框中心 x 与身体中心差 p95 = 15.9px，名字牌口径差 <3px）。
+        # YOLO 在 hybrid 里负责三件它更擅长的事：确认「这是主角色」、名字牌丢时兜底、
+        # 以及 feet 用实测框底而不是 char_h/2 反推。
+        self.backend = str(mc.get("backend", "hybrid") or "hybrid").lower()
+        self.yolo_max_age = float(mc.get("yolo_max_age", 0.6))
+        self.yolo_jump_max = float(mc.get("yolo_jump_max", 180.0))
+        self._yp: Optional[dict] = None
+
         self.part_gate = float(mc.get("part_gate", 0.55))
         self.min_votes = int(mc.get("min_votes", 2))
         self.single_gate = float(mc.get("single_gate", 0.80))
@@ -800,7 +813,8 @@ class MainViewDetector:
             "sid": "", "name": "", "fallback": True,
         }
 
-    def attack_boxes(self, pos: Tuple[int, int], facing: str) -> AttackBoxes:
+    def attack_boxes(self, pos: Tuple[int, int], facing: str,
+                     feet_y: Optional[int] = None) -> AttackBoxes:
         px, py = int(pos[0]), int(pos[1])
         g = self.attack_geometry()
         rx = int(g["reach_x"])
@@ -816,10 +830,17 @@ class MainViewDetector:
         # 判「能打」，转身朝上挥空（实测日志一秒 12 对「巡逻↔攻击」就是这个）。
         # 改到脚底后 up/down 的语义变成「脚底上下各 N px」，同层怪差 0、相邻层差
         # 65 全部落在 40px 之外，和 _SAME_FLOOR_DY=40 的口径自洽。
-        try:
-            feet = py + int(getattr(self.nametag, "char_h", 55)) // 2
-        except Exception:
-            feet = py + 27
+        #
+        # 2026-12-11：`feet_y` 允许显式传入。YOLO 主角色框的底边实测就是脚底
+        # （与名字牌口径差 p50 = -0.3px、p95 = +6.8px），比「cy + char_h/2」反推更实测，
+        # 跳跃/下落时不靠固定 55px 假设。
+        if feet_y is not None:
+            feet = int(feet_y)
+        else:
+            try:
+                feet = py + int(getattr(self.nametag, "char_h", 55)) // 2
+            except Exception:
+                feet = py + 27
         if facing == "right":
             atk = (px - bx, feet - up, rx + bx, hgt)
             # 02 §6.2：身后回身盒 = 「转身之后能打到的区域」，即朝左时的 atk
@@ -1055,6 +1076,75 @@ class MainViewDetector:
         return {"box": (x, y, nm.w, nm.h), "score": score, "ratio": ratio,
                 "cost": cost, "votes": 0, "parts": ("prev",), "zone": 1}
 
+    # ---------------- YOLO 主角色（2026-12-11）
+    def update_player_from_yolo(self, dets, now: Optional[float] = None) -> Optional[dict]:
+        """YOLO 每出一批就给一次「主角色候选框」，这里挑一个当主身并缓存。
+
+        为什么不直接取最高分：同屏常有穿同款白衣的路人（实机录像里就有），
+        换个镜头最高分可能换人 → 位置基准跳到别人身上。所以**优先位置连续性**：
+        有上一帧就选离它最近的（限定 yolo_jump_max 内），没有才回落最高分。
+
+        为什么不清空：单批漏检不该丢定位。旧框留着自然过期（max_age），
+        过期后 `_yolo_player()` 自己会判 None。
+        """
+        t = time.perf_counter() if now is None else float(now)
+        cands = [d for d in (dets or ()) if getattr(d, "box", None)]
+        if not cands:
+            return self._yp
+        prev = self._yp
+        best = None
+        if prev is not None:
+            scored = []
+            for d in cands:
+                bx, by, bw, bh = d.box
+                cx, feet = bx + bw / 2.0, by + bh
+                jump = abs(cx - prev["cx"]) + abs(feet - prev["feet"])
+                if jump <= self.yolo_jump_max:
+                    scored.append((jump, -float(d.score), d))
+            if scored:
+                scored.sort(key=lambda x: (x[0], x[1]))
+                best = scored[0][2]
+        if best is None:
+            best = max(cands, key=lambda d: float(d.score))
+        bx, by, bw, bh = best.box
+        feet = int(round(by + bh))            # 实测框底就是脚底（p50 -0.3px）
+        cx = int(round(bx + bw / 2.0))
+        self._yp = {"cx": cx, "feet": feet, "box": (int(bx), int(by), int(bw), int(bh)),
+                    "ts": t, "score": float(best.score)}
+        # 一帧一批：给 HUD 旁路留一份（它拿不到这里的 DetectResult）
+        try:
+            pos, bbox, f2 = self._body_from_yolo(cx, feet)
+            playerstate.publish(pos=pos, bbox=bbox, feet_y=f2, score=best.score, now=t)
+        except Exception:
+            pass
+        return self._yp
+
+    def _body_from_yolo(self, cx: int, feet: int):
+        """把 YOLO 的宽框收敛成和名字牌口径一致的「身体框 + 中心 + 脚底」。
+
+        为什么不用 YOLO 框本身当 player_bbox：那个框把名字牌也包进去了（实机实测
+        框宽 p50 80px，身体只有 38px），而 `strip_self_dets` 用它做几何判据 ——
+        框越宽，越容易把角色旁边的真怪一起剔掉。
+        """
+        ch = int(getattr(self.nametag, "char_h", 55) or 55)
+        cw = int(getattr(self.nametag, "char_w", 38) or 38)
+        bbox = (cx - cw // 2, feet - ch, cw, ch)
+        pos = (cx, feet - ch // 2)
+        return pos, bbox, feet
+
+    def _yolo_player(self, now: float) -> Optional[dict]:
+        """取当前可用的 YOLO 主角色：先本实例缓存，再全局快照（HUD 旁路用）。"""
+        yp = self._yp
+        if yp is not None and (now - float(yp.get("ts", 0.0))) <= self.yolo_max_age:
+            pos, bbox, feet = self._body_from_yolo(yp["cx"], yp["feet"])
+            return {"pos": pos, "bbox": bbox, "feet": feet, "score": yp.get("score", 0.0),
+                    "box": yp.get("box")}
+        snap = playerstate.snapshot(max_age=self.yolo_max_age, now=now)
+        if snap:
+            return {"pos": snap["pos"], "bbox": snap["bbox"], "feet": snap["feet_y"],
+                    "score": snap.get("score", 0.0), "box": None}
+        return None
+
     # ---------------- 主入口
     def detect(self, frame: np.ndarray, now: Optional[float] = None) -> MainViewResult:
         t0 = time.perf_counter()
@@ -1071,41 +1161,75 @@ class MainViewDetector:
             return res
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        found = self._find_nametag(frame, gray)
 
+        # backend=yolo：完全不跑名字牌（省掉一次全图模板搜索）。
+        # 位置精度会掉到 YOLO 批次频率（CPU 约 5Hz），属于对照实验档，
+        # 不是实机默认档 —— 默认 hybrid，理由见 `_yp` 注释与 README 的实测数字。
+        if self.backend == "yolo":
+            yp = self._yolo_player(t)
+            if yp is not None:
+                self.facing.observe_position(yp["pos"], t)
+                return self._assemble(res, gray, yp["pos"], yp["bbox"], yp["feet"],
+                                      t, t0, None, yp["box"])
+            return self._miss(res, t, t0, "yolo 无主角色框")
+
+        found = self._find_nametag(frame, gray)
         if found is None:
-            # §7.3：找不到人时 player_pos 置 None，但朝向必须沿用上一帧
-            res.facing_direction = self.facing.current_facing
-            res.facing_confidence = min(self.facing.confidence, 0.5)
-            res.is_facing_locked = self.facing.is_locked(t)
-            rj = self.last_reject or {}
-            if rj:
-                res.reject = "%s 分%.2f 色%.2f 代价%.2f/%.2f zone=%d 票源 %s" % (
-                    rj.get("why", ""), rj.get("score", 0.0), rj.get("ratio", 0.0),
-                    rj.get("cost", 0.0), self.cost_max,
-                    rj.get("zone", 0), rj.get("parts") or "无")
-            res.proc_time_ms = (time.perf_counter() - t0) * 1000
-            self.last = res
-            return res
+            # hybrid：名字牌丢了就用最近一批 YOLO 框兜底（这正是「站立偶发丢人 5~7s」
+            # 的对症解，YOLO 不看字体抗锯齿，人站着不动也能框住）。
+            if self.backend == "hybrid":
+                yp = self._yolo_player(t)
+                if yp is not None:
+                    self.facing.observe_position(yp["pos"], t)
+                    return self._assemble(res, gray, yp["pos"], yp["bbox"], yp["feet"],
+                                          t, t0, None, yp["box"])
+            return self._miss(res, t, t0)
 
         pos, bbox, feet = self.nametag.geometry(found["box"][0], found["box"][1])
         # 记名牌左上角（不是 player_pos）：兜底精检的坐标口径就是它
         self._last_ok = (int(found["box"][0]), int(found["box"][1]))
-        self.facing.observe_position(pos, t)
+        return self._assemble(res, gray, pos, bbox, feet, t, t0, found)
 
+    def _miss(self, res: MainViewResult, t: float, t0: float,
+              why_extra: str = "") -> MainViewResult:
+        """本帧认不到人：player_pos 置 None，但朝向沿用上一帧（02 §7.3）。"""
+        res.facing_direction = self.facing.current_facing
+        res.facing_confidence = min(self.facing.confidence, 0.5)
+        res.is_facing_locked = self.facing.is_locked(t)
+        rj = self.last_reject or {}
+        if rj:
+            res.reject = "%s 分%.2f 色%.2f 代价%.2f/%.2f zone=%d 票源 %s" % (
+                rj.get("why", ""), rj.get("score", 0.0), rj.get("ratio", 0.0),
+                rj.get("cost", 0.0), self.cost_max,
+                rj.get("zone", 0), rj.get("parts") or "无")
+        if why_extra:
+            res.reject = (res.reject + " " + why_extra).strip()
+        res.proc_time_ms = (time.perf_counter() - t0) * 1000
+        self.last = res
+        return res
+
+    def _assemble(self, res: MainViewResult, gray: np.ndarray,
+                  pos, bbox, feet, t: float, t0: float,
+                  found: Optional[dict] = None,
+                  yolo_box=None) -> MainViewResult:
+        """两条定位路径（名字牌 / YOLO）共用的后段：朝向 → 攻击盒 → 结果装配。
+
+        `found` 为 None 表示这帧的定位来自 YOLO：`feature_bbox` / 投票诊断留空，
+        但 `player_pos` / `player_bbox` / `feet_y` 的口径与名字牌路径**完全一致**，
+        下游（tracker / WorldCoord / FSM）不需要知道是谁给的。
+        """
+        self.facing.observe_position(pos, t)
         try:
             key_dir = self.key_reader() if self.key_reader else None
         except Exception:
             key_dir = None
         sl, sr = self.facing.visual_scores(gray, bbox)
         facing, conf, locked, visual_used = self.facing.arbitrate(sl, sr, key_dir, t)
-        boxes = self.attack_boxes(pos, facing)
+        boxes = self.attack_boxes(pos, facing, feet_y=feet)
 
         res.player_found = True
         res.player_pos = pos
         res.player_bbox = bbox
-        res.feature_bbox = found["box"]
-        res.nametag_box = found["box"]
         res.facing_direction = facing
         res.facing_confidence = conf
         res.is_facing_locked = locked
@@ -1114,14 +1238,22 @@ class MainViewDetector:
         res.rear_attack_box = boxes.rear_attack
         res.front_skirmish_box = boxes.front_skirmish
         res.rear_skirmish_box = boxes.rear_skirmish
-        res.votes = found["votes"]
-        res.template_score = found["score"]
-        res.color_ratio = found["ratio"]
-        res.cost = found["cost"]
         res.feet_y = feet
-        res.zone_used = bool(found.get("zone", 0))
-        res.cand_parts = "+".join(found["parts"])
-        res.rescued = found["parts"] == ("prev",)
+        if found is not None:
+            res.feature_bbox = found["box"]
+            res.nametag_box = found["box"]
+            res.votes = found["votes"]
+            res.template_score = found["score"]
+            res.color_ratio = found["ratio"]
+            res.cost = found["cost"]
+            res.zone_used = bool(found.get("zone", 0))
+            res.cand_parts = "+".join(found["parts"])
+            res.rescued = found["parts"] == ("prev",)
+        else:
+            res.source = "yolo"
+            res.template_score = 1.0
+            if yolo_box:
+                res.nametag_box = tuple(yolo_box)
         res.proc_time_ms = (time.perf_counter() - t0) * 1000
         self.last = res
         return res

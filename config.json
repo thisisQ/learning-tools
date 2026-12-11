@@ -63,13 +63,18 @@
     "active": "ranged"
   },
   "yolo": {
-    "model_path": "E:\\wbspace\\newtools\\models\\mob_wz_v1.onnx",
-    "classes": "E:\\wbspace\\newtools\\models\\mob_wz_v1.classes.json",
+    "model_path": "E:\\wbspace\\newtools\\models\\mob_wz_v4.onnx",
+    "classes": "E:\\wbspace\\newtools\\models\\mob_wz_v4.classes.json",
     "imgsz": 960,
     "conf": 0.25,
     "iou": 0.45,
     "max_det": 64,
     "provider": "auto"
+  },
+  "mainview": {
+    "backend": "hybrid",
+    "yolo_max_age": 0.6,
+    "yolo_jump_max": 180.0
   },
   "action": {
     "hp": {

@@ -84,6 +84,9 @@ class Detection:
 class DetectResult:
     """一帧的检测输出 + 分段耗时（ms），耗时要能随时看出来卡在哪一级。"""
     detections: List[Detection] = field(default_factory=list)
+    # 第 8 类「主角色」的框：**不进 detections**（见 yolo_matcher.detect 注释）。
+    # 模板后端不会填这个字段，所以读它的地方一律用 `getattr(dr, "player_dets", ())`。
+    player_dets: List[Detection] = field(default_factory=list)
     ts: float = 0.0
     coarse_ms: float = 0.0
     verify_ms: float = 0.0

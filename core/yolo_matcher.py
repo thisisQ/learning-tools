@@ -116,6 +116,13 @@ class YoloMatcher:
             self.names = list(d.get("names") or [])
         if not self.mob_ids:
             raise RuntimeError("缺 class 映射：%s（tools/train_yolo.py 会一起导出）" % cpath)
+        # 第 8 类「主角色」：label 名固定，类号跟着它走，不硬编码 7 ——
+        # 将来类顺序变了（比如再加一类）也不会静默把别的类当成人。
+        self.player_cid = -1
+        for i, nm in enumerate(self.names):
+            if nm in ("主角色", "player"):
+                self.player_cid = i
+                break
         # engine.py 只读 mob_id/name，给占位对象即可
         self.templates = [_Tpl(mid, nm) for mid, nm in
                           zip(self.mob_ids, self.names + [""] * len(self.mob_ids))]
@@ -228,20 +235,36 @@ class YoloMatcher:
         keep.sort(key=lambda i: -score[i])
 
         out: List[Detection] = []
+        plist: List[Detection] = []
         want = mob_ids
         for i in keep:
-            if len(out) >= self.max_det:
-                break
             cid = int(cls_id[i])
             mid = self.mob_ids[cid] if cid < len(self.mob_ids) else -1
-            if want is not None and mid not in want:
-                continue
             bx1 = max(0.0, float(boxes[i, 0]))
             by1 = max(0.0, float(boxes[i, 1]))
             bx2 = min(float(W), float(boxes[i, 2]))
             by2 = min(float(H), float(boxes[i, 3]))
             w, h = bx2 - bx1, by2 - by1
             if w < 6 or h < 6:                       # 贴边被裁废的框
+                continue
+            # ---- 第 8 类「主角色」：单独分流（2026-12-11）
+            # 三处必须绕开的地方，绕错任何一处都会让「自己」重新变成怪：
+            #   ① `mob_ids` 过滤：主角色本来就不在刷怪名单里，一过滤就丢；
+            #   ② `_excluded`（UI 屏蔽区）：人走到画面下沿 10% 时框心会落进去，
+            #      那是「掉坑/下跳」的常见位置，误丢一整帧就丢定位；
+            #   ③ `max_det` 上限：怪多的时候不能因为截断把人物挤掉。
+            if cid == self.player_cid and self.player_cid >= 0:
+                nm = self.names[cid] if cid < len(self.names) else "主角色"
+                plist.append(Detection(
+                    mob_id=mid, name=nm,
+                    box=(int(round(bx1)), int(round(by1)),
+                         int(round(w)), int(round(h))),
+                    score=float(score[i]), corr=float(score[i]), anchor=(0, 0),
+                ))
+                continue
+            if len(out) >= self.max_det:
+                break
+            if want is not None and mid not in want:
                 continue
             if self._excluded(bx1 + w / 2.0, by1 + h / 2.0, W, H):
                 continue
@@ -253,6 +276,9 @@ class YoloMatcher:
                 # anchor 故意留 (0,0)：MobTracker 会自动退到 bbox 中心
                 anchor=(0, 0),
             ))
+        # 同屏多个白衣路人都可能被框成主角色，按分排序交给上层挑
+        plist.sort(key=lambda d: -d.score)
+        res.player_dets = plist[:4]
         res.detections = out
         res.verified = len(out)
         res.total_ms = (time.perf_counter() - t0) * 1000.0
