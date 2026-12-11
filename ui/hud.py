@@ -1935,6 +1935,11 @@ class HudWindow(QMainWindow):
         self._lie_watcher = None             # 桥接的确认框检测（负责按 ESC）
         self._lie_wait: Optional[QTimer] = None    # 盯 UnityMonitor 连没连上（1s/10s）
         self._lie_linked = False             # 上一次看到的连接状态（只在翻转时打日志）
+        # 「关了再开」必须能用（用户 2026-12-11）：旧进程 closeEvent 收尾时 24910
+        # 还会占 0.3~2s，新进程 200ms 就检查会撞上。所以被占不是放弃、是重试，
+        # 上限 5s（10 次 × 0.5s）。_boot_t0=0 表示没在等；_closing 撤销排队中的重试。
+        self._boot_t0 = 0.0
+        self._closing = False
         self._labels: Dict[str, QLabel] = {}
         self._view_img = None                # 最近一帧（原始像素），贴图时按控件尺寸缩放
         self._cur_map: Optional[int] = None
@@ -2481,7 +2486,7 @@ class HudWindow(QMainWindow):
         控鼠也要写，两边必须是同一个 InputDriver 实例。代价是**控制台一开就独占
         COM5** —— 刷固件、开串口监视器之前得先把控制台关掉。
         """
-        if self._bridge is not None:
+        if getattr(self, "_closing", False) or self._bridge is not None:
             return
         lie = dict(self.cfg.get("lie") or {})
         if not lie.get("bridge", True):
@@ -2497,8 +2502,23 @@ class HudWindow(QMainWindow):
         host = lie.get("bridge_host", "127.0.0.1")
         port = int(lie.get("bridge_port", 24910))
         if port_in_use(host, port):
-            self.on_log("[测谎] %s:%d 已被占用（外部桥接在跑？）本次不内嵌" % (host, port))
+            # 被占不等于「外部程序永久占用」：最常见的情况是自己刚关掉的实例
+            # 还在收尾（closeEvent 里停视觉最坏 4s，端口 0.3~2s 才放）。
+            # 原来这里直接 return → `_bridge` 永远是 None → 闸门永久拦，只能重开，
+            # 而重开又是同一个时间窗的赌局（2026-12-11 实测：19:16:21 被拦 46s）。
+            if self._boot_t0 <= 0.0:
+                self._boot_t0 = time.perf_counter()
+                self.on_log("[测谎] %s:%d 还被占着：等它退出（最多 5s）——"
+                            "如果上一个控制台刚关，这是正常现象" % (host, port))
+            elif time.perf_counter() - self._boot_t0 >= 5.0:
+                self._boot_t0 = 0.0
+                self.on_log("[测谎] %s:%d 5s 内一直没释放 —— 上次的控制台可能没退干净"
+                            "（任务管理器结束 pythonw.exe / ShellHelper 后重开）；"
+                            "或确有外部程序在监听，本次不内嵌" % (host, port))
+                return
+            QTimer.singleShot(500, self._bootstrap_bridge)
             return
+        self._boot_t0 = 0.0              # 端口拿到了，停表
 
         self._open_driver()
         dry = self._driver is None
@@ -2990,15 +3010,22 @@ class HudWindow(QMainWindow):
             self.eng = None
         if self.worker is not None:
             self.worker.stop()
-            self.worker.wait(2000)
+            # wait 返回值 = 是否真的退出了。超时说明视觉线程还挂着 —— 进程不退、
+            # 24910 就继续被这个进程占着，下次「关了再开」会撞（2026-12-11）。
+            if not self.worker.wait(2000):
+                self.on_log("[停] 视觉线程 2s 内没退出：进程可能不会立刻结束，"
+                            "下次启动若报「24910 被占」就是这个原因")
         self.btn_stop.setEnabled(False)
         self.btn_start.setEnabled(True)
         self.title.setText("已停止")
 
     def closeEvent(self, ev) -> None:
-        self.stop_vision()
-        # 测谎链路收尾：停桥接 → 关共享串口（顺着把指针加速还原）。
-        # **不杀 UnityMonitor**：它加载模型要 11s，下次开控制台还要用。
+        # 「关了再开」能用（用户 2026-12-11 实测失败）：顺序反过来。
+        # 原来先 stop_vision（最坏 join 2s + wait 2s），最后才放 24910 ——
+        # 那 4s 里新进程一检查就判「被占」。现在先置 _closing 撤销排队重试、
+        # 再放端口；Bridge.stop() 只是置 flag（实测 0.303s 异步释放），
+        # 紧接着的 stop_vision 正好用这段时间等它退干净，零额外等待。
+        self._closing = True
         if self._lie_wait is not None:
             self._lie_wait.stop()
             self._lie_wait = None
@@ -3008,6 +3035,10 @@ class HudWindow(QMainWindow):
             except Exception:
                 pass
             self._bridge = None
+        # 停视觉/引擎（慢的那一步，串口此时还开着，引擎停的时候可能还要发 release）
+        self.stop_vision()
+        # 测谎链路收尾：停确认框 → 关共享串口（顺着把指针加速还原）。
+        # **不杀 UnityMonitor**：它加载模型要 11s，下次开控制台还要用。
         if self._lie_watcher is not None:
             try:
                 self._lie_watcher.stop()
