@@ -379,15 +379,16 @@ DEFAULTS: dict = {
     },
 
     # ---------------- YOLO 检测后端（mobdetect.backend="yolo" 时才读） ----------------
-    # 数据集：套件 WZ_YOLO_Suite 的 generate_dataset（MCP），直接读 Unity 客户端
-    #         `D:\冒险岛online\mxdclassic`，地图 104040000，7 类，1800 张。
-    # 训练：  tools/train_yolo.py（--data 指向套件产出的 data.yaml）
+    # 数据集：套件 WZ_YOLO_Generator 的 --cli（直接读 Unity 客户端
+    #         `D:\冒险岛online\mxdclassic`），地图 104040000 射手训练场Ⅰ + 101030404 东部岩山Ⅴ，
+    #         10 类，3600 张，再经 tools/pet/paste_pets.py 贴雪犬（不标注负样本）。
+    # 训练：  tools/train_yolo.py（--data 指向套件产出的 data.yaml，训完自动拷 .pt + classes.json）
     # 对拍：  tools/probe_yolo.py（同一批帧跑前后端，比命中数/框 IoU/单批耗时）
     "yolo": {
-        "model_path": os.path.join(ROOT, "models", "mob_wz_v1.onnx"),
-        # class_id → mob_id 的唯一真值，跟 onnx 一起由 train_yolo.py 导出。
-        # 不为 None 时优先读它，否则用 <onnx 同名>.classes.json
-        "classes": os.path.join(ROOT, "models", "mob_wz_v1.classes.json"),
+        "weights": os.path.join(ROOT, "models", "mob_wz_v7.pt"),
+        # class_id → mob_id 的唯一真值，跟权重一起由 train_yolo.py 复制。
+        # 不为 None 时优先读它，否则用 <权重同名>.classes.json
+        "classes": os.path.join(ROOT, "models", "mob_wz_v7.classes.json"),
         # 960 而不是 640：本图怪 34~64px，1366 宽缩到 640 后只剩 16~30px，
         # 小目标会漏。960 时 24~45px。实测速度见 probe_yolo 报告。
         "imgsz": 960,

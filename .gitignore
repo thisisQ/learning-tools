@@ -59,7 +59,8 @@ data/yolo_mobs/
 data/_yolo_test/
 runs/
 models/*.onnx
-models/*.classes.json
+# classes.json 必须入库：它是 class_id → mob_id 的唯一真值，模型自带的 names 只有名字，
+# 映射不到怪种类。缺了它 YoloMatcher 会直接 raise（v6 时代这条规则漏了，换机器就拿不到）。
 logs/_mcp_*.log
 logs/_train_*.log
 logs/_pip_*.log
