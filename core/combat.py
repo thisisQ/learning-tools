@@ -37,6 +37,21 @@ _SAME_FLOOR_DY = 40.0
 # 注意 `WorldState.player_xy` 是**身体中心**，不是脚底。
 _PLAYER_HALF_H = 27.5
 
+# 「同向连击」的朝向事实最多信多久（2026-12-12）。
+#
+# 判据不是读 `ws.facing` —— 那个值在 `facing_lock_sec` 内就是**我们刚发的键**的回显
+# （`lock_facing()` 直接改写 `current_facing`），锁外才交给视觉（毒模板恒 left）。
+# 用它判同向是自证循环，正是 2026-12-11 拍板 1 否掉的那条路径。
+#
+# 实际用的是因果链自记：上一刀 `face(want)` **返回 True** + 此后**没出过 ATTACKING**
+# （走位/跳/爬只发生在 APPROACHING/PATROLLING，`enter()` 里清标记）→ 人物必然朝 want。
+# 既然必然朝 want，再发一次幂等的 `face()` 是纯空操作（还白占固件队列 30ms 的转向
+# 占用，attack 被推迟按下），`turn_wait` 那 70ms 更是不用等。
+#
+# TTL 只当保险：万一游戏里有我们没建模的转向机制，「同向」判定最多骗这么久，
+# 1.5s ≈ 4 刀（attack_delay 0.35）就会到期，强制走一次真转身把事实重新钉住。
+_FACE_FACT_TTL = 1.5
+
 # 「值不值得走过去」的平台边界余量（04 §8 同层才追）。
 #
 # 2026-12-03 删掉原来 `_should_approach` 里 `distance > 420` 的硬上限：那是**画面
@@ -935,6 +950,8 @@ class CombatFSM:
         # `tap(方向键, hold=turn_tap)`，客户端还要播转身动作，40ms 经常没翻完
         # 就吃到了攻击键 —— 表现是「明明转了却没转」「背对着怪打」。0.07 给足
         # 两帧 @30fps 的余量，代价是每刀多 30ms（只在需要转身时）。
+        # 2026-12-12：**只有真需要转身的那一刀才付这 70ms**。同向连击（占一场
+        # 85%+ 的刀数）走 `_FACE_FACT_TTL` 那条因果链，直接出手。
         self.turn_wait = float(cb.get("turn_wait", 0.07))
         # ---- 补刀驻留（attack_hold_sec / _atk_alive_until）**已删**（2026-12-11）
         # 那是为 3Hz 慢批兜「打一下就走开」写的：窗口内目标断档/贴边出盒也继续挥。
@@ -942,6 +959,15 @@ class CombatFSM:
         # 空挥的来源之一。检测现在 20Hz，抖动前提消失；后摇内也不再重判（见
         # `_t_attack` 第 0 步），所以不再需要它兜断档。真复发再加回。
         self._strikes = 0               # 出手计数（[出手] 汇总用）
+        # 同向连击（2026-12-12）：`(want, ts)` = 上一刀**确认转身后**的朝向事实。
+        #
+        # 谁写：`_strike` 里 `face()` 返回 True 且 `turn_wait` 等完之后。
+        # 谁清：`enter()` 在「离开 ATTACKING」时清 —— 那一刻起可能走位/跳/爬，
+        #       朝向不再可推。这条清理比记一条「走位事件」更省：走位只发生在
+        #       非攻击态，状态边界天然覆盖全部路径（含脱困、暂停、换目标）。
+        # 为什么不用 `ws.facing`：见 `_FACE_FACT_TTL` 上方注释（锁期自证循环）。
+        self._faced: Optional[Tuple[str, float]] = None
+        self._turn_skips = 0            # 自上次汇总以来「省掉转身」的刀数（观测判据用）
         # 出手日志（2026-12-11 用户要求精简）：正常刀**不逐刀打**，只累计，
         # 每 60s 汇总一条。原来每刀一行（一局 4802 条，占 run.log 第二大头），
         # 而 99% 的刀几何完全正常，逐条打等于把真正异常（转身键发失败）埋掉。
@@ -1084,6 +1110,8 @@ class CombatFSM:
         except Exception:
             pass
         self.state = BotState.IDLE
+        # stop 不经 `enter()`，这里补清一次：停手后可能手动走位，朝向事实不再可信。
+        self._faced = None
 
     def enter(self, st: BotState) -> None:
         if st is not self.state:
@@ -1113,6 +1141,9 @@ class CombatFSM:
         if st is not self.state and (st is BotState.ATTACKING
                                     or self.state is BotState.ATTACKING):
             self._last_hit_track = None
+            # 出了攻击态就可能走位/跳/爬（这些动作都会改朝向），朝向事实立即作废。
+            # 只在这一处清，别写进 `_strike`：同一段 ATTACKING 内的连续刀必须能续上。
+            self._faced = None
         self.state = st
         self.state_since = time.perf_counter()
 
@@ -1480,7 +1511,7 @@ class CombatFSM:
         return "right" if getattr(t, "relative_direction", "right") == "right" else "left"
 
     def _strike(self, ws: WorldState, t, want: str) -> bool:
-        """出手：**冷却判断 → 转身 → 攻击 → 锁朝向**，顺序是硬要求。
+        """出手：**冷却判断 →（必要时）转身 → 攻击 → 锁朝向**，顺序是硬要求。
 
         第一版顺序把 `face()` / `lock_facing()` 写在冷却判断**前面**，用户实测
         「怪在背面也打」，链路是三步：
@@ -1493,40 +1524,55 @@ class CombatFSM:
           ③ 下一拍 `ws.facing` 报的就是 want → 判定「已经在正确方向」→ 跳过
              `face()` 直接 `attack()`，人其实还朝旧方向 → 背对着怪挥空气。
 
-        现在：冷却期直接返回，**一个朝向相关的键都不发**；真到出手那一拍才转身、
-        等 `turn_wait` 让客户端翻过来、再攻击，最后才锁朝向（锁只保护**这一刀**的
-        动作期，不该预告下一次转身）。而「已经在正确方向」这个判断已经整个删掉
-        （见下方注释），所以第 ③ 步那种「读错朝向 → 不发键」的路径也不存在了。
+        2026-12-11：冷却期直接返回，**一个朝向相关的键都不发**；真到出手那一拍
+        才转身、等 `turn_wait` 让客户端翻过来、再攻击，最后才锁朝向。
+
+        2026-12-12（用户拍板 A）：第 ③ 步的病根是**判据读 `ws.facing`**，不是
+        「跳过转身」这件事本身。现在同向连击跳过 face + turn_wait，判据换成
+        自己的动作史（`_faced`：上一刀 face 成功 + 此后没出过 ATTACKING），
+        不经过任何视觉读数 —— 详见下方分支注释与 `_FACE_FACT_TTL`。
         """
         now = time.perf_counter()
         if now < self.attack_cd_until:
             return False
-        # **无条件转身**（2026-12-11 用户拍板 1）。
+        # **同向连击跳过转身**（2026-12-12 用户拍板 A）。
         #
-        # 原来这里是 `have = "right" if ws.facing >= 0 else "left"; if want != have: face()`，
-        # 想省掉一次 30ms 的 tap。但它把「朝向对不对」押在 `ws.facing` 读数上：
-        # 视觉一旦把当前朝向判反（毒模板恒 left / 头部模板被 trap 误杀后死在默认值），
-        # `want == have` 成立 → **一个转身键都不发** → 人物还在旧方向 → 背身挥空。
-        # 而 `motion.face()` 是幂等的：不管此刻朝哪，tap 一次 want 就一定转过去。
-        # 省 30ms 换整条故障链，不划算。
+        # 被否掉的旧写法是 `have = "right" if ws.facing >= 0 else "left"; if want != have: face()`：
+        # 它把「朝向对不对」押在 `ws.facing` 读数上，而那个值在 `facing_lock_sec` 内
+        # 就是**我们刚发的键的回显**（`lock_facing()` 直接改写 `current_facing`，
+        # 锁期 `arbitrate()` 一律返回锁值）；视觉判反 / 毒模板恒 left 时，一路判成
+        # 「已经在正确方向」→ 一个键不发 → 背身挥空。这是自证循环，必须拆掉。
         #
-        # 代价：每刀都等 turn_wait（默认 0.07s）。已确认过判断——先保朝向绝对不错，
-        # 实机如果觉得连击发涩，再单独调 turn_wait，不要动这里的顺序。
+        # 现在的判据是**因果链自记**：上一刀 `face(want)` 返回 True（键真发出去了）
+        # + 此后没离开 ATTACKING（`enter()` 清标记；走位/跳/爬只发生在别的状态）
+        # → 人物必然还朝 want。不读任何视觉量，所以没有自证问题。
         #
-        # **face() 返回 False（键没发出去）→ 本刀直接放弃**（2026-12-11 用户拍板 6）。
-        # 原来这里失败了照样 `attack()`：人物还朝旧方向，那一刀 100% 背身挥空。
-        # 既然「必然打不中」，不如什么都不打，等下一拍（冷却只压 0.05s，
-        # 不影响下一拍立刻重试；比按满 attack_delay 更积极）。
-        if not self.motion.face(want):
-            self._strikes += 1
-            self.log("[出手] #%d 轨迹%s 转身键发送失败，本刀放弃（不背身挥空）"
-                     % (self._strikes, getattr(t, "track_id", "-") or "-"))
-            self.attack_cd_until = time.perf_counter() + 0.05
-            return False
-        time.sleep(self.turn_wait)
+        # 既然必然朝 want：重发幂等的 `face()` 是空操作，还白占固件队列 30ms
+        # （`PRESS` 是端侧执行，attack 要排在它后面才按下），`turn_wait` 也不必等。
+        # 两刀间隔 ~440ms → ~365ms（attack_delay 0.35 是硬底，见 config 注释）。
+        _f = self._faced
+        if _f is not None and _f[0] == want and now - _f[1] <= _FACE_FACT_TTL:
+            self._turn_skips += 1
+            # 事实有效期内不再刷新 ts 是**故意**的：刷新会让 TTL 永远不到期，
+            # 一旦朝向事实错了就无限骗下去。让它按「最后一次真转身」计时归零。
+        else:
+            # **face() 返回 False（键没发出去）→ 本刀直接放弃**（2026-12-11 用户拍板 6）。
+            # 原来这里失败了照样 `attack()`：人物还朝旧方向，那一刀 100% 背身挥空。
+            # 既然「必然打不中」，不如什么都不打，等下一拍（冷却只压 0.05s，
+            # 不影响下一拍立刻重试；比按满 attack_delay 更积极）。
+            if not self.motion.face(want):
+                self._faced = None      # 键没发出去，手里的事实不再可信
+                self._strikes += 1
+                self.log("[出手] #%d 轨迹%s 转身键发送失败，本刀放弃（不背身挥空）"
+                         % (self._strikes, getattr(t, "track_id", "-") or "-"))
+                self.attack_cd_until = time.perf_counter() + 0.05
+                return False
+            time.sleep(self.turn_wait)
+            self._faced = (want, time.perf_counter())
         # 出手前最后一眼：**按攻击键的这一瞬**怪还在不在盒里（2026-12-11）。
-        # 判定在 sleep 之前，键在 70ms 之后才按下去 —— 这中间人走两步、怪跑一步，
+        # 判定在 `turn_wait` 之前，键在其后 70ms 才按下去 —— 这中间人走两步、怪跑一步，
         # 都可能让这一刀擦着盒边挥出去。日志要写这一瞬，不写 70ms 前的好消息。
+        # （2026-12-12：同向连击没有这 70ms，判定时刻就是攻击键发出时刻。）
         side, ox, oy = self._box_side(ws, t)
         self.motion.attack()
         self._last_hit_track = getattr(t, "track_id", None)
@@ -1555,12 +1601,20 @@ class CombatFSM:
         self._hit_side[0 if want == "right" else 1] += 1
         if time.perf_counter() - self._hit_report_t >= 60.0:
             self._hit_report_t = time.perf_counter()
-            self.log("[出手] 60s %d刀 均距%d 朝右%d 朝左%d | 最近 %s"
-                     % (self._hit_n, int(self._hit_dsum / max(1, self._hit_n)),
+            # 「同向」计数是 2026-12-12 这套改动的**判据体检**。读数要按 TTL 折算：
+            # TTL 1.5s ÷ 单刀 ~0.4s ≈ 每 4 刀强制真转身一次，所以同向率的**理论上限
+            # 就是 ~75%**（再掺上真实换边会更低，实测预期 60~75%）。
+            #   · 明显低于 50% → `_faced` 一直被 `enter()` 清掉（走位/状态抖动太频繁），
+            #     这次切换基本没拿到收益，要查状态抖动而不是这套判据；
+            #   · 高到 90%+ 却频繁背身空刀 → 朝向事实在骗人，立刻回滚。
+            self.log("[出手] 60s %d刀 同向%d 均距%d 朝右%d 朝左%d | 最近 %s"
+                     % (self._hit_n, self._turn_skips,
+                        int(self._hit_dsum / max(1, self._hit_n)),
                         self._hit_side[0], self._hit_side[1], self._hit_last))
             self._hit_n = 0
             self._hit_dsum = 0
             self._hit_side = [0, 0]
+            self._turn_skips = 0
         return True
 
     def _t_attack(self, ws: WorldState) -> None:

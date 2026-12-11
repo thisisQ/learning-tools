@@ -1160,10 +1160,12 @@ def _test_states(ck: Check) -> None:
     ck(fsmU.turn_wait >= 0.06, "turn_wait 至少 60ms（0.04 不够客户端翻完身）",
        fsmU.turn_wait)
 
-    # 13.1) 每刀无条件转身（2026-12-11 用户拍板 1）
+    # 13.1) 首刀 / 换向那刀**无条件转身**（2026-12-11 用户拍板 1）
     #       旧代码是 `have = ...; if want != have: face()` —— have 是**读出来**的。
     #       视觉一旦把当前朝向判反，want == have 成立就一个转身键都不发，
     #       人物还在旧方向 → 背身挥空。现在 `face()` 幂等，每刀都发。
+    #       2026-12-12 起「每刀」收窄为「同向连击之外每刀」，判据换成动作史
+    #       （见 13.2）；本用例 `_faced` 还是 None，仍属该发的那些刀。
     fsmX, boxX, dX, _pX = _mk_fsm()
     fsmX.log = lambda s: None
     fsmX.lock_facing = lambda want, sec: None
@@ -1177,6 +1179,61 @@ def _test_states(ck: Check) -> None:
     tapsX = [e[2] for e in dX.events if e[1] == "tap"]
     ck(tapsX[:2] == ["left", "ctrl"],
        "want == 读到的朝向时也照样发转身键（不信读数，只信指令）", tapsX[:3])
+
+    # 13.2) 同向连击跳过 face + turn_wait（2026-12-12 用户拍板 A）
+    #       判据是**动作史**不是读数：上一刀 `face(want)` 返回 True + 此后没出过
+    #       ATTACKING（`enter()` 清 `_faced`）→ 人物必然还朝 want。既然必然朝 want，
+    #       重发幂等的 face 是空操作，还白占固件队列 30ms（`PRESS` 是端侧执行，
+    #       attack 要排队等它做完才按下），`turn_wait` 那 70ms 更不必等。
+    fsmY, boxY, dY, _pY = _mk_fsm()
+    fsmY.log = lambda s: None
+    fsmY.lock_facing = lambda want, sec: None
+    fsmY.state = BotState.ATTACKING
+    fsmY.attack_cd_until = 0.0
+    boxY["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
+                          relative_direction="left"), facing=1)
+    dY.clear()
+    fsmY.tick()
+    ck(getattr(fsmY, "_faced", None) is not None and fsmY._faced[0] == "left",
+       "第一刀（真转身）后记下朝向事实", getattr(fsmY, "_faced", None))
+
+    fsmY.attack_cd_until = 0.0          # 只跳过冷却，状态和目标都不动
+    dY.clear()
+    _t0 = time.perf_counter()
+    fsmY.tick()
+    _dt = time.perf_counter() - _t0
+    tapsY = [e[2] for e in dY.events if e[1] == "tap"]
+    ck(tapsY == ["ctrl"], "同向连击不再发转身键（省掉固件队列 30ms）", tapsY)
+    ck(_dt < fsmY.turn_wait * 0.9,
+       "同向连击不再等 turn_wait（这一拍不许有 70ms 睡眠）", "%.1fms" % (_dt * 1000))
+
+    # 换方向 → 照旧真转身（省时必须只落在同向刀上）。用 _ws_h 的 FRONT 盒：
+    # anchor 在朝右前盒里 → 当拍可打，所以这一刀真的会走到 face()，不是被盒判定挡掉。
+    fsmY.attack_cd_until = 0.0
+    boxY["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120,
+                            relative_direction="right"), facing=1)
+    dY.clear()
+    fsmY.tick()
+    tapsY = [e[2] for e in dY.events if e[1] == "tap"]
+    ck(tapsY[:2] == ["right", "ctrl"], "换方向 → 先转身再出刀（不漏省）", tapsY[:3])
+    ck(fsmY._faced is not None and fsmY._faced[0] == "right",
+       "换向后朝向事实跟着更新", getattr(fsmY, "_faced", None))
+
+    # 离开攻击态 → 事实作废（走位 / 跳 / 爬都可能改朝向）
+    fsmY.enter(BotState.PATROLLING)
+    ck(getattr(fsmY, "_faced", None) is None,
+       "离开 ATTACKING 即清朝向事实", getattr(fsmY, "_faced", None))
+
+    # TTL 到期 → 强制真转身（防「事实错了却永远骗下去」）
+    fsmY.state = BotState.ATTACKING
+    fsmY.attack_cd_until = 0.0
+    fsmY._faced = ("left", time.perf_counter() - 2.0)
+    boxY["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
+                          relative_direction="left"), facing=1)
+    dY.clear()
+    fsmY.tick()
+    tapsY = [e[2] for e in dY.events if e[1] == "tap"]
+    ck(tapsY[:2] == ["left", "ctrl"], "朝向事实超过 TTL → 强制真转身", tapsY[:3])
 
 
 def _test_hold(ck: Check) -> None:
