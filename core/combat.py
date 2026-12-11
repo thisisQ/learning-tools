@@ -37,6 +37,11 @@ _SAME_FLOOR_DY = 40.0
 # 注意 `WorldState.player_xy` 是**身体中心**，不是脚底。
 _PLAYER_HALF_H = 27.5
 
+# 脱困「背离怪」的最小水平间距（2026-12-12）：怪锚点与人物中心 x 差小于它，
+# 说明怪几乎贴脸（或锚点退化到中心重合），左右已经分不出来 —— 这时不猜方向，
+# 退回随机一侧（一级脱困后面本来就要随机跳一下换高度）。
+_FLEE_MIN_DX = 8.0
+
 # 「同向连击」的朝向事实最多信多久（2026-12-12）。
 #
 # 判据不是读 `ws.facing` —— 那个值在 `facing_lock_sec` 内就是**我们刚发的键**的回显
@@ -1941,15 +1946,55 @@ class CombatFSM:
         self._stuck_ref = None
         self.enter(BotState.PATROLLING)
 
+    def _flee_dir(self, ws: WorldState) -> Optional[int]:
+        """脱困方向：**背离视野里那只怪** → +1 右 / -1 左 / None（分不出方向）。
+
+        2026-12-12 替换掉原来的 `ws.facing` 来源。三条理由：
+          · 原实现的**符号与注释相反**：写的是 `pos[0] + (140 if facing >= 0 else -140)`，
+            注释却写「往反方向走」—— 朝右时它往右走，等于卡死时继续朝怪的/朝前的
+            方向顶，越是卡住越往那边顶；
+          · `ws.facing` 是**发键回执**，它回答的是「我们最后发了哪个方向键」，
+            不回答「怪在哪边」。卡死这一拍它可能刚被一次没走动的走位写成旧值；
+          · 这是一级脱困，目标只有一个：先离开卡住的那块地方。几何上要知道的
+            只有「威胁在哪边」。
+
+        **只取画面坐标的符号**：`player_xy` 与怪锚点都是画面口径，算出来的是
+        「左/右」这一个 bit；真正的目标 x 仍由调用方用世界坐标算，两套坐标不混用。
+
+        用 `ws.target` 而不是 `fresh_target()`：0.5s 前的怪定个左右也够用，
+        比「没有方向」强；怪贴脸（`|dx| < _FLEE_MIN_DX`）才认为判不出。
+        """
+        t = ws.target
+        if t is None or ws.player_xy is None:
+            return None
+        try:
+            ax = float(anchor_of(t)[0])
+            px = float(ws.player_xy[0])
+        except (TypeError, ValueError, IndexError):
+            return None
+        dx = ax - px
+        if abs(dx) < _FLEE_MIN_DX:
+            return None
+        return -1 if dx > 0 else 1
+
     def _escape_micro(self, ws: WorldState) -> None:
         pos = ws.world_pos or ws.player_xy
         if pos is None:
             self.motion.jump_step(None, stationary=True, get_player_y=self.get_player_y)
             return
-        # 往反方向走 0.4s（走位函数自己闭环，这里只借它的按键时序）。
+        # 背离怪退 0.4s（走位函数自己闭环，这里只借它的按键时序）。
         # 优先用世界坐标：`walk_to_x` / `get_player_x` 全是世界口径，拿画面 x 加
         # 140 只是"碰巧方向对"，相机偏移一大就会朝反方向走。
-        back = float(pos[0]) + (140.0 if ws.facing >= 0 else -140.0)
+        #
+        # 方向来自 `_flee_dir()`，**不看 `ws.facing`**（2026-12-12，用户拍板）：
+        # 原来那行 `140 if ws.facing >= 0 else -140` 的符号和「往反方向」的注释
+        # 是反的，朝右时会顺着朝向顶出去 —— 卡死在怪身上时等于自己往怪身上走。
+        # 视野里没怪 / 怪贴脸 → 随机一侧：一级脱困后面本来就要随机跳一次换高度，
+        # 左右谁先谁后不影响结果。
+        d = self._flee_dir(ws)
+        if d is None:
+            d = 1 if random.random() < 0.5 else -1
+        back = float(pos[0]) + 140.0 * d
         self.motion.walk_to_x(back, self.get_player_x, tolerance=10,
                               timeout_sec=0.4, platform_bounds=None,
                               stop_event=self.stop_event)

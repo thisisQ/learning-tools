@@ -1929,6 +1929,42 @@ def _test_stuck(ck: Check) -> None:
     fsm3._watch_stuck(WorldState(player_xy=(100.0, 400.0)), want_move=False)
     ck(fsm3.state is not BotState.UNSTUCK, "want_move=False 时清空计时不误判", fsm3.state)
 
+    # 一级脱困的方向：**背离怪**，与 ws.facing 无关（2026-12-12 用户拍板）。
+    # 原实现 `140 if ws.facing >= 0 else -140` 的符号跟「往反方向走」的注释是反的
+    # —— 朝右时它往右顶，卡死在怪身上就等于自己朝怪走。这组用例就是钉这个。
+    def _escape(facing: int, target, px: float = 100.0):
+        f, _b, _d, _p = _mk_fsm()
+        calls: List[dict] = []
+
+        def rec(target_x, getter=None, **kw):
+            calls.append({"x": float(target_x)})
+            return True
+
+        f.motion.walk_to_x = rec
+        f.motion.jump_step = lambda *a, **k: True
+        f._escape_micro(WorldState(now=time.perf_counter(), player_xy=(px, 400.0),
+                                   world_pos=(px, 400.0), facing=facing,
+                                   player_found=True, target=target))
+        return calls
+
+    c = _escape(1, _tgt(anchor=(400, 440)))
+    ck(bool(c) and c[0]["x"] < 100.0,
+       "脱困：怪在右 → 往左退（朝右时不顺着朝向顶出去）", c[:1])
+    c = _escape(-1, _tgt(anchor=(-200, 440)))
+    ck(bool(c) and c[0]["x"] > 100.0,
+       "脱困：怪在左 → 往右退（朝左时不顺着朝向顶出去）", c[:1])
+    c1 = _escape(1, _tgt(anchor=(400, 440)))
+    c2 = _escape(-1, _tgt(anchor=(400, 440)))
+    ck(bool(c1) and bool(c2) and c1[0]["x"] == c2[0]["x"],
+       "脱困方向与 ws.facing 无关（同一只怪、朝向相反 → 退向同一边）",
+       (c1[:1], c2[:1]))
+    c = _escape(-1, None)
+    ck(bool(c) and abs(abs(c[0]["x"] - 100.0) - 140.0) < 0.01,
+       "脱困：视野里没怪 → 随机一侧，幅度仍是 140px", c[:1])
+    c = _escape(1, _tgt(anchor=(104, 440)))
+    ck(bool(c) and abs(abs(c[0]["x"] - 100.0) - 140.0) < 0.01,
+       "脱困：怪贴脸（|dx|<8）→ 判不出左右，退回随机一侧", c[:1])
+
 
 def _test_penalty(ck: Check) -> None:
     print("\n§6.2 失败边惩罚")
