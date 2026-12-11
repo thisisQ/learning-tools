@@ -1940,6 +1940,8 @@ class HudWindow(QMainWindow):
         # 上限 5s（10 次 × 0.5s）。_boot_t0=0 表示没在等；_closing 撤销排队中的重试。
         self._boot_t0 = 0.0
         self._closing = False
+        self._boot_why = ""                  # 桥接最终没收起来的原因（闸门用它，别说笼统话）
+        self._probe_port = ""                # auto_detect 扫到的端口，重试时复用（否则每次 1.5s）
         self._labels: Dict[str, QLabel] = {}
         self._view_img = None                # 最近一帧（原始像素），贴图时按控件尺寸缩放
         self._cur_map: Optional[int] = None
@@ -1990,7 +1992,11 @@ class HudWindow(QMainWindow):
         self.title.setFont(f)
         head.addWidget(self.title)
         head.addStretch(1)
-        self.btn_start = QPushButton("启动")
+        self.btn_start = QPushButton("启动（未就绪）")
+        # 默认灰着：桥接/串口/测谎任一没就绪就不许启动（2026-12-11 用户要求）。
+        # 200ms 后 `_bootstrap_bridge` 跑起来会按实测状态重算（`_refresh_start_gate`）。
+        self.btn_start.setEnabled(False)
+        self.btn_start.setToolTip("正在建立测谎链路…")
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setEnabled(False)
         head.addWidget(self.btn_start)
@@ -2501,26 +2507,48 @@ class HudWindow(QMainWindow):
 
         host = lie.get("bridge_host", "127.0.0.1")
         port = int(lie.get("bridge_port", 24910))
+
+        # 「关了再开」必须一定能启动（用户 2026-12-11）：**端口和串口一起等**。
+        # 原来只有端口会重试，串口一失败就静默降级 dry-run —— 而 closeEvent 里
+        # `driver.close()` 在 stop_vision() 之后，常常比端口晚 1~2s 才松手，
+        # 于是新实例「抢到了端口、却丢了串口」，整个会话变成「桥接在、但 driver
+        # 是 None」，闸门报「Pico 没握手」，只能再关再开。
+        # 现在两者都就绪才建桥接，任一不满足就 0.5s 重试、5s 上限。
+        why = ""
         if port_in_use(host, port):
-            # 被占不等于「外部程序永久占用」：最常见的情况是自己刚关掉的实例
-            # 还在收尾（closeEvent 里停视觉最坏 4s，端口 0.3~2s 才放）。
-            # 原来这里直接 return → `_bridge` 永远是 None → 闸门永久拦，只能重开，
-            # 而重开又是同一个时间窗的赌局（2026-12-11 实测：19:16:21 被拦 46s）。
+            # 被占不等于「外部程序永久占用」：最常见的是自己刚关掉的实例还在收尾。
+            why = ("%s:%d 被占（多半是上一个控制台还没关干净）" % (host, port))
+        else:
+            try:
+                ok, dwhy = self._open_driver(quiet=self._boot_t0 > 0.0)
+            except Exception as e:                   # 兜底：不因为串口层异常卡死启动
+                ok, dwhy = False, "打开串口异常：%s" % e
+            if ok:
+                pass                                 # 就绪日志由 _open_driver 自己打
+            else:
+                why = dwhy
+
+        if why:
             if self._boot_t0 <= 0.0:
                 self._boot_t0 = time.perf_counter()
-                self.on_log("[测谎] %s:%d 还被占着：等它退出（最多 5s）——"
-                            "如果上一个控制台刚关，这是正常现象" % (host, port))
+                self.on_log("[测谎] 还没就绪：%s —— 等它 5s（上一个控制台刚关时这是正常的）"
+                            % why)
             elif time.perf_counter() - self._boot_t0 >= 5.0:
                 self._boot_t0 = 0.0
-                self.on_log("[测谎] %s:%d 5s 内一直没释放 —— 上次的控制台可能没退干净"
-                            "（任务管理器结束 pythonw.exe / ShellHelper 后重开）；"
-                            "或确有外部程序在监听，本次不内嵌" % (host, port))
+                self._boot_why = why
+                self.on_log("[测谎] 5s 内一直没就绪：%s —— 本次不内嵌，点「启动」会被拦"
+                            "（真卡住了就在任务管理器结束 pythonw.exe / ShellHelper 后重开）"
+                            % why)
+                self._refresh_start_gate()
                 return
             QTimer.singleShot(500, self._bootstrap_bridge)
             return
-        self._boot_t0 = 0.0              # 端口拿到了，停表
+        self._boot_t0 = 0.0              # 端口和串口都拿到了，停表
+        self._boot_why = ""
 
-        self._open_driver()
+        # 走到这里 driver 一定可用（Pico 已握手）。`dry` 恒 False —— 保留变量是因为
+        # ConfirmWatcher/Bridge 的签名要求它；「没板子就挂 dry-run」的老路子已按
+        # 用户 2026-12-11 的要求删掉：那等于「看起来在跑、测谎弹出来没人控鼠标」。
         dry = self._driver is None
 
         geom = ClientGeometry(lie.get("window", "北斗"))
@@ -2538,7 +2566,26 @@ class HudWindow(QMainWindow):
                         gain=float(lie.get("gain", 40.0)),
                         dead=float(lie.get("dead", 0.5)), watcher=watcher)
         except OSError as e:
-            self.on_log("[测谎] 桥接监听 %s:%d 失败：%s" % (host, port, e))
+            # 端口刚检查过还是被抢（别的进程在那一瞬 bind 上了）：把串口还回去再重试，
+            # 否则 driver 泄漏、下一轮又打不开。这是「保证一定能启动」的最后一道缝。
+            try:
+                if self._driver is not None:
+                    self._driver.release_all()
+                    self._driver.close()
+            except Exception:
+                pass
+            self._driver = None
+            self._boot_why = "桥接监听 %s:%d 失败：%s" % (host, port, e)
+            if self._boot_t0 <= 0.0:
+                self._boot_t0 = time.perf_counter()
+                self.on_log("[测谎] 桥接监听失败：%s —— 重试中" % e)
+            elif time.perf_counter() - self._boot_t0 >= 5.0:
+                self._boot_t0 = 0.0
+                self.on_log("[测谎] 5s 内一直监听不上 %s:%d：%s —— 本次不内嵌"
+                            % (host, port, e))
+                self._refresh_start_gate()
+                return
+            QTimer.singleShot(500, self._bootstrap_bridge)
             return
         threading.Thread(target=br.run, daemon=True, name="lie-bridge").start()
         self._bridge, self._lie_watcher = br, watcher
@@ -2549,37 +2596,60 @@ class HudWindow(QMainWindow):
         self._lie_wait = QTimer(self)
         self._lie_wait.timeout.connect(self._poll_bridge_link)
         self._lie_wait.start(1000)
+        self._refresh_start_gate()       # 桥接已建、但测谎还没连上 → 按钮先灰着并说明原因
 
-    def _open_driver(self) -> None:
-        """提前开串口，给打怪和测谎共用。失败不拦：界面照开，桥接挂 dry-run。"""
+    def _open_driver(self, quiet: bool = False) -> Tuple[bool, str]:
+        """提前开串口，给打怪和测谎共用。返回 (ok, 原因)。
+
+        **不再静默降级 dry-run**（2026-12-11 用户要求「只要保证不会因为桥接不上
+        启动不了」）：串口打不开时调用方必须知道并能重试。最常见的原因不是「没插
+        板子」，而是**上一个控制台刚关、串口还没松手**（closeEvent 里 driver.close()
+        排在 stop_vision() 之后，常比 24910 晚 1~2s）。降级成 dry-run 的后果是
+        「桥接在、driver 是 None」→ 闸门报 Pico 没握手 → 只能再关再开。
+
+        quiet=True：重试期间用，吞掉 `InputDriver` 自己那几行（否则每 0.5s 一条
+        `[Pico] 打开串口失败`）；最终失败的那一条由 `_bootstrap_bridge` 统一打。
+        """
         if self._driver is not None:
-            return
+            return True, ""
         inp = dict(self.cfg.get("input") or {})
         # **不能写死 COM5**：换了 USB 身份（VID/PID）之后 Windows 会当成新设备重新
         # 编号，COM5 可能变成 COM6/COM8。config 没指定端口就按握手自动找 ——
         # 扫所有串口发 `ID`，回 `ID:SingleAutoPico` 的那个才是我们的板子。
-        from core.input_driver import auto_detect
-        port = inp.get("port") or auto_detect()
+        # 但 `auto_detect()` 每个端口探 1.5s，重试 10 次就是 15s（冲破 5s 窗口），
+        # 所以扫到一次就记在 `_probe_port`，之后只重开这个端口。
+        from core.input_driver import InputDriver, auto_detect
+        if inp.get("port"):
+            port = inp["port"]
+        elif self._probe_port:
+            port = self._probe_port
+        else:
+            port = auto_detect()
+            if not port:
+                return False, "没检测到 Pico 串口（板子没插 / 驱动没装）"
+            self._probe_port = port
+        log = (lambda m: None) if quiet else self.sig_log.emit
         try:
-            from core.input_driver import InputDriver
             d = InputDriver(port=port,
                             baudrate=inp.get("baudrate", 115200),
                             timeout=inp.get("timeout", 0.5),
                             random_delay_ms=inp.get("random_delay_ms", 8),
-                            log=self.sig_log.emit)
+                            log=log)
         except Exception as e:
-            self.on_log("[测谎] 打开串口 %s 失败：%s" % (port, e))
-            return
+            return False, "打开串口 %s 失败：%s" % (port, e)
         if not getattr(d, "verified", False):
-            self.on_log("[测谎] %s 上没有 Pico 握手（没插板子/固件没跑）："
-                        "桥接先只记录不动鼠标" % port)
+            # 能打开但不回 ID = 真没握手；压根打不开 = 被别的进程占着（多半是旧实例）。
+            opened = getattr(d, "_ser", None) is not None
             try:
                 d.close()
             except Exception:
                 pass
-            return
+            if not opened:
+                return False, ("串口 %s 被占用（多半是上一个控制台还没关干净）" % port)
+            return False, "%s 上没有 Pico 握手（没插板子 / 固件没跑）" % port
         self._driver = d
         self.on_log("[测谎] Pico 就绪：%s（打怪与测谎共用这一个串口）" % d.port)
+        return True, ""
 
     @staticmethod
     def _proc_running(name: str) -> bool:
@@ -2618,15 +2688,18 @@ class HudWindow(QMainWindow):
         if linked and not self._lie_linked:
             self._lie_linked = True
             self.on_log("[测谎] 已连上桥接（rx=%d）：现在可以点「启动」了" % br.n_rx)
+            self._refresh_start_gate()
         elif not linked and self._lie_linked:
             self._lie_linked = False
             self.on_log("[测谎] 桥接断开（测谎程序关了或重启了）：点「启动」会被拦")
+            self._refresh_start_gate()
         interval = 10000 if linked else 1000
         if self._lie_wait is not None and self._lie_wait.interval() != interval:
             self._lie_wait.setInterval(interval)
 
     @staticmethod
-    def _lie_link_reason(lie: dict, br, driver, proc_alive: bool) -> Optional[str]:
+    def _lie_link_reason(lie: dict, br, driver, proc_alive: bool,
+                         br_why: str = "") -> Optional[str]:
         """测谎链路没就绪的原因；返回 None 才允许点「启动」（2026-12-11 用户拍板）。
 
         用户原话：「测谎不开就别开脚本；测谎没桥接上开发板也不要开」。
@@ -2648,6 +2721,11 @@ class HudWindow(QMainWindow):
         if not (lie or {}).get("bridge", True):
             return "配置关了内嵌桥接（lie.bridge=false），测谎没法接管"
         if br is None:
+            # br_why 是 `_bootstrap_bridge` 5s 重试耗尽时记下的**具体**原因
+            # （端口被占 / 串口被占 / 没握手）。有它就别再说笼统话 —— 用户
+            # 最需要知道的是「差在哪一段」，而不是「链路异常」（2026-12-11）。
+            if br_why:
+                return "%s —— 看上面 [测谎] 那几行日志" % br_why
             return ("桥接没起来（24910 被别的程序占了，或桥接模块载入失败）"
                     "—— 看上面 [测谎] 那几行日志")
         if driver is None:
@@ -2659,6 +2737,36 @@ class HudWindow(QMainWindow):
             return ("测谎软件开着但没连上桥接（24910）—— 刚开的话等 1~2s 就会出现"
                     "「已连上桥接」；已连过又断的，看它是不是被关掉或重启了")
         return None
+
+    def _refresh_start_gate(self) -> None:
+        """让「启动」按钮如实反映「现在能不能启动」（2026-12-11 用户要求）。
+
+        用户原话：「只要保证不会因为桥接不上启动不了就行」。原来按钮永远可点，
+        点了才打一句 `[启] 不许启动：…` —— 他这轮点了十几次同一句话。现在没就绪
+        就是灰的，悬停能看原因，连好自己亮。
+
+        **只在状态可能翻转时调用**（桥接建成/放弃、测谎连上/断开、识别停掉），
+        不挂常驻定时器：`_proc_running` 每次要跑 tasklist（~0.1s），每秒两次会把
+        UI 拖卡。
+        """
+        btn = getattr(self, "btn_start", None)
+        if btn is None or getattr(self, "_closing", False):
+            return
+        if self.eng is not None:
+            return                        # 已在识别/战斗中：按钮状态由 start/stop 自己管
+        why = self._lie_link_reason(
+            dict(self.cfg.get("lie") or {}), self._bridge, self._driver,
+            self._proc_running("UnifiedMonitor.exe")
+            or self._proc_running("UnifiedMonitorCore.exe"),
+            br_why=self._boot_why)
+        if why:
+            btn.setEnabled(False)
+            btn.setText("启动（未就绪）")
+            btn.setToolTip(why)
+        else:
+            btn.setEnabled(True)
+            btn.setText("启动")
+            btn.setToolTip("")
 
     def start_vision(self) -> None:
         """点「启动」先只识别地图，**不操作角色**（用户 2026-12-03）。
@@ -2678,7 +2786,8 @@ class HudWindow(QMainWindow):
         lie_why = self._lie_link_reason(
             dict(self.cfg.get("lie") or {}), self._bridge, self._driver,
             self._proc_running("UnifiedMonitor.exe")
-            or self._proc_running("UnifiedMonitorCore.exe"))
+            or self._proc_running("UnifiedMonitorCore.exe"),
+            br_why=self._boot_why)
         if lie_why:
             self.on_log("[启] 不许启动：%s" % lie_why)
             return
@@ -2767,7 +2876,7 @@ class HudWindow(QMainWindow):
                 pass
             self.eng = None
             self._alive = False
-            self.btn_start.setEnabled(True)
+            self._refresh_start_gate()       # 失败回滚后按链路实况重算按钮（可能仍不可点）
             self.btn_stop.setEnabled(False)
             return
         # 先开控制台、后插板子：引擎在这儿才建出真的 driver，回填给桥接，
@@ -3016,7 +3125,7 @@ class HudWindow(QMainWindow):
                 self.on_log("[停] 视觉线程 2s 内没退出：进程可能不会立刻结束，"
                             "下次启动若报「24910 被占」就是这个原因")
         self.btn_stop.setEnabled(False)
-        self.btn_start.setEnabled(True)
+        self._refresh_start_gate()       # 停战后按钮回到「能不能启动」的真状态，不是无条件可点
         self.title.setText("已停止")
 
     def closeEvent(self, ev) -> None:
