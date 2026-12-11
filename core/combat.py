@@ -403,7 +403,13 @@ class PlatformPatrolFSM:
                 self.phase = (PatrolPhase.ARRIVED if self.ei >= len(self.edges)
                               else PatrolPhase.EXECUTE)
                 return self.phase
-            # 落地平台既不是目标也不在旧平台 → 动作确实没成
+            # 落地平台既不是目标也不是旧平台 → 动作确实没成。
+            # 但人已经落到别的地方了，必须先把 cur 更新成实际落点：
+            # 原来这里直接进 RECOVER，_recover 又直接切 PLAN，_plan 拿**旧平台**
+            # 继续 find_path，于是原地硬重试同一条边，直到失败次数满、边被加
+            # 惩罚才醒 —— 期间白白消耗一整轮（用户 2026-12-12 指出）。
+            # 能走到这说明 pid 非 None，platform_of() 读的是真实画面，可信。
+            self.cur = pid
             self.phase = PatrolPhase.RECOVER
             return self.phase
         # 没有平台信息：只能信动作自己的返回值

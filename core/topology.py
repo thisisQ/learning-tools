@@ -155,6 +155,9 @@ class TopologyGraph:
         self.pg = pg
         self.edges: List[PlatformEdge] = []
         self.out: Dict[int, List[PlatformEdge]] = defaultdict(list)
+        # 穿绳下滑代价（平台 id → 秒），build() 里重算；先给空表，
+        # 免得将来有人直接调 _build_down 撞 AttributeError
+        self._rope_down_cost: Dict[int, float] = {}
         self._by_id: Dict[int, PlatformNode] = {p.id: p for p in pg.platforms}
         self.build()
         self._apply_takeoff_override()
@@ -181,6 +184,8 @@ class TopologyGraph:
         self.edges = []
         self.out = defaultdict(list)
         ps = self.pg.platforms
+        # 穿绳代价表要在 _build_down 之前算好（它给 DOWN_JUMP 抬 cost 用）。
+        self._rope_down_cost = self._through_rope_cost()
         self._build_down(ps)
         self._build_jump(ps)
         self._build_jump_up(ps)
@@ -262,6 +267,41 @@ class TopologyGraph:
         self._reindex()
 
     # ---------------------------------------------------------------- §4.1 下跳
+    def _through_rope_cost(self) -> Dict[int, float]:
+        """平台上「穿下去」的绳，滑到底的真实代价（同一平台多根取最快那根）。
+
+        执行层遇到 DOWN_JUMP 会**无条件改走滑绳**：`combat.py` 的 `_rope_under`
+        只看源平台 `e.from_id` 与当前 x，判据是「绳顶与台面 |Δy| <= 40 且绳 x 落在
+        台面 ±20px」，不看目标 `to_id`。而建图这边 DOWN_JUMP 只按
+        `cost_base + Δy/cost_dy`（默认 1.0 + Δy/400）计价 —— A* 于是把「先跑到
+        台子中间下跳、结果又滑绳下去」当成便宜路，实跑白跑一趟（三图实测命中
+        14/35、10/29、16/36 条下跳边）。
+
+        所以把这块台子「实际滑下去要多久」提前算出来，供 `_build_down` 抬 cost。
+        代价公式与 CLIMB_DOWN 边严格一致（down_base + 绳长/down_len），判据与
+        `_rope_under` 严格一致 —— 规划和执行必须是同一个口径。
+
+        **只抬 cost，不删边**：绳够不着的目标平台仍然能下跳过去，只是不再冒充
+        便宜路。绳底所在平台未必就是这条下跳边的目标，故这是个**下界**而不是
+        精确值 —— 宁可低估一点也不误删可达性。
+        """
+        c = self.c_climb
+        base = float(c["down_base"])
+        per = max(1.0, float(c["down_len"]))
+        out: Dict[int, float] = {}
+        for lad in self.pg.ladders:
+            length = max(1.0, float(lad.y2 - lad.y1))
+            cost = base + length / per
+            for p in self.pg.platforms:
+                if abs(float(lad.y1) - float(p.y)) > 40.0:
+                    continue
+                if not (float(p.x_min) - 20.0 <= float(lad.x)
+                        <= float(p.x_max) + 20.0):
+                    continue
+                if cost < out.get(p.id, 1e18):
+                    out[p.id] = cost
+        return out
+
     def _build_down(self, ps: Sequence[PlatformNode]) -> None:
         c = self.c_down
         dy_min, dy_max = float(c["dy"][0]), float(c["dy"][1])
@@ -283,6 +323,9 @@ class TopologyGraph:
                     continue
                 x0, x1 = span
                 cost = float(c["cost_base"]) + dy / float(c["cost_dy"])
+                # 台面上有穿绳 → 执行必然改走滑绳（combat._run_edge），
+                # 代价按滑绳算，别让 A* 把这条当成便宜路。
+                cost = max(cost, self._rope_down_cost.get(a.id, 0.0))
                 self._add(PlatformEdge(
                     from_id=a.id, to_id=b.id, action="DOWN_JUMP", cost=cost,
                     trigger_x_range=(x0, x1), landing_x=(x0 + x1) * 0.5,
