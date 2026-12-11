@@ -411,78 +411,37 @@ def selftest() -> int:
     ck(r2.player_pos is None and r2.facing_direction == keep,
        "§7.3 丢人时 player_pos=None 且朝向沿用上一帧", r2.facing_direction)
 
-    # 5) §4.2 朝向仲裁 —— 2026-12-11 起**视觉只产诊断值，不改 current_facing**。
-    #    current_facing 的唯一来源是 lock()（＝每刀下发的 face(want)）。
+    # 5) §4.2 朝向仲裁 —— 2026-12-11 起朝向只认**发键回执**。
+    #    视觉模板（左右互为镜像，翻转匹配 0.68~0.80 越过 0.60 门限）与运动学 vx
+    #    （被怪撞退时位移方向与朝向相反）两条通道已全部删除。
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    f, _c, _l, vu = fe.arbitrate(0.90, 0.20, None, 0.0)
-    ck(fe.visual_facing == "left" and vu and fe.current_facing == "right" and f == "right",
-       "视觉高分只写诊断值 visual_facing=left，不碰 current_facing",
-       (fe.visual_facing, f, vu))
-    fe.arbitrate(0.20, 0.90, None, 0.0)
-    ck(fe.visual_facing == "right" and fe.current_facing == "right",
-       "反向高分同样只写诊断值", fe.visual_facing)
-    _f, _c, _l, vu = fe.arbitrate(0.40, 0.38, None, 0.0)
-    ck(not vu and fe.visual_facing == "right",
-       "分数不够（0.40/0.38）→ 视觉不投票，诊断值保持上一帧", (fe.visual_facing, vu))
+    f, _c, locked = fe.arbitrate(None, 0.0)
+    ck(f == "right" and not locked, "无发键、无锁 → 保持默认朝向", f)
+
+    fe.note_dir(1)
+    ck(fe.arbitrate(None, 0.0)[0] == "right" and fe.confidence >= 1.0,
+       "走位发 right → note_dir(1) 写 right", fe.current_facing)
+    fe.note_dir(-1)
+    ck(fe.arbitrate(None, 0.0)[0] == "left",
+       "走位换 left → note_dir(-1) 写 left", fe.current_facing)
+    fe.note_dir(0)
+    ck(fe.current_facing == "left", "松键（intent=0）不改朝向", fe.current_facing)
+
+    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
+    fe.note_face("left", 0.03)
+    f, _c, locked = fe.arbitrate("right", 0.01)
+    ck(locked and f == "left", "转身 tap 回执后锁住窗口，人手反向键也不翻", (f, locked))
+    f, _c, _l = fe.arbitrate(None, 0.5)
+    ck(f == "left", "tap 窗口过期后保持 note_face 写下的方向", f)
+
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
     fe.lock("right", 0.45, now=0.0)
-    f, _c, locked, _v = fe.arbitrate(0.99, 0.05, "left", 0.10)
-    ck(locked and f == "right", "§5.2 攻击锁期间不翻（视觉+按键都不生效）", (f, locked))
-    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    f, _c, _l, _v = fe.arbitrate(0.55, 0.52, "left", 0.0)
-    ck(f == "left", "§4.3 按键旁路：分数不够也立刻翻", f)
-    # lock() 是 current_facing 的唯一来源 —— 它写的就是「最后一次真正发出去的 face(want)」
-    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    fe.lock("left", 0.45, now=0.0)
-    ck(fe.current_facing == "left", "lock(facing) 直接钉住朝向（战斗路径的唯一来源）",
-       fe.current_facing)
-    fe.arbitrate(0.99, 0.05, None, 0.5)
-    ck(fe.current_facing == "left", "锁过期后视觉仍不改朝向（只更新诊断）", fe.current_facing)
+    f, _c, locked = fe.arbitrate("left", 0.10)
+    ck(locked and f == "right", "§5.2 攻击锁期间不翻（人手按键也不生效）", (f, locked))
 
-    # 5.2) 通吃（毒）模板拦截 —— 2026-12-11 判据修正：**两侧都高**才算。
-    #      旧判据「max>=0.995 且 min<=0.60」把左 0.9995 / 右 0.5126 这种
-    #      方向信息完全够用的正常票误杀了，之后视觉永久不投票、facing 死在默认值。
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    f, _c, _l, vu = fe.arbitrate(1.000, 0.980, None, 0.0)
-    ck(not vu and fe.trap_hits == 1 and fe.visual_facing is None,
-       "双高（1.000/0.980）判通吃：诊断票作废、不写 visual_facing",
-       (fe.trap_hits, vu, fe.visual_facing))
-    ck(len(fe.warn_msgs) == 1 and "通吃" in fe.warn_msgs[0],
-       "通吃会攒一条告警给日志", fe.warn_msgs[:1])
-    fe.arbitrate(1.000, 0.980, None, 1.0)
-    ck(len(fe.warn_msgs) == 1, "5s 内同一条告警不重复（限流）", len(fe.warn_msgs))
-    ck(fe.pop_warnings() and not fe.pop_warnings(), "pop_warnings 取走即清空")
-
-    # 一侧满分 + 另一侧半血 = 有方向信息的正常形态，**必须不误杀**（实测常态）
-    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    _f, _c, _l, vu = fe.arbitrate(0.9995, 0.5126, None, 0.0)
-    ck(fe.trap_hits == 0 and vu and fe.visual_facing == "left",
-       "一侧满分+另一侧半血（0.9995/0.5126）不算通吃，照常投诊断票",
-       (fe.trap_hits, vu, fe.visual_facing))
-    # key_bonus 能把 0.90 抬到 1.02，通吃判据必须用**原始分**，否则每帧都误判
-    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    fe.arbitrate(0.90, 0.20, "left", 0.0)
-    ck(fe.trap_hits == 0, "key_bonus 抬上去的分不算通吃（用原始分判）", fe.trap_hits)
-
-    # 5.3) 左右模板尺寸不一致 → 必须有提示（分数本身不可比）
-    import tempfile
-    rng_t = np.random.default_rng(11)
-    with tempfile.TemporaryDirectory() as td:
-        cv2.imwrite(os.path.join(td, "facing_left_x.png"),
-                    rng_t.integers(0, 255, (20, 35)).astype(np.uint8))
-        cv2.imwrite(os.path.join(td, "facing_right_x.png"),
-                    rng_t.integers(0, 255, (24, 34)).astype(np.uint8))
-        fe = FacingEngine(dict(cfg["mainview"]["facing"]), td)
-        ck(fe.has_visual and "尺寸不一致" in fe.tpl_warn,
-           "左右模板尺寸不同 → 明确告警（旧 35x20 / 34x24 就是这种）", fe.tpl_warn)
-        with tempfile.TemporaryDirectory() as td2:
-            cv2.imwrite(os.path.join(td2, "facing_left_x.png"),
-                        rng_t.integers(0, 255, (20, 35)).astype(np.uint8))
-            cv2.imwrite(os.path.join(td2, "facing_right_x.png"),
-                        rng_t.integers(0, 255, (20, 35)).astype(np.uint8))
-            fe2 = FacingEngine(dict(cfg["mainview"]["facing"]), td2)
-            ck(fe2.has_visual and "尺寸不一致" not in (fe2.tpl_warn or ""),
-               "尺寸一致 → 不误报", fe2.tpl_warn)
+    ck(fe.arbitrate("left", 0.0)[0] == "left", "§4.3 人手按键旁路立刻翻")
+    ck(fe.arbitrate(None, 0.0)[0] == "left", "松手后保持（不再有 vx 兜底乱翻）")
 
     # 5.4) 方向键前台过滤：hwnd 为空不拦（自测/探针），给了窗口就要求它在前后台
     ck(foreground_ok(None) and foreground_ok(0), "hwnd 为空 → 不校验（不拦离线自测）")
@@ -494,28 +453,6 @@ def selftest() -> int:
         ck(not foreground_ok(0x00DEAD01),
            "窗口不在前台 → 方向键不采信（防止在别处按方向键带偏朝向）")
         ck(foreground_ok(_fg), "前台窗口自己 → 采信")
-
-    # 5.5) §4.2 视觉模板：ROI 必须容得下模板
-    #      旧实现按名牌框放大 1.6 倍算 ROI，身体框 12×12 时 ROI 只有 19×19，
-    #      模板 20×20 就 matchTemplate 不了 → 静默返回 None，info() 还显示「有模板」。
-    rng2 = np.random.default_rng(7)
-    tpl_l = rng2.integers(40, 220, (20, 20)).astype(np.float32)
-    tpl_r = rng2.integers(40, 220, (20, 20)).astype(np.float32)
-    fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    fe.tpl_left, fe.tpl_right = [tpl_l], [tpl_r]
-    fe.tpl_w = fe.tpl_h = 20
-    fe.has_visual = True
-    canvas2 = np.full((240, 240), 150, np.float32)
-    canvas2[100:120, 100:120] = tpl_l
-    sl, sr = fe.visual_scores(canvas2, (104, 104, 12, 12))
-    ck(sl is not None and sr is not None,
-       "§4.2 模板比名牌框大时 ROI 仍容得下（不再静默 None）", (sl, sr))
-    ck(sl is not None and sl > sr + 0.2,
-       "§4.2 画里是左向特征 → S_left 明显高于 S_right", (sl, sr))
-    fe.tpl_left = [np.full((20, 20), 200, np.float32), tpl_l]
-    sl2, _sr2 = fe.visual_scores(canvas2, (104, 104, 12, 12))
-    ck(sl2 is not None and abs(sl2 - 1.0) < 0.05,
-       "§4.2 同向多张模板取最大分（一张废图不影响）", sl2)
 
     # 6) §6 攻击盒镜像
     b_r = det.attack_boxes((500, 300), "right")

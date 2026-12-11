@@ -120,6 +120,10 @@ class MotionController:
         # 01 §7.1：运动学模型需要知道「推力方向」才能积分。这里只在方向真正
         # 变化时回调一次（-1/0/+1），由上层接到 HorizontalMotionModel.set_direction。
         self.dir_hook: Optional[Callable[[int], None]] = None
+        # 转身回执（2026-12-11）：`face()` 的 tap 真发出去之后回调一次，
+        # 参数 (key, hold_sec)。02 的 FacingEngine 靠它把朝向钉到该方向 ——
+        # 这是朝向唯一确定性的来源，不经过画面、不经过系统键盘状态。
+        self.face_hook: Optional[Callable[[str, float], None]] = None
         self.last_walk_priority_interrupted = False
         self.last_takeoff_x: Optional[float] = None
         self.stats = {"walk": 0, "walk_ok": 0, "jump": 0, "down": 0, "climb": 0,
@@ -197,12 +201,22 @@ class MotionController:
 
     # ---------------------------------------------------------------- 转身/攻击/拾取
     def face(self, direction) -> bool:
-        """瞬时转身（05 §5.2）。direction: 'left'/'right'/1/-1。"""
+        """瞬时转身（05 §5.2）。direction: 'left'/'right'/1/-1。
+
+        发键成功后立刻回调 `face_hook(key, turn_tap)`：朝向由**这次真发出去的 tap**
+        决定，不再靠视觉或运动学猜。tap 是幂等的 —— 不管人物此刻朝哪，按一次就一定
+        转过去，所以回调值恒等于真实朝向。
+        """
         key = "right" if direction in ("right", 1, True) else "left"
         try:
             self.driver.tap(key, hold=self.turn_tap)
         except Exception:
             return False
+        if self.face_hook is not None:
+            try:
+                self.face_hook(key, self.turn_tap)
+            except Exception as e:
+                self.log("[动作] face_hook 失败: %s" % e)
         return True
 
     def attack(self) -> bool:

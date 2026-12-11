@@ -12,15 +12,16 @@
 3. **颜色指纹在近灰底上要关掉色相门**：§3.2 的 `H±18` 假设名牌有明确底色。
    实测这个客户端的名牌是半透明深绿底（S 中位 146 但 H 很散），H 门会把
    「同款名牌 + 不同背景」误杀；`S_dom < 40` 时按灰底处理，只卡 S/V，不卡 H。
-4. **朝向模板缺失时降级**：文档要求 `facing_templates/{left,right}`。没有模板时
-   视觉模态不参与，靠硬件按键 + 运动学仲裁，`facing_confidence` 打折并置
-   `facing_visual=False`，绝不用画面中心或默认值硬凑。
+4. **朝向来源只有一个：发键回执**（2026-12-11 定稿）。`MotionController` 每发一个
+   方向键就回调一次（走位 `note_dir` / 转身 `note_face`），`current_facing` 恒等于
+   最后真正发出去的方向。视觉模板与运动学 `vx` 两条旧通道已删除：前者左右贴图
+   互为镜像、翻转匹配就有 0.68~0.80，天然击穿 0.60 门限；后者被怪撞退时位移方向
+   与真实朝向相反。
 5. **身体框宽度**按 §3.1 是 `w * 0.45`，本客户端 36px 名牌算出来只有 16px，
-   明显窄于实际角色（约 40px）。该框只用于画图与朝向 ROI，不影响人物坐标；
-   朝向 ROI 额外按 `roi_pad` 外扩，避免把脸裁掉。
-6. **硬件按键旁路**：Pico 是以 HID 键盘身份发键的，`GetAsyncKeyState` 能读到，
-   所以 §4.3 的「物理按键介入」可以直接用。副作用是：游戏窗口失焦时它读到的是
-   你在别处按的方向键，因此只在窗口前台时才采信（`key_focus_only`）。
+   明显窄于实际角色（约 40px）。该框只用于画图与攻击盒，不影响人物坐标。
+6. **硬件按键旁路**：`GetAsyncKeyState` 只用于「人手动按了方向键」这一种情况。
+   程序自身发键走串口板子，是否进系统键盘队列未实测（自动化进程内测不出），
+   因此朝向不依赖它 —— 依赖的是发键回执。
 """
 from __future__ import annotations
 
@@ -41,18 +42,9 @@ from . import playerstate, skills
 MODE_PLATE = "plate"      # 02 §3.1 模式 1：名牌/勋章长条
 MODE_FULL = "full"        # 02 §3.1 模式 2：帽子到名牌的全身竖框
 
-# 02 §4.2 的门限（默认值，可被 config.mainview.facing 覆盖）。
-# 2026-12-11 视觉降级为「只做诊断」后，瞬时翻转（imm_*）与滞后确认（confirm_frames）
-# 这两档不再存在 —— 它们的存在前提是「视觉能改朝向」，而这个前提已经被拿掉了。
-FACE_MIN_SCORE = 0.60
-FACE_MIN_MARGIN = 0.025
-# 通吃（毒）模板拦截（2026-12-10 补丁，判据 2026-12-11 修正）
-# 毒模板的特征是「两张模板对同一块像素都给高分」= 方向信息为零（左右对称的正脸、
-# 或者干脆是同一张贴图）。判据必须看**低的那一侧**：
-#   旧判据 max>=0.995 && min<=0.60 → 把「一侧满分 + 另一侧半血」这种**正常**情况
-#   也判成毒（实测左 0.9995 / 右 0.5126，方向信息其实完全够用），整票作废后
-#   视觉永久不投票，`facing` 死在默认值上。现在只看 min。
-FACE_TRAP_LOW = 0.90
+# 02 §4.2 的视觉门限已随视觉通道一起删除（2026-12-11）。保留一行说明位置：
+# 原来这里有 FACE_MIN_SCORE / FACE_MIN_MARGIN / FACE_TRAP_LOW 三个常量，
+# 现在朝向只认发键回执（note_dir / note_face），不再有模板分需要比。
 
 
 # --------------------------------------------------------------------------- 数据模型
@@ -83,7 +75,6 @@ class MainViewResult:
     template_score: float = 0.0
     color_ratio: float = 0.0
     cost: float = 0.0
-    facing_visual: bool = False
     feet_y: Optional[int] = None
     reject: str = ""            # 未找到时的原因（02 §3.4 诊断）
     zone_used: bool = False     # 本帧是否追加过六分区兜底（诊断：区分漏票/锁错）
@@ -408,106 +399,27 @@ class NametagModel:
 # --------------------------------------------------------------------------- 朝向引擎
 
 class FacingEngine:
-    """02 §4：朝向仲裁 + §5 攻击动作锁。
+    """02 §4：朝向状态 + §5 攻击动作锁。
 
-    2026-12-11 起职责有变化：**视觉只产诊断值，不改朝向**（用户拍板 1+2）。
-    真正决定朝向的是 `lock()` 写入的指令值 —— 也就是 `CombatFSM._strike` 每刀
-    下发的 `face(want)`。所以这个类现在管的是「朝向状态 + 视觉观察窗口」。
+    2026-12-11 定稿：朝向**只有一个来源 —— 真正发出去的方向键**。
+      · 走位：`MotionController._set_dir` → `dir_hook` → `note_dir(intent)`
+      · 转身：`MotionController.face` → `face_hook` → `note_face(key)`
+      · 攻击：`CombatFSM._strike` 每刀 `lock(want, lock_sec)` 保护这一刀
+    视觉模板与运动学 `vx` 已删除，`arbitrate()` 只保留「锁中不动 + 人手按键」两条。
     """
 
     def __init__(self, fcfg: Optional[dict] = None, tpl_dir: str = "") -> None:
         c = fcfg or {}
-        self.min_score = float(c.get("min_score", FACE_MIN_SCORE))
-        self.min_margin = float(c.get("min_margin", FACE_MIN_MARGIN))
         self.lock_sec = float(c.get("lock_sec", 0.45))
         self.key_immediate = bool(c.get("key_immediate", True))
-        self.key_bonus = float(c.get("key_bonus", 0.12))
-        self.vx_min = float(c.get("vx_min", 12.0))    # px/s，低于它当静止
-        self.roi_pad = float(c.get("roi_pad", 1.6))
-        # 通吃模板拦截（判据 2026-12-11 修正）：**两侧都 ≥trap_low** 才算无方向信息。
-        # 旧判据「一侧高 + 另一侧低」是误杀 —— 那恰恰是有方向信息的正常形态。
-        self.trap_low = float(c.get("trap_low", FACE_TRAP_LOW))
-        self.trap_hits = 0
-        self._trap_log_t = -1e9
-        self.warn_msgs: List[str] = []      # 待外部打印（检测器每帧 pop 走）
+        self.warn_msgs: List[str] = []      # 待外部打印（检测器每帧 pop 走；当前已无来源）
 
         self.current_facing = "right"
         self.confidence = 0.0
-        # 视觉方向只做诊断（2026-12-11 用户拍板：视觉不参与战斗决策）。
-        # 战斗路径读的是 current_facing = 「最后一次下发的 face(want)」，
-        # 它幂等且每刀都发，所以一定等于真实朝向；视觉只留个观察窗口。
-        self.visual_facing: Optional[str] = None
-        self.visual_conf = 0.0
         self.lock_until = 0.0
-        self._last_pos: Optional[Tuple[float, float]] = None
-        self._last_ts: Optional[float] = None
-        self.vx = 0.0
 
-        # 文档说「包含向左和向右两组模板」，所以是列表不是单张：同一朝向可放多张姿态。
-        self.tpl_left: List[np.ndarray] = []
-        self.tpl_right: List[np.ndarray] = []
-        self.has_visual = False
-        self.tpl_w = 0          # 最大模板宽，决定 ROI 下限
-        self.tpl_h = 0
-        self.tpl_warn = ""      # 尺寸不合理时的提示，info() 里打出来
-        if tpl_dir:
-            self._load_templates(tpl_dir)
-
-    def _load_templates(self, d: str) -> None:
-        if not os.path.isdir(d):
-            return
-        left: List[np.ndarray] = []
-        right: List[np.ndarray] = []
-        for fn in sorted(os.listdir(d)):
-            if not fn.lower().endswith((".png", ".jpg", ".bmp")):
-                continue
-            name = fn.lower()
-            img = imread_any(os.path.join(d, fn))
-            if img is None:
-                continue
-            if img.ndim == 3:
-                if img.shape[2] == 4:      # 带 alpha 的裁图：透明像素当背景，别混进灰度
-                    a = img[:, :, 3]
-                    rgb = img[:, :, :3].astype(np.float32)
-                    g0 = cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
-                    w = (a > 16).astype(np.float32)
-                    if w.sum() > 0.2 * w.size:
-                        # 用 alpha 内的均值把透明区拉开，避免大片 0 值拉低 CCOEFF 方差
-                        g0 = g0 * w + (float(g0[w > 0].mean()) if w.sum() else 0.0) * (1.0 - w)
-                    img = g0
-                else:
-                    img = cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2GRAY)
-            g = np.ascontiguousarray(np.asarray(img, dtype=np.float32))
-            if g.shape[0] < 8 or g.shape[1] < 8:
-                continue
-            if "left" in name or name.startswith("l_"):
-                left.append(g)
-            elif "right" in name or name.startswith("r_"):
-                right.append(g)
-        self.tpl_left, self.tpl_right = left, right
-        self.has_visual = bool(left) and bool(right)
-        if self.has_visual:
-            allt = left + right
-            self.tpl_w = max(int(t.shape[1]) for t in allt)
-            self.tpl_h = max(int(t.shape[0]) for t in allt)
-            # 左右尺寸不一致 → 分数不可比（CCOEFF 的分跟模板尺寸/内容强相关）。
-            # 旧的 facing_left_100 是 35x20、facing_right_100 是 34x24，差 4 行灰度，
-            # 这种模板哪怕内容对，分数也会天然偏低，后面所有门限都白调。
-            sz_l = {(int(t.shape[1]), int(t.shape[0])) for t in left}
-            sz_r = {(int(t.shape[1]), int(t.shape[0])) for t in right}
-            mixed = sz_l != sz_r
-            # 02 §4.2 的模板是「面部/帽子/服饰」局部，不是整个人、也不是整屏
-            if self.tpl_w > 160 or self.tpl_h > 200:
-                self.tpl_warn = "模板 %dx%d 偏大（应只框脸部/上半身）" % (self.tpl_w, self.tpl_h)
-            elif self.tpl_w < 12 or self.tpl_h < 12:
-                self.tpl_warn = "模板 %dx%d 太小，特征不够" % (self.tpl_w, self.tpl_h)
-            if mixed:
-                tail = "左右模板尺寸不一致（左 %s / 右 %s），分数不可比" % (
-                    "/".join("%dx%d" % s for s in sorted(sz_l)),
-                    "/".join("%dx%d" % s for s in sorted(sz_r)))
-                self.tpl_warn = (self.tpl_warn + "；" + tail) if self.tpl_warn else tail
-        elif left or right:
-            self.tpl_warn = "只有单侧模板（左%d/右%d），视觉模态不启用" % (len(left), len(right))
+        # `tpl_dir` 只为不破坏构造函数签名而保留：视觉朝向已删除（2026-12-11）。
+        _ = tpl_dir
 
     # ---------------- §5.2 攻击动作锁
     def lock(self, facing: Optional[str] = None, duration_sec: Optional[float] = None,
@@ -528,91 +440,55 @@ class FacingEngine:
         t = time.perf_counter() if now is None else float(now)
         return t < self.lock_until
 
-    # ---------------- 运动学模态：vx 由人物坐标差分得到
-    def observe_position(self, pos: Optional[Tuple[float, float]],
-                         now: Optional[float] = None) -> float:
-        t = time.perf_counter() if now is None else float(now)
-        if pos is None:
-            return self.vx
-        if self._last_pos is not None and self._last_ts is not None:
-            dt = t - self._last_ts
-            if 1e-4 < dt < 1.0:
-                inst = (float(pos[0]) - float(self._last_pos[0])) / dt
-                self.vx = 0.60 * self.vx + 0.40 * inst
-        self._last_pos = (float(pos[0]), float(pos[1]))
-        self._last_ts = t
-        return self.vx
+    # ---------------- §4.2 朝向仲裁
+    def arbitrate(self, key_dir: Optional[str] = None, now: Optional[float] = None
+                  ) -> Tuple[str, float, bool]:
+        """返回 (facing, confidence, locked)。
 
-    # ---------------- §4.2 仲裁（可单测的纯逻辑）
-    def arbitrate(self, s_left: Optional[float], s_right: Optional[float],
-                  key_dir: Optional[str] = None, now: Optional[float] = None
-                  ) -> Tuple[str, float, bool, bool]:
-        """返回 (facing, confidence, locked, visual_used)。
+        2026-12-11 起朝向**只有一个来源**：真正发出去的方向键。
+          · 攻击：`CombatFSM._strike` 每刀 `face(want)` → `note_face()` 写值
+          · 走位：`MotionController._set_dir` → `dir_hook` → `note_dir()` 写值
+        两条都不经过画面、不经过系统键盘状态，因此不受采样频率影响。
 
-        2026-12-11（用户拍板 1+2）：**视觉票不再改写 current_facing**，
-        只更新诊断字段 visual_facing / visual_conf。战斗路径读的 current_facing
-        只有一个来源 —— 最后一次 `lock()`，也就是最后一次下发的 `face(want)`。
-
-        为什么敢这么切：`motion.face()` 是 30ms 的 tap 方向键，**幂等** ——
-        不管人物此刻朝哪，按一次 want 就一定转过去。所以「最后发出去的方向」
-        恒等于真实朝向。而视觉判朝向三轮都失败（对称正脸恒 1.000 / 头部特写
-        0.9995 vs 0.5126 —— 冒险岛头部左右共用同一张贴图，裁头永远没有方向信息）。
-        一个必然正确的指令，胜过一条猜了会错的视觉。
+        删掉的两条旧通道及理由：
+          · 视觉模板：冒险岛角色左右贴图互为镜像，翻转匹配实测 0.68~0.80，
+            已越过 min_score 0.60 —— 「错的那一侧」天然过线；ROI 又窄得没有
+            位移搜索空间，分数退化成内容相似度。
+          · 运动学 vx：被怪撞退时位移方向与真实朝向相反；定位框帧间抖动也能
+            让 vx 越过 12px/s。两条都会把朝向直接判反。
         """
         t = time.perf_counter() if now is None else float(now)
         if t < self.lock_until:                      # §5.2：锁中一律不翻
-            return self.current_facing, self.confidence, True, False
+            return self.current_facing, self.confidence, True
 
-        # §4.3 硬件旁路：方向键明确按下 → 立刻翻转（玩家真按了键，这是真值，保留）
+        # §4.3 手动按键旁路：玩家真按了方向键，这是真值。
+        # 只对人手有效 —— 板子发的 30ms tap 是否进系统键盘队列未经实测，
+        # 程序自身发键一律走 note_dir/note_face，不依赖这里。
         if (self.key_immediate and key_dir in ("left", "right")
                 and key_dir != self.current_facing):
             self.current_facing = key_dir
             self.confidence = 1.0
-            return self.current_facing, 1.0, False, False
+        return self.current_facing, self.confidence, False
 
-        visual_used = False
-        if s_left is not None and s_right is not None:
-            sl_raw, sr_raw = float(s_left), float(s_right)
-            # 通吃（毒）模板：**两侧都高** → 方向信息为零。只看低的那一侧，
-            # 因为「一侧满分 + 另一侧半血」恰恰是有方向信息的正常形态（实测常态）。
-            if min(sl_raw, sr_raw) >= self.trap_low:
-                self.trap_hits += 1
-                self.visual_facing = None
-                self.visual_conf = min(sl_raw, sr_raw)
-                if t - self._trap_log_t >= 5.0:
-                    self._trap_log_t = t
-                    self.warn_msgs.append(
-                        "[朝] 模板通吃 左%.2f/右%.2f，两侧都高 → 方向信息为零，仅诊断"
-                        % (sl_raw, sr_raw))
-                    del self.warn_msgs[:-6]
-            else:
-                sl, sr = sl_raw, sr_raw
-                if key_dir == "left":
-                    sl += self.key_bonus
-                elif key_dir == "right":
-                    sr += self.key_bonus
-                best = max(sl, sr)
-                diff = abs(sl - sr)
-                if best >= self.min_score and diff >= self.min_margin:
-                    # 只记诊断：这是「视觉认为」的方向，不参与任何决策
-                    self.visual_facing = "left" if sl > sr else "right"
-                    self.visual_conf = max(0.3, min(1.0, best))
-                    visual_used = True
+    # ---------------- 发键回执：朝向的唯一确定性来源
+    def note_dir(self, intent: int) -> None:
+        """走位方向意图：+1 右 / -1 左 / 0 松键。
 
-        # 视觉不可用时的兜底：按键 > 运动学 > 保持。
-        # 这两条只在**非战斗**时有意义 —— 每刀都 lock(want)，锁定期直接返回，
-        # 战斗期间走不到这里。
-        if key_dir in ("left", "right"):
-            if key_dir != self.current_facing:
-                self.current_facing = key_dir
-                self.confidence = 0.7
-            return self.current_facing, self.confidence, False, False
-        if abs(self.vx) >= self.vx_min:
-            cand = "right" if self.vx > 0 else "left"
-            if cand != self.current_facing:
-                self.current_facing = cand
-                self.confidence = 0.5
-        return self.current_facing, self.confidence, False, visual_used
+        松键（0）**不改朝向** —— 人物停下时朝向保持，这是游戏里的真实行为。
+        """
+        if intent > 0:
+            self.current_facing, self.confidence = "right", 1.0
+        elif intent < 0:
+            self.current_facing, self.confidence = "left", 1.0
+
+    def note_face(self, key: str, hold_sec: float = 0.03) -> None:
+        """转身 tap 已经真发出去 → 朝向立刻等于该方向，并锁住 tap 生效窗口。
+
+        锁时长取 tap 时长 + 50ms：tap 没走完时不让别的东西插手，走完即过期，
+        交给下一次发键回执。
+        """
+        if key in ("left", "right"):
+            self.lock(key, float(hold_sec) + 0.05)
 
     def pop_warnings(self) -> List[str]:
         """取走待打印的告警（通吃模板等）。FacingEngine 本身没有日志通道，
@@ -620,57 +496,10 @@ class FacingEngine:
         out, self.warn_msgs = self.warn_msgs, []
         return out
 
-    # ---------------- 视觉模态
-    def visual_scores(self, gray: np.ndarray,
-                      bbox: Sequence[int]) -> Tuple[Optional[float], Optional[float]]:
-        """02 §4.2：在身体 ROI 内分别求左/右模板的最大 CCOEFF 分。
-
-        ROI 必须**以身体中心为基准并由模板尺寸兜底**：早先版本按名牌框放大 1.6 倍算，
-        用户把整个人框进模板（38×58）时 ROI 只有 58×32，模板比 ROI 大，
-        `matchTemplate` 直接返回 None —— 静默降级成按键/运动学，`info()` 还显示「有模板」。
-        现在 ROI 取 max(身体框×roi_pad, 模板×1.12)，保证任何合法模板都放得下。
-        """
-        if not self.has_visual:
-            return None, None
-        x, y, w, h = [int(v) for v in bbox]
-        cx, cy = x + w * 0.5, y + h * 0.5
-        roi_w = max(int(w * self.roi_pad), int(self.tpl_w * 1.12) + 8)
-        roi_h = max(int(h * self.roi_pad), int(self.tpl_h * 1.12) + 8)
-        H, W = gray.shape[:2]
-        x0 = int(round(cx - roi_w * 0.5))
-        y0 = int(round(cy - roi_h * 0.5))
-        x1, y1 = x0 + roi_w, y0 + roi_h
-        # 越界靠平移而不是缩小 —— 缩小会让模板又放不下
-        if x0 < 0:
-            x1 -= x0
-            x0 = 0
-        if y0 < 0:
-            y1 -= y0
-            y0 = 0
-        if x1 > W:
-            x0 -= x1 - W
-            x1 = W
-        if y1 > H:
-            y0 -= y1 - H
-            y1 = H
-        x0, y0 = max(0, x0), max(0, y0)
-        if x1 - x0 < 8 or y1 - y0 < 8:
-            return None, None
-        roi = gray[y0:y1, x0:x1]
-
-        def score(tpls: List[np.ndarray]) -> Optional[float]:
-            best: Optional[float] = None
-            for tpl in tpls:
-                if tpl.shape[0] > roi.shape[0] or tpl.shape[1] > roi.shape[1]:
-                    continue
-                r = _match_template(roi, tpl)
-                _mn, mx, _ml, _loc = cv2.minMaxLoc(r)
-                mx = float(mx)
-                if np.isfinite(mx) and (best is None or mx > best):
-                    best = mx
-            return best
-
-        return score(self.tpl_left), score(self.tpl_right)
+    # ---------------- 视觉模态已删除（2026-12-11）
+    # `visual_scores()` / `_load_templates()` / `observe_position()` 三条通道
+    # 全部移除。理由见 arbitrate() 的 docstring：两份模板互为镜像、阈值天然击穿；
+    # vx 被撞退反向。朝向改由发键回执（note_dir / note_face）唯一决定。
 
 
 # --------------------------------------------------------------------------- 主检测器
@@ -690,15 +519,11 @@ class MainViewDetector:
 
         fcfg = dict(mc.get("facing") or {})
         fcfg.setdefault("lock_sec", mc.get("attack_lock_sec", 0.45))
-        fcfg.setdefault("roi_pad", mc.get("roi_pad", 1.6))
-        fdir = _resolve(mc.get("facing_templates", "assets/templates/facing"),
-                        self.assets_root)
-        self.facing = FacingEngine(fcfg, fdir)
+        self.facing = FacingEngine(fcfg)
         # 模板页覆盖写盘后要能重载：把构造参数留一份，别只留实例
         self._mc = mc
         self._tpl_path = tpl_path
         self._fcfg = fcfg
-        self._fdir = fdir
         self._reload_pending = False
         self.last_reload = ""
 
@@ -770,15 +595,10 @@ class MainViewDetector:
         except Exception as e:
             self.last_reload = "名字牌重载失败：%s" % e
             return self.last_reload
-        self.facing = FacingEngine(self._fcfg, self._fdir)
+        self.facing = FacingEngine(self._fcfg)
         self._last_ok = None       # 换了模板，旧坐标不再可信
-        n = len(self.facing.tpl_left), len(self.facing.tpl_right)
-        if not self.facing.has_visual:
-            tail = "；朝向视觉模板只有单侧，视觉模态不启用"
-        else:
-            tail = ""
-        self.last_reload = ("模板已重载：名字牌 %dx%d，朝向 左%d/右%d%s"
-                            % (self.nametag.w, self.nametag.h, n[0], n[1], tail))
+        self.last_reload = ("模板已重载：名字牌 %dx%d（朝向走发键回执，无模板）"
+                            % (self.nametag.w, self.nametag.h))
         return self.last_reload
 
     # ---------------- §6 攻击盒
@@ -1168,7 +988,6 @@ class MainViewDetector:
         if self.backend == "yolo":
             yp = self._yolo_player(t)
             if yp is not None:
-                self.facing.observe_position(yp["pos"], t)
                 return self._assemble(res, gray, yp["pos"], yp["bbox"], yp["feet"],
                                       t, t0, None, yp["box"])
             return self._miss(res, t, t0, "yolo 无主角色框")
@@ -1180,8 +999,7 @@ class MainViewDetector:
             if self.backend == "hybrid":
                 yp = self._yolo_player(t)
                 if yp is not None:
-                    self.facing.observe_position(yp["pos"], t)
-                    return self._assemble(res, gray, yp["pos"], yp["bbox"], yp["feet"],
+                        return self._assemble(res, gray, yp["pos"], yp["bbox"], yp["feet"],
                                           t, t0, None, yp["box"])
             return self._miss(res, t, t0)
 
@@ -1218,13 +1036,11 @@ class MainViewDetector:
         但 `player_pos` / `player_bbox` / `feet_y` 的口径与名字牌路径**完全一致**，
         下游（tracker / WorldCoord / FSM）不需要知道是谁给的。
         """
-        self.facing.observe_position(pos, t)
         try:
             key_dir = self.key_reader() if self.key_reader else None
         except Exception:
             key_dir = None
-        sl, sr = self.facing.visual_scores(gray, bbox)
-        facing, conf, locked, visual_used = self.facing.arbitrate(sl, sr, key_dir, t)
+        facing, conf, locked = self.facing.arbitrate(key_dir, t)
         boxes = self.attack_boxes(pos, facing, feet_y=feet)
 
         res.player_found = True
@@ -1233,7 +1049,6 @@ class MainViewDetector:
         res.facing_direction = facing
         res.facing_confidence = conf
         res.is_facing_locked = locked
-        res.facing_visual = visual_used
         res.attack_box = boxes.attack
         res.rear_attack_box = boxes.rear_attack
         res.front_skirmish_box = boxes.front_skirmish
@@ -1267,16 +1082,10 @@ class MainViewDetector:
 
     def info(self) -> str:
         f = self.facing
-        if f.has_visual:
-            fl = "左%d右%d %dx%d（仅诊断，不参与决策）" % (
-                len(f.tpl_left), len(f.tpl_right), f.tpl_w, f.tpl_h)
-            if f.tpl_warn:
-                fl += "（%s）" % f.tpl_warn
-        else:
-            # 2026-12-11 起没有模板是**正常状态**：朝向由每刀下发的 face(want) 决定
-            fl = "无（正常：朝向＝每刀下发的 face(want)，视觉只做观察）"
-            if f.tpl_warn:
-                fl += " %s" % f.tpl_warn
-        return "%s | 朝向模板 %s | 粗搜 %.2fx 门限 %.2f 票≥%d 单块≥%.2f" % (
+        # 2026-12-11 起朝向只有一个来源：发键回执（走位 note_dir / 转身 note_face）。
+        # 视觉模板与运动学 vx 两条旧通道已删除，这里不再报告模板状态。
+        fl = "发键回执（走位 note_dir / 转身 note_face）"
+        _ = f
+        return "%s | 朝向 %s | 粗搜 %.2fx 门限 %.2f 票≥%d 单块≥%.2f" % (
             self.nametag.info(), fl,
             self.coarse_scale, self.part_gate, self.min_votes, self.single_gate)

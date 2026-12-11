@@ -202,6 +202,34 @@ class VisionEngine:
             return None
         return ids or None
 
+    def _wire_dir(self, wc, mv, motion=None) -> None:
+        """方向键意图**双播**：01 §7.1 运动学模型 + 02 朝向引擎。
+
+        原来只喂运动学模型，走位发键后 `FacingEngine.current_facing` 不更新，
+        于是 `CombatFSM._escape_micro` 读 `ws.facing` 拿到旧值、往反方向脱困。
+        2026-12-11 起朝向只认发键回执，这条必须接上 —— 走位是发键，发键就是真值。
+        """
+        m = motion if motion is not None else self.motion
+        if m is None:
+            return
+        wm = getattr(wc, "motion", None) if wc is not None else None
+        set_dir = getattr(wm, "set_direction", None) if wm is not None else None
+        fe = getattr(mv, "facing", None) if mv is not None else None
+
+        def _hook(intent: int) -> None:
+            if set_dir is not None:
+                try:
+                    set_dir(intent)
+                except Exception:
+                    pass
+            if fe is not None:
+                try:
+                    fe.note_dir(intent)
+                except Exception:
+                    pass
+
+        m.dir_hook = _hook
+
     def switch_map(self, mid: int, why: str = "") -> bool:
         """01 §地图切换重置：换图必须清缓存重载，否则旧图窗口尺寸污染新图。"""
         with self._lock:
@@ -264,7 +292,7 @@ class VisionEngine:
                 self._mob_logged = False
                 # 01 §7.1：换图后比例尺变了，运动学模型要重新对齐
                 if self.motion is not None and getattr(wc, "motion", None) is not None:
-                    self.motion.dir_hook = wc.motion.set_direction
+                    self._wire_dir(wc, self.mv)
                 if topo is not None:
                     st = topo.stats()
                     self.log("[图] %s 载入 %d %s：世界 %dx%d 平台 %d 边 %d 怪种 %d"
@@ -760,7 +788,9 @@ class CombatEngine:
         if not v.build():
             return False
         if v.wc is not None and getattr(v.wc, "motion", None) is not None:
-            m.dir_hook = v.wc.motion.set_direction
+            self._wire_dir(v.wc, v.mv, motion=m)
+        if getattr(v.mv, "facing", None) is not None:
+            m.face_hook = v.mv.facing.note_face
         self.vision, self.motion = v, m
         self.fsm = CombatFSM(self.driver, m, v.topo, self.cfg, log=self.log,
                              snapshot=v.snapshot,

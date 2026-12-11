@@ -1059,10 +1059,6 @@ class TemplatePanel(QWidget):
     SLOTS = (
         ("nametag", "名字牌", "assets/templates/player_nametag.png",
          "只框名字横条（宽高比 ≥1.8）。截取即覆盖旧的。", (400, 120)),
-        ("left", "朝向左", "assets/templates/facing/facing_left_100.png",
-         "只框脸/帽子（宽 30~50、高 18~35），不要整身、不要整屏。", (240, 240)),
-        ("right", "朝向右", "assets/templates/facing/facing_right_100.png",
-         "只框脸/帽子（宽 30~50、高 18~35），不要整身、不要整屏。", (240, 240)),
     )
 
     def __init__(self, cfg: dict, log=None, parent=None, hw_getter=None):
@@ -1241,8 +1237,6 @@ class TemplatePanel(QWidget):
                      "（正常应只框名字横条）" % (w / float(h)))
         p = self._path(kind)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        if kind in ("left", "right"):
-            self._purge_old(kind)
         if not imwrite_any(p, img):
             self.log("[模] 写盘失败：%s" % p)
             return
@@ -1250,28 +1244,6 @@ class TemplatePanel(QWidget):
                  % (os.path.basename(p), w, h, ("，" + how) if how else ""))
         self._refresh(kind)
         self.saved.emit(p)
-
-    # ---------------------------------------------------------------- 覆盖前清理
-    def _purge_old(self, kind: str) -> None:
-        """用户要求：换了新的，旧的就不要了 —— 只删同族的 left/right 模板。"""
-        from core import config as cfgmod
-        d = os.path.join(cfgmod.ROOT, "assets", "templates", "facing")
-        try:
-            names = os.listdir(d)
-        except Exception:
-            return
-        for n in names:
-            low = n.lower()
-            if not low.endswith((".png", ".jpg", ".bmp")):
-                continue
-            is_left = "left" in low or low.startswith("l_")
-            is_right = "right" in low or low.startswith("r_")
-            if (kind == "left" and is_left) or (kind == "right" and is_right):
-                try:
-                    os.remove(os.path.join(d, n))
-                    self.log("[模] 删掉旧模板 %s" % n)
-                except Exception as e:
-                    self.log("[模] 删不掉 %s：%s" % (n, e))
 
 
 # ---------------------------------------------------------------------- 自动动作

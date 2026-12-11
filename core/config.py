@@ -246,26 +246,16 @@ DEFAULTS: dict = {
         # §3.1 只给一张切片：h<=50 或 w/h>=1.8 判为「名牌长条」，脚底=名牌顶边；
         # 否则按全身竖框，脚底=底边向上 45px。
         "nametag_template": "assets/templates/player_nametag.png",
-        "facing_templates": "assets/templates/facing",   # 里面放 left*.png / right*.png
+        # 2026-12-11：朝向模板（facing_templates）与视觉门限（min_score / min_margin /
+        # trap_low / roi_pad / key_bonus）全部删除 —— 视觉通道已移除。
+        # 朝向只认发键回执：走位 note_dir / 转身 note_face。
         "facing": {
-            # 2026-12-11：视觉只留诊断档（min_score/min_margin），
-            # 瞬时翻转 imm_* 与滞后确认 confirm_frames 已随「视觉不改朝向」一起删除。
-            "min_score": 0.60, "min_margin": 0.025,
-            # §4.3 硬件旁路：方向键按下直接翻。10fps 下「等 2 帧确认」＝200ms，
-            # 攻击判定盒会晚一整刀，所以按键优先。
+            # §4.3 手动按键旁路：人手按了方向键就直接翻。仅对人手有效，
+            # 板子发的 30ms tap 是否进系统键盘队列未实测，程序自身发键走发键回执。
             "key_immediate": True,
             # §4.3 只在游戏窗口前台时才采信方向键（2026-12-10 补上，原来注释承诺
             # 了 key_focus_only 但代码直接 GetAsyncKeyState，别处按一下就把朝向带偏）
             "key_focus_only": True,
-            "key_bonus": 0.12,       # 按键方向给视觉分数加权
-            # 通吃（毒）模板拦截：**两侧都 ≥ 此值**才算方向信息为零（左右对称正脸、
-            # 或左右就是同一张图），整票作废。
-            # 2026-12-11 修正：旧判据是「一侧 ≥0.995 且另一侧 ≤0.60」，实测把
-            # 左 0.9995 / 右 0.5126 这种**方向信息完全够用**的正常票误杀了 ——
-            # 之后视觉永久不投票、facing 死在默认值上，反方向打怪。
-            "trap_low": 0.90,
-            "vx_min": 12.0,          # 运动学模态生效的最低速度 px/s
-            "roi_pad": 1.6,          # 朝向视觉 ROI 外扩：身体框只有 16px 宽，不外扩会裁掉脸
         },
         "attack_lock_sec": 0.45,     # §5.2 挥刀/施法期间锁朝向
         "color_fp": {"hue_tol": 18, "sat_min": 25, "sat_drop": 75,
