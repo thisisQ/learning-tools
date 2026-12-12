@@ -398,6 +398,19 @@ DEFAULTS: dict = {
         # auto / cpu / dml / cuda。auto 会在 DML→CUDA→CPU 里挑第一个可用的。
         # 本机当前 onnxruntime 只有 CPU EP，auto 会落到 CPU（实测见 report）。
         "provider": "auto",
+        # ---- 第二路：主角色三方向（2026-12-12 方案 A，**旁路只读**）----------
+        # 独立权重、独立类别表，跟上面 10 类 mob_wz_v7 **毫无关系**：
+        # player_dir_v1 是 5 类（斧木妖/黑斧木妖/主角色_左/_右/_中），类号 2/3/4
+        # 才是方向。yolo_matcher 按名字认类，不硬编码类号。
+        # 当前阶段只把结果喂给 FacingEngine.note_visual() 记一致率，**不改朝向**；
+        # 一致率 ≥85% 再谈接管 arbitrate()（那一步单独改，风险不同）。
+        # 关掉（False）= 连这个模型都不加载，行为与改造前完全一致。
+        "player_dir_enable": False,
+        "player_dir_weights": os.path.join(ROOT, "models", "player_dir_v1.pt"),
+        # ROI 边长：实测 256/320/480 都是 ~10.4ms（固定调度开销），取中间值；
+        # 再大只会多算背景，因为主角色本体名义尺寸 27×39。
+        "player_dir_imgsz": 320,
+        "player_dir_conf": 0.25,
     },
 
     # ---------------- L3 MOT（03 §5~§7） ----------------

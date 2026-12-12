@@ -99,6 +99,11 @@ class DetectResult:
     scanned_mobs: int = 0           # 本轮粗检扫了几只怪
     lag: int = 0                    # 后台流水线：这批结果比最新提交的帧落后几帧（§8.2）
     error: str = ""                 # 该帧检测异常（不抛给上层，避免整条循环挂掉）
+    # ---- 旁路：主角色朝向（2026-12-12，第二路 YOLO，**只读不参与决策**）
+    # left / right / center；None = 这一批没跑或没出方向（v7 漏检主角色时必然 None）
+    player_dir: Optional[str] = None
+    player_dir_score: float = 0.0
+    player_dir_ms: float = 0.0
 
     def by_name(self) -> Dict[str, List[Detection]]:
         out: Dict[str, List[Detection]] = {}

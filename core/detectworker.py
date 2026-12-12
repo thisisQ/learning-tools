@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 from dataclasses import dataclass
@@ -37,6 +38,9 @@ class _Job:
     ts: float
     mob_ids: Optional[set]
     epoch: int = 0               # 提交时手里的地图代次，换图会 +1
+    # 主视口给出的人物中心（画面坐标，None = 本帧没认到人）。只给「第二路朝向」
+    # 裁 ROI 用：检测线程看不到主循环的识别结果，必须随帧一起带进来。
+    roi_hint: Optional[Tuple[int, int]] = None
 
 
 class DetectWorker:
@@ -52,6 +56,12 @@ class DetectWorker:
     def __init__(self, matcher: Matcher, autostart: bool = True,
                  max_lag: int = 1) -> None:
         self.m = matcher
+        # `roi_hint` 只有 YoloMatcher 认（第二路朝向的 ROI 中心）。模板后端没有这个
+        # 参数，直接传会 TypeError —— 所以先看签名，一次性决定带不带。
+        try:
+            self._hint_ok = "roi_hint" in inspect.signature(matcher.detect).parameters
+        except (TypeError, ValueError):
+            self._hint_ok = False
         # max_lag 只为兼容老调用保留，**不再用于丢弃**：03 §8.2 的丢弃依据是
         # 「因切图导致晚到」（epoch 不匹配），滞后帧数只进 lag 诊断。
         self.max_lag = max(0, int(max_lag))
@@ -74,8 +84,13 @@ class DetectWorker:
 
     # ---------------- 生产端 ----------------
     def submit(self, frame: np.ndarray, ts: Optional[float] = None,
-               mob_ids: Optional[Sequence[int]] = None) -> int:
-        """丢一帧进来，立刻返回。frame 必须已经 copy 过（抓屏缓冲会被复用）。"""
+               mob_ids: Optional[Sequence[int]] = None,
+               roi_hint: Optional[Tuple[int, int]] = None) -> int:
+        """丢一帧进来，立刻返回。frame 必须已经 copy 过（抓屏缓冲会被复用）。
+
+        `roi_hint` = 主视口当帧给出的人物中心（画面坐标）。只用于第二路朝向裁 ROI；
+        不带也完全正常，只是那一批少了方向（第二路会退回用 YOLO 主角色框当锚）。
+        """
         now = time.perf_counter() if ts is None else float(ts)
         with self._cv:
             self._submitted += 1
@@ -83,7 +98,8 @@ class DetectWorker:
                 self._superseded += 1        # 上一帧还没开检，直接被顶掉
             self._job = _Job(self._submitted, frame, now,
                              None if mob_ids is None else set(mob_ids),
-                             self._epoch)
+                             self._epoch,
+                             roi_hint if self._hint_ok else None)
             self._cv.notify()
             return self._submitted
 
@@ -170,7 +186,11 @@ class DetectWorker:
                 self._busy = True
             t0 = time.perf_counter()
             try:
-                res = self.m.detect(job.frame, ts=job.ts, mob_ids=job.mob_ids)
+                if job.roi_hint is not None:
+                    res = self.m.detect(job.frame, ts=job.ts, mob_ids=job.mob_ids,
+                                        roi_hint=job.roi_hint)
+                else:
+                    res = self.m.detect(job.frame, ts=job.ts, mob_ids=job.mob_ids)
             except Exception as exc:                      # 单帧失败不能把线程带走
                 res = DetectResult(ts=job.ts)
                 res.error = repr(exc)

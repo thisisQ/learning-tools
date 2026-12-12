@@ -429,6 +429,67 @@ def selftest() -> int:
        "前盒目标优先于后盒目标",
        "锁了 %s" % (str(p6.center) if p6 else "None"))
 
+    # ---------------------------------------------- [12] 第二路朝向的接线（2026-12-12）
+    # 只验「传得对、不会重复计数」，不验模型准不准（那要实机一局的一致率）。
+    print("\n[12] 第二路朝向（旁路）：roi_hint 传递 + note_visual 计数")
+    import numpy as np
+
+    from core.detectworker import DetectWorker
+    from core.mainview import FacingEngine
+
+    class _FakeHit:
+        def __init__(self) -> None:
+            self.seen: List = []
+
+        def detect(self, frame, ts=None, mob_ids=None, roi_hint=None):
+            self.seen.append(roi_hint)
+            from core.matcher import DetectResult
+            return DetectResult(ts=ts or 0.0, player_dir="left",
+                                player_dir_score=0.9, player_dir_ms=10.0)
+
+        def close(self):
+            pass
+
+    fh = _FakeHit()
+    wk = DetectWorker(fh)
+    wk.submit(np.zeros((16, 16, 3), np.uint8), 1.0, mob_ids=set(), roi_hint=(700, 430))
+    r1 = wk.wait(2.0)
+    wk.close()
+    ck(fh.seen == [(700, 430)], "roi_hint 原样送进 detect（第二路才有锚点）", fh.seen)
+    ck(r1 is not None and r1.player_dir == "left",
+       "DetectResult.player_dir 透传给上层", getattr(r1, "player_dir", None))
+
+    class _FakeNoHint:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def detect(self, frame, ts=None, mob_ids=None):
+            self.n += 1
+            from core.matcher import DetectResult
+            return DetectResult(ts=ts or 0.0)
+
+        def close(self):
+            pass
+
+    fh2 = _FakeNoHint()
+    wk2 = DetectWorker(fh2)
+    wk2.submit(np.zeros((16, 16, 3), np.uint8), 1.0, mob_ids=set(), roi_hint=(1, 2))
+    wk2.wait(2.0)
+    wk2.close()
+    ck(fh2.n == 1, "后端不认 roi_hint 时不传（模板后端不炸）", fh2.n)
+
+    fe = FacingEngine({})
+    fe.current_facing = "right"
+    for d in ("right", "right", "left", "center"):
+        fe.note_visual(d, 0.9, 10.0)
+    vs = fe.visual_stats()
+    ck(vs["n"] == 4 and vs["agree"] == 2 and vs["cmp"] == 3,
+       "note_visual 计数：4 批 / 一致 2 / 可对照 3（center 不进分母）", vs)
+    ck(fe.current_facing == "right",
+       "旁路**不改** current_facing（接管是下一步，且要单独改 arbitrate）",
+       fe.current_facing)
+    ck(fe.visual_stats()["n"] == 0, "visual_stats 默认清零（60s 一次一行）", "未清零")
+
     # ---------------------------------------------------------------- 汇总
     print("\n" + "=" * 62)
     total = ck.ok + len(ck.bad)

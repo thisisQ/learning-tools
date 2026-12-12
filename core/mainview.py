@@ -418,6 +418,15 @@ class FacingEngine:
         self.confidence = 0.0
         self.lock_until = 0.0
 
+        # ---- 视觉旁路（2026-12-12）：只统计，不接管 current_facing ----------
+        # 第二路 YOLO（player_dir_v1）判出的主角色朝向，与「发键回执」对照打分。
+        # 一致率 ≥85% 才谈接管；接管要动 arbitrate()，那一步单独做。
+        self.vis_n = 0
+        self.vis_agree = 0
+        self.vis_cnt = {"left": 0, "right": 0, "center": 0}
+        self.vis_ms_sum = 0.0
+        self.vis_ms_n = 0
+
         # `tpl_dir` 只为不破坏构造函数签名而保留：视觉朝向已删除（2026-12-11）。
         _ = tpl_dir
 
@@ -489,6 +498,47 @@ class FacingEngine:
         """
         if key in ("left", "right"):
             self.lock(key, float(hold_sec) + 0.05)
+
+    # ---------------- 视觉旁路（2026-12-12）：只统计，不接管
+    def note_visual(self, d: Optional[str], score: float = 0.0,
+                    ms: float = 0.0) -> None:
+        """第二路 YOLO 判出的主角色朝向：**只累计，不改 `current_facing`**。
+
+        为什么先只统计：模型左右有没有反还没被验证过（合成集里 `左` 与 `镜像(右)`
+        的 NCC 是 0.853，说明左右本就是镜像对，标签翻错一次就是全错）。先跑一局拿
+        一致率，≥85% 再谈接管 —— 接管要动 `arbitrate()`，风险完全不同。
+
+        对照口径：检测批次比主循环慢 `dr.lag` 帧，刚转身那一两帧出现不一致是正常的
+        时间差，不是模型错；大面积左右颠倒才是。
+        `center`（背面视角）无法对照左右，只计入分布、不进一致率分母。
+        """
+        if d not in ("left", "right", "center"):
+            return
+        self.vis_n += 1
+        self.vis_cnt[d] = self.vis_cnt.get(d, 0) + 1
+        if ms > 0:
+            self.vis_ms_sum += float(ms)
+            self.vis_ms_n += 1
+        if d == "center":
+            return
+        if d == self.current_facing:
+            self.vis_agree += 1
+
+    def visual_stats(self, reset: bool = True) -> dict:
+        """取走旁路统计（默认清零，供 60s 汇总一次一行）。"""
+        n, ag = self.vis_n, self.vis_agree
+        ctr = self.vis_cnt.get("center", 0)
+        out = {"n": n, "agree": ag, "cnt": dict(self.vis_cnt),
+               "cmp": max(0, n - ctr),        # 可对照的批数（去掉 center）
+               "center": ctr,
+               "ms": (self.vis_ms_sum / self.vis_ms_n) if self.vis_ms_n else 0.0}
+        if reset:
+            self.vis_n = 0
+            self.vis_agree = 0
+            self.vis_cnt = {"left": 0, "right": 0, "center": 0}
+            self.vis_ms_sum = 0.0
+            self.vis_ms_n = 0
+        return out
 
     def pop_warnings(self) -> List[str]:
         """取走待打印的告警（通吃模板等）。FacingEngine 本身没有日志通道，
