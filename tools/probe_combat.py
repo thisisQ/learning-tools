@@ -1418,7 +1418,8 @@ def _test_states(ck: Check) -> None:
     ck(fsmG._pos_blocked(_wg(50.0)) is False,
        "回到 50px ≤ resume 60 → 解除守卫，允许重新开打", fsmG._pos_guard)
 
-    # 平台：距边 < 25 松手；回到 ≥ 55 才解除
+    # 平台：阈值按平台宽收缩，`hold_edge_*`(150/200) 只是上限
+    #   400 宽 → 0.30/0.45 → break 120 / resume 180
     fsmP, _bP, dP, _pP = _mk_fsm(attack_mode="hold")
     fsmP.log = lambda s: None
     fsmP.mode = "platform"
@@ -1427,14 +1428,74 @@ def _test_states(ck: Check) -> None:
     fsmP._atk_down = True
     fsmP._atk_t0 = time.perf_counter()
     dP.clear()
+    _bP4, _rP4 = fsmP._edge_limits(SimpleNamespace(x_min=0.0, x_max=400.0))
+    ck(abs(_bP4 - 120.0) < 0.01 and abs(_rP4 - 180.0) < 0.01,
+       "400 宽台生效 120/180（150/200 被宽度收住）", (_bP4, _rP4))
     ck(fsmP._pos_blocked(_wg(10.0, pid=5)) is True,
-       "距平台左边 10px < break 25 → 松手（防被顶下平台）", fsmP._pos_guard)
+       "距平台左边 10px < break 120 → 松手（防被顶下平台）", fsmP._pos_guard)
     ck(fsmP._rel_cnt.get("plat_edge") == 1, "放键原因 plat_edge 进统计",
        dict(fsmP._rel_cnt))
-    ck(fsmP._pos_blocked(_wg(30.0, pid=5)) is True,
-       "回到 30px（< resume 55）仍不安全", fsmP._pos_guard)
-    ck(fsmP._pos_blocked(_wg(60.0, pid=5)) is False,
-       "回到 60px ≥ resume 55 → 解除", fsmP._pos_guard)
+    ck(fsmP._pos_blocked(_wg(100.0, pid=5)) is True,
+       "回到 100px（< resume 180）仍不安全 → 继续撤退（滞回）", fsmP._pos_guard)
+    ck(fsmP._pos_blocked(_wg(190.0, pid=5)) is False,
+       "回到 190px ≥ resume 180 → 解除", fsmP._pos_guard)
+
+    # 窄台不许被判「永远临边」（2026-12-12 加）：54px 台中心离边只有 27px，
+    # 硬套 break=150 就是「永远不安全、永远不攻击」—— 比掉下去更糟。
+    fsmN, _bN, dN, _pN = _mk_fsm(attack_mode="hold")
+    fsmN.log = lambda s: None
+    fsmN.mode = "platform"
+    fsmN.anchor = None
+    fsmN.topo = SimpleNamespace(_by_id={7: SimpleNamespace(x_min=0.0, x_max=54.0)})
+    fsmN._atk_down = True
+    fsmN._atk_t0 = time.perf_counter()
+    ck(abs(fsmN._edge_limits(SimpleNamespace(x_min=0.0, x_max=54.0))[0] - 16.2) < 0.01,
+       "54 宽台收缩成 break 16.2", fsmN._edge_limits(
+           SimpleNamespace(x_min=0.0, x_max=54.0)))
+    ck(fsmN._pos_blocked(_wg(27.0, pid=7)) is False,
+       "54 宽台站中心（离边 27px）不算临边 → 仍然能攻击", fsmN._pos_guard)
+    ck(fsmN._pos_blocked(_wg(8.0, pid=7)) is True,
+       "54 宽台离边 8px < 16.2 → 松手", fsmN._pos_guard)
+
+    # 回撤（2026-12-12 新增）：临边后必须**真的往内走**，而且不许被「盒里有怪」打断
+    fsmR, _bR, dR, _pR = _mk_fsm(attack_mode="hold")
+    fsmR.log = lambda s: None
+    fsmR.mode = "platform"
+    fsmR.anchor = None
+    fsmR.topo = SimpleNamespace(_by_id={9: SimpleNamespace(x_min=0.0, x_max=136.0)})
+    fsmR._atk_down = True
+    fsmR._atk_t0 = time.perf_counter()
+    _calls = []
+
+    def _fake_walk(tx, *a, **k):
+        _calls.append((float(tx), k))
+        return True
+
+    fsmR.motion.walk_to_x = _fake_walk
+    okR = fsmR._retreat_from_edge(_wg(130.0, pid=9))
+    ck(okR is True and bool(_calls), "临边后真的调走位回撤（不是只松手罚站）", _calls)
+    _tx, _kw = _calls[-1]
+    ck(abs(_tx - 74.8) < 0.6,
+       "136 宽台靠右（离边 6px）→ 退到右内侧 resume 61.2，目标≈74.8", _tx)
+    ck(_kw.get("interrupt") is None,
+       "回撤 interrupt=None（盒里有怪也不许打断，否则一步都退不回去）", _kw)
+    ck(_kw.get("platform_bounds") == (0.0, 136.0), "回撤带平台边界", _kw)
+
+    # 掉层观测：只在「平台变了 + y 下沉 > 一格」时记一行，置空不算
+    _flogs: list = []
+    fsmF, _bF, _dF, _pF = _mk_fsm(attack_mode="hold")
+    fsmF.log = _flogs.append
+    _PF = lambda y, pid: WorldState(now=time.perf_counter(), world_pos=(100.0, y),
+                                    platform_id=pid, player_found=True)
+    fsmF._watch_floor(_PF(400.0, 5))
+    fsmF._watch_floor(_PF(410.0, 5))
+    ck(not _flogs, "同平台小位移不记掉层", _flogs)
+    fsmF._watch_floor(_PF(430.0, 6))
+    ck(any("疑似掉层" in s for s in _flogs), "P5→P6 且 y 下沉 20px → 记一行", _flogs)
+    _n0 = len(_flogs)
+    fsmF._watch_floor(_PF(430.0, None))
+    fsmF._watch_floor(_PF(435.0, 6))
+    ck(len(_flogs) == _n0, "爬绳/跳跃那几帧 platform_id 置空不算掉层", _flogs[_n0:])
 
     # 配置写反（resume ≥ break）不许变成单阈值 —— 自动折半/加倍，保证一定有余量
     fsmQ, _bQ, _dQ, _pQ = _mk_fsm(attack_mode="hold", hold_drift_break=100.0,

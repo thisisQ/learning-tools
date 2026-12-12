@@ -94,7 +94,12 @@ _ATK_PROTECT_SEC = 0.0
 # 420px 内的，远处站着不动。改成用**平台世界坐标范围**卡：怪的世界 x 落在当前平台
 # [x_min-余量, x_max+余量] 内才追。
 # 余量 60 ≈ 4 格：怪站在平台边缘时检测框中心会略偏出边界，卡死会漏打。
-APPROACH_PLATFORM_MARGIN = 60.0
+#
+# **2026-12-12 改 60 → 0**（用户拍板）：那 60px 放出去的正是「脚不在台面上、半悬空」
+# 的怪，脚本追过去就停在台端 —— 而台端现在整段是 `hold_edge_break` 的红区，正好是
+# 「追到边缘被撞下去」的那条路。只追脚踩在台面上的怪，从根上少掉一种情形。
+# 代价：台外那几只不再主动追（以前能追到也是靠悬空判定位，本来就不稳）。
+APPROACH_PLATFORM_MARGIN = 0.0
 
 # 扫屏走位的中断闸门里，「同层有没有可追目标」这一问隔多久重算一次。
 #
@@ -1034,8 +1039,8 @@ class CombatFSM:
         # 成对阈值 = 滞回，单阈值会在边界线上「松手→走回 1px→又按住」鬼畜。
         self.drift_break = float(cb.get("hold_drift_break", 120.0))
         self.drift_resume = float(cb.get("hold_drift_resume", 60.0))
-        self.edge_break = float(cb.get("hold_edge_break", 25.0))
-        self.edge_resume = float(cb.get("hold_edge_resume", 55.0))
+        self.edge_break = float(cb.get("hold_edge_break", 150.0))
+        self.edge_resume = float(cb.get("hold_edge_resume", 200.0))
         if self.drift_resume >= self.drift_break:
             self.drift_resume = self.drift_break * 0.5
             self.log("[位置] hold_drift_resume(%.0f) ≥ break(%.0f)，无滞回，按 ½ 处理"
@@ -1043,8 +1048,11 @@ class CombatFSM:
         if self.edge_resume <= self.edge_break:
             self.edge_resume = self.edge_break * 2.0
             self.log("[位置] hold_edge_resume(%.0f) ≤ break(%.0f)，无滞回，按 2× 处理"
-                     % (float(cb.get("hold_edge_resume", 55.0)), self.edge_break))
+                     % (float(cb.get("hold_edge_resume", 200.0)), self.edge_break))
         self._pos_guard = False         # 位置安全门：True = 正在撤退，禁止再进攻击态
+        self._retreat_n = 0             # plat_edge 主动回撤次数（60s 汇总用）
+        self._retreat_ms = 0.0          # 回撤耗时累计（秒）
+        self._floor_last = None         # 掉层观测：(platform_id, y) 上一拍
         self._atk_down = False          # hold：攻击键是否正按着（软件侧相信的事实）
         self._atk_dir = ""              # hold：按住时的朝向
         self._atk_kd_t = 0.0            # hold：上次发 KD 的时刻（续命计时）
@@ -1290,6 +1298,7 @@ class CombatFSM:
         if ws is None:
             return self.state
         self.ws = ws
+        self._watch_floor(ws)
         if self.state is BotState.IDLE:
             return self.state
         if self.state is BotState.PATROLLING:
@@ -1309,6 +1318,27 @@ class CombatFSM:
             self.enter(BotState.PATROLLING)
         return self.state
 
+    def _watch_floor(self, ws: WorldState) -> None:
+        """掉层观测（2026-12-12）：用户亲眼看到人被顶下平台，但日志里一点痕迹都没有。
+
+        只**记录**，不反应（反应是 `_pos_blocked` + `_retreat_from_edge` 的事）：
+        `platform_id` 换了且 y 比上一拍下沉超过一格(16px=1 格) 就写一行，带前后
+        平台 id 与落差。爬绳/跳跃那几帧 `platform_id` 本来就是空的，置空不算掉层
+        （只在「上一拍和新拍都有值」时比较）。
+        """
+        pid = ws.platform_id
+        y = float(ws.world_pos[1]) if ws.world_pos is not None else None
+        if pid is None or y is None:
+            return
+        last = self._floor_last
+        self._floor_last = (int(pid), y)
+        if last is None:
+            return
+        lpid, ly = last
+        if int(pid) != lpid and (y - ly) > 16.0:
+            self.log("[位置] 疑似掉层：P%d → P%d，y %.0f → %.0f（下沉 %.0fpx）"
+                     % (lpid, int(pid), ly, y, y - ly))
+
     def _read(self) -> Optional[WorldState]:
         if self.snapshot is None:
             return self._ws_cache
@@ -1326,7 +1356,11 @@ class CombatFSM:
     def _t_patrol(self, ws: WorldState) -> None:
         if ws.can_reach():
             if self.attack_mode == "hold" and self._pos_blocked(ws):
-                return          # 位置不安全（临边/偏桩）→ 先走位，不进攻击态
+                # 位置不安全（临边/偏桩）→ 先走位，不进攻击态。
+                # **必须真的往内圈走**（2026-12-12）：只 return 等于松了键站在
+                # 悬崖边等，怪再撞一下就掉下去。
+                self._retreat_from_edge(ws)
+                return
             self.counters["attacks"] += 1
             self.enter(BotState.ATTACKING)
             return
@@ -1768,14 +1802,17 @@ class CombatFSM:
                             for k, v in sorted(self._rel_cnt.items(), key=lambda x: -x[1])
                             if v)
             self.log("[出手] 60s hold 起手%d 断按%d 缺帧退态%d 按住%.1fs 均距%d"
-                     " | 松手 %s | 最近 %s"
+                     " | 松手 %s | 回撤 %d 次 均%.2fs | 最近 %s"
                      % (self._atk_starts, self._atk_breaks, self._atk_miss_exit, held,
                         int(self._hit_dsum / max(1, self._hit_n)), _rel or "-",
-                        self._hit_last))
+                        self._retreat_n,
+                        self._retreat_ms / max(1, self._retreat_n), self._hit_last))
             self._atk_starts = 0
             self._atk_breaks = 0
             self._atk_miss_exit = 0
             self._rel_cnt = {}
+            self._retreat_n = 0
+            self._retreat_ms = 0.0
         else:
             # 「同向」计数是 2026-12-12 这套改动的**判据体检**。读数要按 TTL 折算：
             # TTL 1.5s ÷ 单刀 ~0.4s ≈ 每 4 刀强制真转身一次，所以同向率的**理论上限
@@ -1892,10 +1929,12 @@ class CombatFSM:
             node = self.platform_node(self.platform_of(ws))
             if node is None:
                 return self._pos_guard
+            brk, rsm = self._edge_limits(node)
             margin = min(px - float(node.x_min), float(node.x_max) - px)
-            out, back = margin < self.edge_break, margin >= self.edge_resume
-            reason, detail = "plat_edge", "距平台边 %.0fpx" % margin
-            brk, rsm = self.edge_break, self.edge_resume
+            out, back = margin < brk, margin >= rsm
+            reason = "plat_edge"
+            detail = "距平台边 %.0fpx（宽 %.0f → %.0f/%.0f）" % (
+                margin, float(node.x_max) - float(node.x_min), brk, rsm)
         else:
             return False
         if self._pos_guard:
@@ -1908,6 +1947,67 @@ class CombatFSM:
             self.log("[位置] %s：%s（break %.0f / resume %.0f）→ 先松手走位"
                      % (reason, detail, brk, rsm))
         return self._pos_guard
+
+    def _edge_limits(self, node) -> Tuple[float, float]:
+        """平台临边阈值：`hold_edge_*` 是**上限**，实际值按平台宽等比收缩。
+
+        为什么不能直接用绝对值（2026-12-12，用户把 150 定下来之后实测平台宽度）：
+        本图 24 个平台里 20 个窄于 300px，中心离边 ≤ 145px —— 按 150 判「临边」
+        等于那些台**永远不安全、永远不攻击**，比掉下去更糟。
+        0.30 / 0.45 两个系数保证「平台中心一定算安全」，而 1187px 以上那种真会
+        掉下去的大台仍然跑满 150/200（实测算例：54→16/24，136→41/61，1187→150/200）。
+        """
+        w = max(1.0, float(node.x_max) - float(node.x_min))
+        brk = min(self.edge_break, 0.30 * w)
+        rsm = min(self.edge_resume, 0.45 * w)
+        if rsm <= brk + 2.0:          # 极窄台（<20px）兜底，别让 break ≥ resume
+            rsm = brk + 2.0
+        return max(4.0, brk), rsm
+
+    def _retreat_from_edge(self, ws: WorldState) -> bool:
+        """`plat_edge` 触发后往平台内侧真走一段（2026-12-12 用户要求）。
+
+        原来 `_t_patrol` / `_t_approach` 在 blocked 时直接 `return`：攻击键是松了，
+        但人还站在悬崖边上等 —— 怪只要再撞一下就直接掉下去（用户亲眼看到过）。
+        现在取离得近的那一边，退到该边内侧 `eff_resume`，退到位后 `_pos_blocked`
+        自然解除（滞回在那边判）。
+
+        **`interrupt=None` 是硬要求**：回撤途中盒里有怪也不许让行，否则
+        `walk_to_x` 第一步就被 `interrupt_check` 截断、return，下一拍仍 blocked，
+        再退一次又被截 —— 人永远退不回去。
+        """
+        node = self.platform_node(self.platform_of(ws))
+        if ws.world_pos is None or (node is None and (self.anchor or {}).get("x") is None):
+            return False
+        px = float(ws.world_pos[0])
+        bounds = (float(node.x_min), float(node.x_max)) if node is not None else None
+        a = self.anchor or {}
+        if a.get("x") is not None:
+            # 定点模式：blocked 的原因是「偏离桩位」，回撤目标就是桩位本身
+            target = float(a["x"])
+            tag = "回桩位"
+            brk, rsm = self.drift_break, self.drift_resume
+        else:
+            brk, rsm = self._edge_limits(node)
+            d_lo, d_hi = px - float(node.x_min), float(node.x_max) - px
+            target = (float(node.x_min) + rsm) if d_lo <= d_hi else (float(node.x_max) - rsm)
+            target = min(max(target, float(node.x_min) + 1.0), float(node.x_max) - 1.0)
+            tag = "往左内侧" if d_lo <= d_hi else "往右内侧"
+        t0 = time.perf_counter()
+        ok = self.motion.walk_to_x(
+            target, self.get_player_x,
+            tolerance=12,
+            platform_bounds=bounds,
+            timeout_sec=1.5,
+            stop_event=self.stop_event,
+            interrupt=None)
+        dt = time.perf_counter() - t0
+        self._retreat_n += 1
+        self._retreat_ms += dt
+        self.log("[位置] 回撤 → 目标 x=%.0f（现 %.0f，%s，%.0f/%.0f，%.2fs%s）"
+                 % (target, px, tag, brk, rsm, dt, "" if ok else " 未到位"))
+        self._watch_stuck(ws, want_move=True)
+        return ok
 
     def _t_attack(self, ws: WorldState) -> None:
         now = time.perf_counter()
@@ -1989,6 +2089,7 @@ class CombatFSM:
             # 位置不安全时不进攻击态（2026-12-12 用户要求）：`_t_attack` 会把人
             # 踢回 PATROLLING，这里再放进来就是「进 → 踢 → 进」死循环。
             if self.attack_mode == "hold" and self._pos_blocked(ws):
+                self._retreat_from_edge(ws)
                 return
             self.counters["attacks"] += 1
             self.enter(BotState.ATTACKING)
@@ -2021,6 +2122,7 @@ class CombatFSM:
             target_wx, self.get_player_x,
             tolerance=self.approach_tol,
             platform_bounds=self.platform_bounds(self.platform_of(ws)),
+            safe_margin=self._approach_margin(ws),
             interrupt=self.interrupt_check,
             timeout_sec=self.patrol._walk_timeout(target_wx))
         if self.motion.last_walk_priority_interrupted:
@@ -2042,6 +2144,20 @@ class CombatFSM:
         self._watch_stuck(ws, want_move=True)
         if self.state is BotState.APPROACHING and not ok:
             self.enter(BotState.PATROLLING)
+
+    def _approach_margin(self, ws: WorldState) -> int:
+        """逼近时留给平台边的安全边距（世界 px，交给 `walk_to_x` 夹目标点）。
+
+        跟着 `_edge_limits` 的 break 走、最多 60：原来不传，吃全局
+        `walk.safe_margin=25` —— 目标点可以停在离边 25px 处，正好落在临边红区里，
+        追过去的落点本身就是危险点。
+        **不动全局 `walk.safe_margin`**：`motion.climb_ladder` 读全局值夹起跳线，
+        全局改大会把窄台斜跳夹死（P4 110px 台踩过这个坑）。
+        """
+        node = self.platform_node(self.platform_of(ws))
+        if node is None:
+            return 25
+        return int(min(self._edge_limits(node)[0], 60.0))
 
     def _t_attack_only(self, ws: WorldState) -> None:
         """原地炮台：不巡逻，只打贴脸的怪。"""
