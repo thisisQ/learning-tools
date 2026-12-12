@@ -466,13 +466,26 @@ def selftest() -> int:
        "单模型同批产出的 player_dir 经 worker 透传到上层",
        (fh.n, getattr(r1, "player_dir", None)))
 
+    fe = FacingEngine({})                       # 走默认配置：验的就是实机生效的那套
+    step, thr = fe.visual_stable, fe.visual_min_score
+    ck(step == 3 and abs(thr - 0.60) < 1e-6,
+       "默认门槛已收紧（stable=3 / min_score=0.60）", (step, thr))
+    fe.current_facing = "right"
+    for i in range(step - 1):                   # 差一批到 stable → 不许改
+        fe.note_visual("left", 0.9, now=100.0 + i * 0.1)
+    ck(fe.current_facing == "right" and fe.vis_flip == 0,
+       "差一批到 stable 不改判（visual_stable=%d）" % step, fe.current_facing)
+    fe.note_visual("left", 0.9, now=100.0 + (step - 1) * 0.1)
+    ck(fe.current_facing == "left" and fe.vis_flip == 1,
+       "连满 %d 批同向 → 改判并计数" % step, (fe.current_facing, fe.vis_flip))
+
     fe = FacingEngine({})
     fe.current_facing = "right"
-    fe.note_visual("left", 0.9, now=100.0)
-    ck(fe.current_facing == "right", "单批不一致不改判（visual_stable=2）", fe.current_facing)
-    fe.note_visual("left", 0.9, now=100.1)
-    ck(fe.current_facing == "left" and fe.vis_flip == 1,
-       "连续两批同向 → 改判并计数", (fe.current_facing, fe.vis_flip))
+    for i in range(step + 2):                   # 0.55 连给很多批，仍然不够
+        fe.note_visual("left", 0.55, now=150.0 + i * 0.1)
+    ck(fe.current_facing == "right" and fe.vis_flip == 0,
+       "0.55 分不到 min_score=%.2f，连给 %d 批也不改判" % (thr, step + 2),
+       fe.current_facing)
 
     fe = FacingEngine({})                       # 新引擎：连击计数必须是干净的
     fe.current_facing = "right"

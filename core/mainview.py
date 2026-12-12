@@ -425,8 +425,8 @@ class FacingEngine:
 
         # ---- 视觉朝向（2026-12-12 起参与仲裁，优先级最低）----------------
         self.visual_enable = bool(c.get("visual_enable", True))
-        self.visual_stable = max(1, int(c.get("visual_stable", 2)))
-        self.visual_min_score = float(c.get("visual_min_score", 0.45))
+        self.visual_stable = max(1, int(c.get("visual_stable", 3)))
+        self.visual_min_score = float(c.get("visual_min_score", 0.60))
         self.visual_guard_sec = float(c.get("visual_guard_sec", 0.30))
         self._vs_dir: Optional[str] = None   # 连击中的方向
         self._vs_n = 0                       # 连了几批
