@@ -850,6 +850,13 @@ class VisionEngine:
                 bias=(float(getattr(wpos, "bias_world", 0.0) or 0.0)
                       if wpos is not None else 0.0),
                 facing=1 if res.facing_direction == "right" else -1,
+                # 「视觉**确认过**的方向」单独给一格（0 = 一次都没确认过）。
+                # `res.facing_confidence` 不能用：它在锁期/背身时会被压到 0.5，
+                # 与「视觉有没有数据」无关。combat 的吞键纠偏只能用这一格，
+                # 否则朝左打怪时会把启动默认的 facing=1 当成「视觉说人在右边」。
+                facing_vis=(1 if getattr(getattr(self.mv, "facing", None), "vis_sure", None) == "right"
+                            else (-1 if getattr(getattr(self.mv, "facing", None), "vis_sure", None) == "left"
+                                  else 0)),
                 # 回身盒一起进 WorldState：战斗线程的 `in_box_now()` 要用它算
                 # 「转身就能打到」，否则身后那只会被当成出框（2026-12-11）。
                 attack_rect=to_rect(res.attack_box),

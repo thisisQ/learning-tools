@@ -470,6 +470,11 @@ class FacingEngine:
         self._vs_dir: Optional[str] = None   # 连击中的方向
         self._vs_n = 0                       # 连了几批
         self.vis_n = 0
+        # 视觉**确认过**的方向（凑够 `visual_stable` 批同向才写），None = 一次都还没有。
+        # 供 05 层 combat 判「转身键是不是被硬直吞了」——它必须能区分
+        # 「视觉说人在左边」和「视觉哑火、current_facing 还是启动默认的 right」，
+        # 否则朝左打怪会被误纠成每刀断两次按。
+        self.vis_sure: Optional[str] = None
         self.vis_agree = 0                   # 批到手时与当时朝向相同（诊断口径）
         self.vis_flip = 0                    # 视觉真的改判了几次
         self.vis_split = 0                   # 盒子方向与信念方向不一致的帧数（诊断）
@@ -631,6 +636,7 @@ class FacingEngine:
             self._vs_dir, self._vs_n = d, 1
         if self._vs_n < self.visual_stable:
             return
+        self.vis_sure = d                            # 视觉确认了这个方向（给 05 层纠偏用）
         if d != self.current_facing:
             self.vis_flip += 1
             self.current_facing = d

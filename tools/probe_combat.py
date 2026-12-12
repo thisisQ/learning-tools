@@ -1339,6 +1339,112 @@ def _test_states(ck: Check) -> None:
     ck(("up", "ctrl") in dK.seq() and fsmK._atk_down is False,
        "on_pause(True) → 放键 + 清 _atk_down（否则恢复后哑火）", dK.seq())
 
+    # 12) 转身被吞纠偏（2026-12-12 用户拍板）
+    #
+    #     病根：换向那记 face() 撞在上一刀收招硬直里被客户端吞掉，而硬件回执
+    #     照样成功 → `_atk_dir` 记成新方向 → 之后每拍都认为「已经朝对了」，
+    #     一直背身空挥到那只怪出盒。
+    #     判据：按住超过 hold_turn_grace 后**视觉确认过**的方向仍与 `_atk_dir`
+    #     相反 → 松键（`_release_attack` 清 `_atk_dir`）落回起手分支重转。
+    def _ws_tf(tgt, vis: int):
+        """facing 钉 1 / 盒用 FRONT：只让 facing_vis 这一个变量变化，别的都别动。"""
+        return WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
+                          world_pos=(100.0, 400.0), facing=1, facing_vis=vis,
+                          attack_rect=FRONT, rear_rect=REAR,
+                          target=tgt, player_found=True)
+
+    fsmT, boxT, dT, _pT = _mk_fsm(attack_mode="hold",
+                                  hold_turn_grace=0.40, hold_turn_retry_max=2)
+    _logT: List[str] = []
+    fsmT.log = _logT.append
+    fsmT.lock_facing = lambda want, sec: None
+    fsmT.state = BotState.ATTACKING
+    fsmT.attack_cd_until = 0.0
+    _tgtT = _tgt(anchor=(820, 440), distance=120, relative_direction="right")
+    boxT["ws"] = _ws_tf(_tgtT, 0)
+    fsmT.tick()
+    ck(fsmT._atk_down is True and fsmT._atk_dir == "right",
+       "纠偏前提：按住朝右（视觉未确认时照常起手）", (fsmT._atk_down, fsmT._atk_dir))
+
+    # ① 视觉确认反方向 + 已过 grace → 主动松键重转
+    fsmT._faced = ("right", time.perf_counter() - 0.50)
+    boxT["ws"] = _ws_tf(_tgtT, -1)
+    dT.clear()
+    fsmT.tick()
+    ck(("up", "ctrl") in dT.seq(),
+       "转身被吞：视觉确认反方向 → 主动松攻击键", dT.seq())
+    ck(fsmT._atk_turn_fix == 1 and fsmT._atk_turn_retry == 1,
+       "重转计数 +1（fix 供 60s 汇总 / retry 受上限约束）",
+       (fsmT._atk_turn_fix, fsmT._atk_turn_retry))
+    ck(any("转身被吞" in s for s in _logT), "重转要打一行日志（含视觉/指令两侧）",
+       [s for s in _logT if "转身被吞" in s][:1])
+
+    # ② 视觉一次都没确认过（facing_vis=0）→ 绝不纠偏
+    #    `ws.facing` 初值是 1（右），视觉哑火时一直是 1；拿它当证据会让
+    #    「朝左打怪」每进一次 ATTACKING 白断两次按。这是本判据必须带的那道门。
+    fsmT._atk_down = True
+    fsmT._atk_dir = "right"
+    fsmT._atk_turn_retry = 0
+    fsmT._faced = ("right", time.perf_counter() - 0.50)
+    boxT["ws"] = _ws_tf(_tgtT, 0)
+    dT.clear()
+    fsmT.tick()
+    ck(("up", "ctrl") not in dT.seq() and fsmT._atk_turn_fix == 1,
+       "视觉没确认过方向 → 不纠偏（防误伤朝左打怪）", dT.seq())
+
+    # ③ 未过 grace → 不纠偏（0.15s 发键守卫窗 + stable=2 批 ≈ 0.28s 才可能报新方向）
+    fsmT._atk_down = True
+    fsmT._atk_dir = "right"
+    fsmT._faced = ("right", time.perf_counter())      # 刚发键
+    boxT["ws"] = _ws_tf(_tgtT, -1)
+    dT.clear()
+    fsmT.tick()
+    ck(("up", "ctrl") not in dT.seq(), "刚发键不到 grace → 不纠偏（防旧帧回弹）",
+       dT.seq())
+
+    # ④ 达到重试上限 → 不再松键（否则退态→起手→再被吞 = 无限断招）
+    fsmT._atk_down = True
+    fsmT._atk_dir = "right"
+    fsmT._atk_turn_retry = 2
+    fsmT._faced = ("right", time.perf_counter() - 0.50)
+    dT.clear()
+    fsmT.tick()
+    ck(("up", "ctrl") not in dT.seq() and fsmT._atk_turn_fix == 1,
+       "重试已达上限 2 → 不再断按（回到继续按着的现状）", dT.seq())
+    ck(fsmT._atk_down is True, "达上限后仍按着攻击键（不断连招）", fsmT._atk_down)
+
+    # ⑤ 视觉确认同向 → 纠偏额度复位
+    fsmT._atk_turn_retry = 2
+    boxT["ws"] = _ws_tf(_tgtT, 1)
+    fsmT.tick()
+    ck(fsmT._atk_turn_retry == 0, "视觉确认转对了 → 纠偏额度复位", fsmT._atk_turn_retry)
+
+    # ⑥ grace=0 = 一键关闭（用户回退旋钮）
+    fsmG, boxG, dG, _pG = _mk_fsm(attack_mode="hold", hold_turn_grace=0.0)
+    fsmG.log = lambda s: None
+    fsmG.lock_facing = lambda want, sec: None
+    fsmG.state = BotState.ATTACKING
+    fsmG.attack_cd_until = 0.0
+    boxG["ws"] = _ws_tf(_tgtT, 0)
+    fsmG.tick()
+    fsmG._faced = ("right", time.perf_counter() - 0.50)
+    boxG["ws"] = _ws_tf(_tgtT, -1)
+    dG.clear()
+    fsmG.tick()
+    ck(("up", "ctrl") not in dG.seq() and fsmG._atk_turn_fix == 0,
+       "hold_turn_grace=0 → 纠偏整体关闭（一键回退）", dG.seq())
+
+    # ⑦ 换状态复位额度：上一轮用掉的额度不许带到下一只怪身上
+    fsmT._atk_turn_retry = 2
+    fsmT.enter(BotState.APPROACHING)
+    ck(fsmT._atk_turn_retry == 0, "enter() 换状态 → 重试额度复位", fsmT._atk_turn_retry)
+
+    # ⑧ 没按着时不判（tap 模式 / 起手前 `_atk_down=False` 一律不纠偏）
+    fsmT._atk_down = False
+    fsmT._atk_turn_retry = 0
+    ck(fsmT._turn_swallowed(boxT["ws"], time.perf_counter()) is False,
+       "_atk_down=False → 不判吞键", "ok")
+
     # 默认必须还是 tap（用户 2026-12-12 拍板 1：验完长按连击再切）
     fsmZ, boxZ, dZ, _pZ = _mk_fsm()
     fsmZ.log = lambda s: None

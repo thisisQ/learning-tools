@@ -220,6 +220,11 @@ class WorldState:
     world_pos: Optional[Tuple[float, float]] = None      # 世界坐标（判卡死/找平台）
     player_found: bool = False
     facing: int = 1                                       # 1 右 / -1 左
+    # 视觉**确认过**的朝向（1 右 / -1 左 / 0 视觉还没确认过任何方向）。
+    # 与 `facing` 分开的原因：`facing` 初值是 1（右），视觉哑火时会一直停在 1，
+    # 拿它当「视觉说人在右边」用，朝左打怪就会被误判成「转身被吞」→ 白断招。
+    # 来源是 `FacingEngine.vis_sure`（过了 visual_stable 批才写，None → 0）。
+    facing_vis: int = 0
     attack_rect: Optional[Tuple[float, float, float, float]] = None
     # 身后回身盒（02 §6.2）：`needs_turn` 的几何依据。
     # 2026-12-11 加进来是为了让「能不能打」只有一个公式 —— 之前
@@ -1037,6 +1042,16 @@ class CombatFSM:
                                                        _ATK_PROTECT_SEC)))
         except (TypeError, ValueError):
             self.hold_protect = _ATK_PROTECT_SEC
+        # 转身被吞纠偏（2026-12-12 用户拍板）：按住超过 grace 后视觉仍报反方向
+        # → 认定 face 键被收招硬直吞了，松键重转。0 = 关闭。
+        try:
+            self.hold_turn_grace = max(0.0, float(cb.get("hold_turn_grace", 0.40)))
+        except (TypeError, ValueError):
+            self.hold_turn_grace = 0.40
+        try:
+            self.hold_turn_retry = max(0, int(cb.get("hold_turn_retry_max", 2)))
+        except (TypeError, ValueError):
+            self.hold_turn_retry = 2
         # 位置安全门（2026-12-12 用户要求）：越界先松手走位，别当木桩。
         # 成对阈值 = 滞回，单阈值会在边界线上「松手→走回 1px→又按住」鬼畜。
         self.drift_break = float(cb.get("hold_drift_break", 120.0))
@@ -1062,6 +1077,10 @@ class CombatFSM:
         self._atk_miss = 0              # hold：连续「不在盒里」的拍数（退态去抖）
         self._atk_starts = 0            # hold：起手次数
         self._atk_breaks = 0            # hold：换向断按次数
+        self._atk_turn_fix = 0          # hold：转身被吞后主动重转的次数（观测）
+        # 本次按住期间已纠正几次。只由「视觉确认同向」或 `enter()` 清零 ——
+        # 不能在 `_release_attack()` 里清，否则重转后清零 = 无限重试。
+        self._atk_turn_retry = 0
         self._atk_miss_exit = 0         # hold：缺帧退态次数（判 _ATK_MISS_N 够不够）
         self._atk_held_sum = 0.0        # hold：累计按住时长（秒）
         # 放键原因计数（2026-12-12 用户要求「区分 box_empty / out_of_anchor / plat_edge」）。
@@ -1258,6 +1277,10 @@ class CombatFSM:
     def enter(self, st: BotState) -> None:
         if st is not self.state:
             self.counters["state_changes"] += 1
+            # 换状态 = 新一轮战斗：转身被吞的纠偏额度复位（否则上一轮用完的
+            # 额度会带到下一只怪身上，一次都不纠）。放在 `if st is not self.state`
+            # 内，与 `_faced` 等「一轮攻击内的事实」同口径。
+            self._atk_turn_retry = 0
             # 2026-12-11 用户要求精简：同一对迁移 5s 内只打一行。实测一局
             # `攻击歼灭→巡逻中` 361 次、`攻击歼灭→靠近怪物` 235 次，每抖一次
             # 都写一行 → 状态日志成第一噪音源。但抖动次数本身是决定空挥的
@@ -1806,14 +1829,16 @@ class CombatFSM:
                             for k, v in sorted(self._rel_cnt.items(), key=lambda x: -x[1])
                             if v)
             self.log("[出手] 60s hold 起手%d 断按%d 缺帧退态%d 按住%.1fs 均距%d"
-                     " | 松手 %s | 回撤 %d 次 均%.2fs | 最近 %s"
+                     " | 吞键重转%d | 松手 %s | 回撤 %d 次 均%.2fs | 最近 %s"
                      % (self._atk_starts, self._atk_breaks, self._atk_miss_exit, held,
-                        int(self._hit_dsum / max(1, self._hit_n)), _rel or "-",
+                        int(self._hit_dsum / max(1, self._hit_n)), self._atk_turn_fix,
+                        _rel or "-",
                         self._retreat_n,
                         self._retreat_ms / max(1, self._retreat_n), self._hit_last))
             self._atk_starts = 0
             self._atk_breaks = 0
             self._atk_miss_exit = 0
+            self._atk_turn_fix = 0
             self._rel_cnt = {}
             self._retreat_n = 0
             self._retreat_ms = 0.0
@@ -1833,6 +1858,43 @@ class CombatFSM:
         self._hit_dsum = 0
         self._hit_side = [0, 0]
 
+    def _turn_swallowed(self, ws: WorldState, now: float) -> bool:
+        """「按住时那记转身键被收招硬直吞了」的判据（2026-12-12 用户拍板）。
+
+        三个条件必须同时成立：
+          ① hold 模式、真的按着、`_atk_dir` 有效、且纠偏次数未达上限；
+          ② 距那记 `face()` 已超过 `hold_turn_grace`（0 = 关闭纠偏）；
+          ③ **视觉确认过**的方向与 `_atk_dir` **相反**。
+
+        为什么 ③ 必须用 `facing_vis` 而不是 `facing`：`facing` 初值是 1（右），
+        视觉哑火时它一直停在 1。拿它当「视觉说人在右边」，朝左打怪就会被判成
+        「转身被吞」，每进一次 ATTACKING 白断两次按。`facing_vis` 只有凑够
+        `visual_stable` 批同向才从 0 变成 ±1，正好就是「视觉可信」那道门。
+
+        为什么计时用 `_faced` 而不是 `_atk_t0`：`_atk_t0` 会被 60s 汇总窗口重设
+        （`_report_hits` 里 `_atk_t0 = now`），拿它计时会让纠偏在窗口边界被推迟。
+        `_faced[1]` 记的正是那记转身键发出去的时刻，语义干净。
+
+        已知边界：`_faced` 被 `enter()` 清成 None 时不纠偏 —— 那说明手里没有可信
+        事实，宁可维持现状也不重转（重转是主动断招，宁可不做）。
+        """
+        if self.attack_mode != "hold" or not self._atk_down:
+            return False
+        if self.hold_turn_grace <= 0.0 or self._atk_turn_retry >= self.hold_turn_retry:
+            return False
+        d = self._atk_dir
+        if d not in ("left", "right"):
+            return False
+        f = self._faced
+        if f is None or f[0] != d:
+            return False
+        if (now - float(f[1])) < self.hold_turn_grace:
+            return False
+        vis = int(getattr(ws, "facing_vis", 0) or 0)
+        if not vis:
+            return False                       # 视觉一次都没确认过 → 不当证据
+        return vis != (1 if d == "right" else -1)
+
     def _hold_tick(self, ws: WorldState, t, want: str) -> None:
         """长按模式的一拍：起手 / 维持续命 / 换向重按（2026-12-12 用户拍板）。
 
@@ -1842,6 +1904,11 @@ class CombatFSM:
         压看门狗。
         """
         now = time.perf_counter()
+        # 纠偏额度复位：视觉确认了 `_atk_dir` → 前面那次「被吞」已经修好了。
+        if self._atk_down and self._atk_turn_retry and self._atk_dir in ("left", "right"):
+            _v = int(getattr(ws, "facing_vis", 0) or 0)
+            if _v == (1 if self._atk_dir == "right" else -1):
+                self._atk_turn_retry = 0
         # ---- 换向：必须先松 → 再转 → 再按
         #
         # 按着攻击键时客户端正在播攻击动作，这一拍发出去的方向键会被吞掉，人实际
@@ -1849,6 +1916,23 @@ class CombatFSM:
         if self._atk_down and self._atk_dir != want:
             self._release_attack("换向")
             self._atk_breaks += 1
+        elif self._atk_down and self._turn_swallowed(ws, now):
+            # ---- 转身被吞纠偏（2026-12-12 用户拍板）
+            #
+            # 换向那记 `face()` 撞在上一刀的收招硬直里会被客户端吞掉，而硬件回执
+            # 照样成功 → `_atk_dir` 记成新方向 → 之后每拍都认为「已经朝对了」，
+            # 一直背身空挥到那只怪出盒。判据见 `_turn_swallowed()`。
+            #
+            # 动作只有「主动松一次键」：`_release_attack()` 本来就会把 `_atk_dir`
+            # 清空，下一拍自然落回下面的起手分支重走 face → attack_down，
+            # 所以不需要为纠偏新写一套转身控制流。
+            self._atk_turn_retry += 1
+            self._atk_turn_fix += 1
+            self.log("[出手] 转身被吞（视觉=%s 指令=%s），重转 %d/%d"
+                     % ("右" if int(getattr(ws, "facing_vis", 0) or 0) > 0 else "左",
+                        "右" if self._atk_dir == "right" else "左",
+                        self._atk_turn_retry, self.hold_turn_retry))
+            self._release_attack("转身被吞")
         if not self._atk_down:
             # ---- 起手
             if not self.motion.face(want):

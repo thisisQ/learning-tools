@@ -579,6 +579,32 @@ def selftest() -> int:
         fe.note_visual("center", 0.95, now=500.0 + i * 0.1)
     ck(fe.current_facing == "right", "背面视角（中）只冻结不改", fe.current_facing)
 
+    # `vis_sure`：视觉「确认过」的方向，单独一格给 05 层 combat 判吞键（2026-12-12）。
+    # 必须凑够 `visual_stable` 批才写 —— 单批就写等于把「拿初始值当证据」那个缺陷
+    # 搬到新字段上；combat 用它时无法再分辨「视觉说的」还是「启动默认的」。
+    fe = FacingEngine({})
+    fe.current_facing = "right"
+    fe.note_visual("left", 0.9, now=2000.0)
+    ck(fe.vis_sure is None, "vis_sure：单批不够 stable → 不算「视觉确认过」", fe.vis_sure)
+    fe.note_visual("left", 0.9, now=2000.1)
+    ck(fe.vis_sure == "left" and fe.current_facing == "left",
+       "vis_sure：凑够 stable 批 → 记下确认方向（与改判同步）",
+       (fe.vis_sure, fe.current_facing))
+
+    fe = FacingEngine({})
+    for i in range(3):
+        fe.note_visual("left", 0.30, now=2100.0 + i * 0.1)
+    ck(fe.vis_sure is None, "vis_sure：分数不到 min_score 的批不算确认", fe.vis_sure)
+    for i in range(3):
+        fe.note_visual("center", 0.95, now=2110.0 + i * 0.1)
+    ck(fe.vis_sure is None, "vis_sure：背面视角（中）不算确认方向", fe.vis_sure)
+
+    fe = FacingEngine({"visual_enable": False})
+    for i in range(4):
+        fe.note_visual("left", 0.9, now=2200.0 + i * 0.1)
+    ck(fe.vis_sure is None,
+       "vis_sure：visual_enable=False 只统计，不产生确认", fe.vis_sure)
+
     fe = FacingEngine({"visual_enable": False})
     fe.current_facing = "right"
     for i in range(4):
