@@ -1379,9 +1379,11 @@ def _test_states(ck: Check) -> None:
     ck(any("转身被吞" in s for s in _logT), "重转要打一行日志（含视觉/指令两侧）",
        [s for s in _logT if "转身被吞" in s][:1])
 
-    # ② 视觉一次都没确认过（facing_vis=0）→ 绝不纠偏
+    # ② 视觉一次都没确认过（facing_vis=0）→ 视觉侧没有证据，只剩几何。
     #    `ws.facing` 初值是 1（右），视觉哑火时一直是 1；拿它当证据会让
-    #    「朝左打怪」每进一次 ATTACKING 白断两次按。这是本判据必须带的那道门。
+    #    「朝左打怪」每进一次 ATTACKING 白断两次按。这一点不许改。
+    #    但「没有视觉证据」≠「方向对」：怪在这一组盒子里落在**前盒**（anchor
+    #    820 在 FRONT 700~960 内）→ 几何也证明打得到 → 不纠偏。
     fsmT._atk_down = True
     fsmT._atk_dir = "right"
     fsmT._atk_turn_retry = 0
@@ -1390,7 +1392,7 @@ def _test_states(ck: Check) -> None:
     dT.clear()
     fsmT.tick()
     ck(("up", "ctrl") not in dT.seq() and fsmT._atk_turn_fix == 1,
-       "视觉没确认过方向 → 不纠偏（防误伤朝左打怪）", dT.seq())
+       "视觉没确认过 + 怪在前盒 → 不纠偏（防误伤朝左打怪）", dT.seq())
 
     # ③ 未过 grace → 不纠偏（0.15s 发键守卫窗 + stable=2 批 ≈ 0.28s 才可能报新方向）
     fsmT._atk_down = True
@@ -1418,6 +1420,38 @@ def _test_states(ck: Check) -> None:
     boxT["ws"] = _ws_tf(_tgtT, 1)
     fsmT.tick()
     ck(fsmT._atk_turn_retry == 0, "视觉确认转对了 → 纠偏额度复位", fsmT._atk_turn_retry)
+
+    # ⑤' 视觉哑火的盲区出口（2026-12-12 补）：发的是 left、`_faced` 也记着 left，
+    #     而怪**只在回身盒**（朝右口径的 x<px 那半）、不在前盒 → 那记 left 没生效，
+    #     盒子朝向（=视觉信念）还停在右。视觉一次没确认过也要重转。
+    _tgtL = _tgt(anchor=(520, 440), distance=120, relative_direction="left")
+    fsmT._atk_down = True
+    fsmT._atk_dir = "left"
+    fsmT._atk_turn_retry = 0
+    fsmT._atk_turn_fix = 0
+    fsmT._faced = ("left", time.perf_counter() - 0.50)
+    boxT["ws"] = _ws_tf(_tgtL, 0)
+    dT.clear()
+    _logT.clear()
+    fsmT.tick()
+    ck(("up", "ctrl") in dT.seq() and fsmT._atk_turn_fix == 1,
+       "视觉哑火 + 怪只在回身盒 → 判转身被吞、松键重转", dT.seq())
+    ck(any("未知/后盒" in s for s in _logT),
+       "该路径日志写「视觉=未知/后盒」，不许打成「左」",
+       [s for s in _logT if "转身被吞" in s][:1])
+
+    # ⑤'' `_rear_only()` 的三道边界（纯函数直测，不走 tick 免得搅乱计数）
+    _wsO = _ws_tf(_tgt(anchor=(730, 440), distance=80, relative_direction="left"), 0)
+    _wsO.rear_rect = (440.0, 356.0, 760.0, 456.0)      # 与 FRONT 在 700~760 交叠
+    ck(fsmT._rear_only(_wsO, _wsO.target) is False,
+       "两盒交叠区（贴脸）→ 后盒不算证据（与前盒优先同口径）")
+    ck(fsmT._rear_only(_wsO, None) is False, "没有目标 → 不判（不崩）")
+    _wsO.rear_rect = None
+    ck(fsmT._rear_only(_wsO, _wsO.target) is False,
+       "回身盒缺失（behind_x 关掉 / 离线老用例）→ 不判")
+    _wsF = _ws_tf(_tgt(anchor=(520, 440), distance=120, relative_direction="left"), 0)
+    ck(fsmT._rear_only(_wsF, _wsF.target) is True,
+       "只在回身盒（440~700）、不在前盒 → 才算几何证据")
 
     # ⑥ grace=0 = 一键关闭（用户回退旋钮）
     fsmG, boxG, dG, _pG = _mk_fsm(attack_mode="hold", hold_turn_grace=0.0)

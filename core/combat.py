@@ -1858,18 +1858,55 @@ class CombatFSM:
         self._hit_dsum = 0
         self._hit_side = [0, 0]
 
-    def _turn_swallowed(self, ws: WorldState, now: float) -> bool:
+    @staticmethod
+    def _rear_only(ws: WorldState, t) -> bool:
+        """怪**只落在回身盒里、不在前盒里** —— 视觉哑火时「转身被吞」的几何证据。
+
+        （2026-12-12 用户拍板补的判据，缺的正是 `facing_vis == 0` 那段盲区。）
+
+        盒子口径见 `mainview.attack_boxes()`：朝右时前盒 `[px-bx, px+rx]`、回身盒
+        `[px-rx, px+bx]` —— 回身盒**就是转身之后的前盒**。所以「怪只在回身盒」的
+        含义是「转身就能打到，而盒子的朝向（=视觉信念）还停在反侧」，即当前实际
+        朝向与 `_atk_dir` 相反。前提由调用方保证：走到这里时 `_atk_dir == want`，
+        而 `want` 是 `relative_direction`（纯几何 `ax >= px`）—— 两个方向加起来只有
+        「发的键没生效」这一种解释。
+
+        两盒在 `[px-bx, px+bx]` 重叠，重叠区**一律按前盒算**（与 `_box_side()` 的
+        处理同口径）：怪贴脸落在交叠区时转身与否都能打到，不构成吞键证据，误判
+        只会白断一次连击。
+
+        边界：`behind_x=0` 时回身盒恰好是另一侧前盒、与前盒只在 `x=px` 相接，判据
+        照旧成立；`attack_rect`/`rear_rect` 缺失（离线老用例）时没有几何可比 → 不判。
+        """
+        if t is None or not ws.attack_rect or not ws.rear_rect:
+            return False
+        try:
+            ax, ay = anchor_of(t)
+            if rect_gap(ws.attack_rect, ax, ay) == (0.0, 0.0):
+                return False                   # 前盒里（含重叠区）→ 不是吞键
+            return rect_gap(ws.rear_rect, ax, ay) == (0.0, 0.0)
+        except (TypeError, ValueError):
+            return False
+
+    def _turn_swallowed(self, ws: WorldState, now: float, t=None) -> bool:
         """「按住时那记转身键被收招硬直吞了」的判据（2026-12-12 用户拍板）。
 
         三个条件必须同时成立：
           ① hold 模式、真的按着、`_atk_dir` 有效、且纠偏次数未达上限；
           ② 距那记 `face()` 已超过 `hold_turn_grace`（0 = 关闭纠偏）；
-          ③ **视觉确认过**的方向与 `_atk_dir` **相反**。
+          ③ **视觉确认过**的方向与 `_atk_dir` **相反**；视觉一次都没确认过时
+            （`facing_vis == 0`）退回 `_rear_only()` 的几何证据。
 
         为什么 ③ 必须用 `facing_vis` 而不是 `facing`：`facing` 初值是 1（右），
         视觉哑火时它一直停在 1。拿它当「视觉说人在右边」，朝左打怪就会被判成
         「转身被吞」，每进一次 ATTACKING 白断两次按。`facing_vis` 只有凑够
         `visual_stable` 批同向才从 0 变成 ±1，正好就是「视觉可信」那道门。
+
+        ③ 的盲区（2026-12-12 补）：`facing_vis == 0` 不是「方向对」，而是「没有
+        证据」。这时不纠偏的话，转身被吞就一直没人管 —— 而承接了「怪在不在盒里」
+        这件事的盒子本身就是那次的证据：`_rear_only()` 成立即证明键没生效。
+        代价只有「松一次键重转」，上限 `hold_turn_retry` 兜住，风险比放任背身
+        空挥小得多。
 
         为什么计时用 `_faced` 而不是 `_atk_t0`：`_atk_t0` 会被 60s 汇总窗口重设
         （`_report_hits` 里 `_atk_t0 = now`），拿它计时会让纠偏在窗口边界被推迟。
@@ -1891,9 +1928,9 @@ class CombatFSM:
         if (now - float(f[1])) < self.hold_turn_grace:
             return False
         vis = int(getattr(ws, "facing_vis", 0) or 0)
-        if not vis:
-            return False                       # 视觉一次都没确认过 → 不当证据
-        return vis != (1 if d == "right" else -1)
+        if vis:
+            return vis != (1 if d == "right" else -1)
+        return self._rear_only(ws, t)          # 视觉哑火 → 只剩几何证据
 
     def _hold_tick(self, ws: WorldState, t, want: str) -> None:
         """长按模式的一拍：起手 / 维持续命 / 换向重按（2026-12-12 用户拍板）。
@@ -1916,7 +1953,7 @@ class CombatFSM:
         if self._atk_down and self._atk_dir != want:
             self._release_attack("换向")
             self._atk_breaks += 1
-        elif self._atk_down and self._turn_swallowed(ws, now):
+        elif self._atk_down and self._turn_swallowed(ws, now, t):
             # ---- 转身被吞纠偏（2026-12-12 用户拍板）
             #
             # 换向那记 `face()` 撞在上一刀的收招硬直里会被客户端吞掉，而硬件回执
@@ -1926,10 +1963,15 @@ class CombatFSM:
             # 动作只有「主动松一次键」：`_release_attack()` 本来就会把 `_atk_dir`
             # 清空，下一拍自然落回下面的起手分支重走 face → attack_down，
             # 所以不需要为纠偏新写一套转身控制流。
+            #
+            # 日志的「视觉=」三态（2026-12-12 用户要求）：`facing_vis == 0` 表示
+            # 视觉一次都没确认过，这一刀是**靠后盒几何**判出来的 —— 打成「左」会
+            # 误导排查（看着像视觉说人朝左，其实是没读数）。
+            _vis = int(getattr(ws, "facing_vis", 0) or 0)
             self._atk_turn_retry += 1
             self._atk_turn_fix += 1
             self.log("[出手] 转身被吞（视觉=%s 指令=%s），重转 %d/%d"
-                     % ("右" if int(getattr(ws, "facing_vis", 0) or 0) > 0 else "左",
+                     % ("右" if _vis > 0 else ("左" if _vis < 0 else "未知/后盒"),
                         "右" if self._atk_dir == "right" else "左",
                         self._atk_turn_retry, self.hold_turn_retry))
             self._release_attack("转身被吞")
