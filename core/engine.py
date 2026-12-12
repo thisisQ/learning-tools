@@ -671,10 +671,11 @@ class VisionEngine:
                         _c = vs["cnt"]
                         _pct = (100.0 * vs["agree"] / vs["cmp"]) if vs["cmp"] else 0.0
                         self.log("[向] 模型方向 左%d 右%d 中%d | 批到时一致 %d/%d = %.0f%%"
-                                 " | 改判 %d 次"
+                                 " | 改判 %d 次 | 盒/信念分歧 %d 帧%s"
                                  % (_c.get("left", 0), _c.get("right", 0),
                                     _c.get("center", 0), vs["agree"], vs["cmp"],
-                                    _pct, vs.get("flip", 0)))
+                                    _pct, vs.get("flip", 0), vs.get("split", 0),
+                                    "" if vs.get("primary") else "（发键为主）"))
                 except Exception as e:
                     self.log("[向] 汇总异常: %s" % e)
             if getattr(self.mv, "last_reload", ""):
@@ -742,19 +743,23 @@ class VisionEngine:
                             self.mv.update_player_from_yolo(pdets, t)
                         except Exception as e:
                             self.log("[视] 主角色(YOLO)异常: %s" % e)
-                    # 合并模型同批给出的人物朝向（2026-12-12 接管）：锁窗内不动，
-                    # 锁外连续两批一致且分数够才改 current_facing。挂在这里天然按批
-                    # 计数 —— 只有「有新批次且无错」才会走到，extrapolate 补帧不重复刷。
-                    # 朝向必须与**位置选中的那个框**同源。dr.player_dir 是整帧
-                    # 最高分人物框的方向，同屏路人 / 雪犬贴身时会挑到别人身上
-                    # （位置在 update_player_from_yolo 里已按连续性核对过，
-                    #  方向直接复用它的结论 → 两处不可能再各挑一个人）。
-                    pdir, psc = self.mv.player_dir_from_yp(t)
-                    if pdir:
-                        try:
-                            self.mv.facing.note_visual(pdir, psc)
-                        except Exception as e:
-                            self.log("[向] 视觉朝向异常: %s" % e)
+                        # 合并模型同批给出的人物朝向（2026-12-12 接管）：锁窗内不动，
+                        # 锁外连续两批一致且分数够才改 current_facing。挂在这里天然按批
+                        # 计数 —— 只有「有新批次且无错」才会走到，extrapolate 补帧不重复刷。
+                        # 朝向必须与**位置选中的那个框**同源。dr.player_dir 是整帧
+                        # 最高分人物框的方向，同屏路人 / 雪犬贴身时会挑到别人身上
+                        # （位置在 update_player_from_yolo 里已按连续性核对过，
+                        #  方向直接复用它的结论 → 两处不可能再各挑一个人）。
+                        # **必须收在 if pdets 里面**（2026-12-12 修）：本批漏检时
+                        # `player_dir_from_yp` 会在 yolo_max_age(0.6s) 内把上一批缓存
+                        # 方向再吐一次 → 一批误判 + 一批「假漏检」就能凑满
+                        # visual_stable=2 翻错，而视觉主力档下没人再拦它。
+                        pdir, psc = self.mv.player_dir_from_yp(t)
+                        if pdir:
+                            try:
+                                self.mv.facing.note_visual(pdir, psc)
+                            except Exception as e:
+                                self.log("[向] 视觉朝向异常: %s" % e)
                     if self.mapid is not None:
                         # 先滤掉「玩家自己被检成怪」的框再用（2026-12-11）：
                         # 不滤的话它会成为最近目标，走位/出手全对着自己脚下。

@@ -56,6 +56,12 @@ _DIR_OF_NAME = {
     "主角色_中": "center",
 }
 
+# 视觉主力档下，攻击盒「还信指令方向」的时长。取值与 05 层 combat 的
+# `_FACE_FACT_TTL = 1.5` 对齐：那边认为「1.5s 内刚发过转身键，就按指令算」，
+# 这边盒子用不同数字会互相矛盾。超过这个窗（既没锁、也没发键）说明人在静止，
+# 盒子跟视觉信念走即可。
+_BOX_CMD_FAITH_SEC = 1.5
+
 
 # --------------------------------------------------------------------------- 数据模型
 
@@ -429,12 +435,24 @@ class FacingEngine:
         self.warn_msgs: List[str] = []      # 待外部打印（检测器每帧 pop 走；当前已无来源）
 
         self.current_facing = "right"
+        # `cmd_facing` 是「我们最后真发出去的方向键」，只由 lock / note_dir 写。
+        # 2026-12-12 起它和 current_facing **解耦**：攻击盒吃 cmd_facing（半平面盒子
+        # 绝不能跟视觉抖动镜像），而 ws.facing / HUD / 选怪偏好吃 current_facing（信念）。
+        self.cmd_facing = "right"
         self.confidence = 0.0
         self.lock_until = 0.0
         self._cmd_ts = 0.0                  # 最近一次「发键回执」的时刻
+        # 「最近一次过线视觉方向」的时刻。初值给一个远古值而不是 0.0：
+        # 0.0 在 `now=0.0` 的自测/回放里会算出 `t - _vis_ts == 0`，
+        # 被误判成「视觉还活着」，lock/note_dir 就不写 current_facing 了。
+        self._vis_ts = -1e9
 
         # ---- 视觉朝向（2026-12-12 起参与仲裁，优先级最低）----------------
         self.visual_enable = bool(c.get("visual_enable", True))
+        # visual_primary=True：视觉是朝向信念的主力，发键回执降级为断检兜底。
+        # False = 退回「发键为主、视觉纠偏」（lock / guard 都照旧拦视觉）。
+        self.visual_primary = bool(c.get("visual_primary", True))
+        self.visual_fallback_sec = float(c.get("visual_fallback_sec", 0.60))
         self.visual_stable = max(1, int(c.get("visual_stable", 2)))
         self.visual_min_score = float(c.get("visual_min_score", 0.60))
         self.visual_guard_sec = float(c.get("visual_guard_sec", 0.15))
@@ -443,6 +461,7 @@ class FacingEngine:
         self.vis_n = 0
         self.vis_agree = 0                   # 批到手时与当时朝向相同（诊断口径）
         self.vis_flip = 0                    # 视觉真的改判了几次
+        self.vis_split = 0                   # 盒子方向与信念方向不一致的帧数（诊断）
         self.vis_cnt = {"left": 0, "right": 0, "center": 0}
         self.vis_ms_sum = 0.0
         self.vis_ms_n = 0
@@ -453,18 +472,28 @@ class FacingEngine:
     # ---------------- §5.2 攻击动作锁
     def lock(self, facing: Optional[str] = None, duration_sec: Optional[float] = None,
              now: Optional[float] = None) -> None:
-        """把朝向钉在**指令值**上（2026-12-11 起这是 current_facing 的唯一来源）。
+        """把**指令朝向**钉在 `facing` 上，并把攻击动作锁续到 `t+dur`。
 
-        调用方是 `CombatFSM._strike`：每刀都 `face(want)` 之后再 `lock(want)`，
-        所以 current_facing 恒等于最后一次真正发出去的方向键，不存在「视觉猜错」
-        或「外推漂移」的空间 —— 战斗路径的 `ws.facing` 因此可以无条件信任。
+        2026-12-12（视觉主力档）起两件事分开：
+          · `cmd_facing` 一律写 —— 它是半平面攻击盒的来源，必须等于真发出去的键；
+          · `current_facing`（信念）只在**视觉断检**（超过 `visual_fallback_sec`
+            没收到过线方向）或 `visual_primary=False` 时才跟着写。
+        这样 hold 长按每拍续锁不会再把视觉永久关在门外（那是「视觉永远插不上手」
+        的根因），而攻击盒也绝不会因为视觉抖一下就镜像到反侧。
         """
         t = time.perf_counter() if now is None else float(now)
         dur = self.lock_sec if duration_sec is None else max(0.0, float(duration_sec))
         if facing in ("left", "right"):
-            self.current_facing = facing
+            self.cmd_facing = facing
             self._cmd_ts = t
+            if not self.visual_alive(t):
+                self.current_facing = facing
         self.lock_until = max(self.lock_until, t + dur)
+
+    def visual_alive(self, now: Optional[float] = None) -> bool:
+        """视觉方向还在有效期内（断检兜底的判据：超过 fallback_sec 就算断了）。"""
+        t = time.perf_counter() if now is None else float(now)
+        return self.visual_primary and (t - self._vis_ts) <= self.visual_fallback_sec
 
     def is_locked(self, now: Optional[float] = None) -> bool:
         t = time.perf_counter() if now is None else float(now)
@@ -504,13 +533,18 @@ class FacingEngine:
         """走位方向意图：+1 右 / -1 左 / 0 松键。
 
         松键（0）**不改朝向** —— 人物停下时朝向保持，这是游戏里的真实行为。
+        视觉主力档（`visual_primary`）下与 `lock()` 同规则：`cmd_facing` 照写，
+        `current_facing` 只在视觉断检时跟写 —— 走位发键是 100% 真值，但视觉
+        **滞后 1~3 批**，让它在 150ms 内覆盖刚发出去的朝向只会制造假翻转。
         """
-        if intent > 0:
-            self.current_facing, self.confidence = "right", 1.0
-            self._cmd_ts, self._vs_dir, self._vs_n = time.perf_counter(), None, 0
-        elif intent < 0:
-            self.current_facing, self.confidence = "left", 1.0
-            self._cmd_ts, self._vs_dir, self._vs_n = time.perf_counter(), None, 0
+        d = "right" if intent > 0 else ("left" if intent < 0 else None)
+        if d is None:
+            return
+        t = time.perf_counter()
+        self.cmd_facing = d
+        self._cmd_ts, self._vs_dir, self._vs_n = t, None, 0
+        if not self.visual_alive(t):
+            self.current_facing, self.confidence = d, 1.0
 
     def note_face(self, key: str, hold_sec: float = 0.03) -> None:
         """转身 tap 已经真发出去 → 朝向立刻等于该方向，并锁住 tap 生效窗口。
@@ -521,12 +555,33 @@ class FacingEngine:
         if key in ("left", "right"):
             self.lock(key, float(hold_sec) + 0.05)
 
+    # ---------------- 攻击盒朝向（2026-12-12 与信念解耦）
+    def box_facing(self, now: Optional[float] = None) -> str:
+        """攻击盒用哪个朝向：**近期发过键就信指令**，否则跟视觉信念。
+
+        为什么必须单独一个口径：`attack_boxes()` 是半平面（实测 reach_x=95 /
+        behind_x=0），朝向判反 = 盒子整体镜像 = 怪在真实侧却落在盒外。
+        视觉有约 3% 时间会翻错（特效糊脸时的短闪），把盒子押在它上面等于
+        让长按连击随机打空。所以锁期间与发键后 `_BOX_CMD_FAITH_SEC` 内一律用
+        `cmd_facing`（我们真按下去的键），只有长时间没发键（静止站着）才回落信念。
+        """
+        t = time.perf_counter() if now is None else float(now)
+        if self.visual_primary and (t < self.lock_until
+                                    or (t - self._cmd_ts) < _BOX_CMD_FAITH_SEC):
+            return self.cmd_facing
+        return self.current_facing
+
     # ---------------- 视觉朝向（2026-12-12 起参与仲裁，优先级最低）
     def note_visual(self, d: Optional[str], score: float = 0.0,
                     now: Optional[float] = None) -> None:
         """合并 YOLO 判出的主角色朝向（`left/right/center`），每批一次。
 
         仲裁规则（优先级从高到低）：
+          0. 视觉主力档（`visual_primary`）：**跳过下面的 1（攻击锁）** —— hold 长按
+             每拍 `lock()` 续锁，锁一旦拦视觉就变成「视觉永久插不上手」，那是
+             「朝向只认发键」的根因。盒子已经改吃 `cmd_facing`，所以这里放开安全。
+             但**守卫窗 2 保留**：它是发键后的一次性 150ms，跳过只会让滞后 1~3 批的
+             旧帧把刚发出去的朝向打回来，纯属自找来回翻。
           1. `t < lock_until`（攻击锁）→ 不动，连击清零；
           2. 距上次发键 < `visual_guard_sec` → 不动（检测批次慢 1~3 帧，这窗口里
              报的必然是转身前的旧朝向）；
@@ -547,7 +602,7 @@ class FacingEngine:
 
         if not self.visual_enable:
             return                                   # 退回 2026-12-11 口径：只统计
-        if t < self.lock_until:
+        if t < self.lock_until and not self.visual_primary:
             self._vs_dir, self._vs_n = None, 0
             return
         if t - self._cmd_ts < self.visual_guard_sec:
@@ -556,11 +611,13 @@ class FacingEngine:
         if d == "center":
             self._vs_dir, self._vs_n = None, 0
             if score >= self.visual_min_score:       # 背面视角：冻结但不给高置信
+                self._vis_ts = t                     # 认得清人，只是背身 → 不算断检
                 self.confidence = min(self.confidence, 0.5)
             return
         if score < self.visual_min_score:
             self._vs_dir, self._vs_n = None, 0
             return
+        self._vis_ts = t                             # 视觉还活着（断检计时器归零）
         if d == self._vs_dir:
             self._vs_n += 1
         else:
@@ -579,12 +636,15 @@ class FacingEngine:
         out = {"n": n, "agree": ag, "cnt": dict(self.vis_cnt),
                "cmp": max(0, n - ctr),        # 可对照的批数（去掉 center）
                "center": ctr, "flip": self.vis_flip,
+               "split": self.vis_split,       # 信念与攻击盒方向分歧的帧数
+               "primary": self.visual_primary,
                "enable": self.visual_enable,
                "ms": (self.vis_ms_sum / self.vis_ms_n) if self.vis_ms_n else 0.0}
         if reset:
             self.vis_n = 0
             self.vis_agree = 0
             self.vis_flip = 0
+            self.vis_split = 0
             self.vis_cnt = {"left": 0, "right": 0, "center": 0}
             self.vis_ms_sum = 0.0
             self.vis_ms_n = 0
@@ -1203,7 +1263,12 @@ class MainViewDetector:
         except Exception:
             key_dir = None
         facing, conf, locked = self.facing.arbitrate(key_dir, t)
-        boxes = self.attack_boxes(pos, facing, feet_y=feet)
+        # 攻击盒**不吃** facing（信念），吃 box_facing（近期真发出去的键）：
+        # 半平面盒子（behind_x=0）判反就是镜像打空，不能押在会抖的视觉上。
+        box_face = self.facing.box_facing(t)
+        if box_face != facing:
+            self.facing.vis_split += 1     # 诊断：信念与盒子的分歧帧数
+        boxes = self.attack_boxes(pos, box_face, feet_y=feet)
 
         res.player_found = True
         res.player_pos = pos

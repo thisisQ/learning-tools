@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -495,13 +496,55 @@ def selftest() -> int:
     ck(fe.current_facing == "right", "低分批打断连击（不拿靠不住的分改判）",
        fe.current_facing)
 
+    # 攻击锁：2026-12-12 视觉主力档起**不再拦视觉**（hold 每拍续锁会把视觉永久
+    # 关在门外，那是「朝向只认发键」的根因）；盒子改吃 cmd_facing 所以安全。
+    # 但退回档（visual_primary=False）必须仍然拦 —— 两档都要验。
     fe.current_facing = "right"
     fe.vis_flip = 0
     fe.lock("right", 10.0, now=300.0)
     for i in range(4):
-        fe.note_visual("left", 0.9, now=300.1 + i * 0.1)
+        fe.note_visual("left", 0.9, now=300.3 + i * 0.1)   # 跳过发键守卫窗 0.15s
+    ck(fe.current_facing == "left" and fe.vis_flip == 1,
+       "视觉主力档：攻击锁窗内视觉能改信念（不然永远插不上手）",
+       (fe.current_facing, fe.vis_flip))
+    ck(fe.box_facing(now=300.6) == "right",
+       "视觉主力档：锁窗内攻击盒仍跟 cmd_facing（盒子不许镜像）",
+       fe.box_facing(now=300.6))
+
+    fe = FacingEngine({"visual_primary": False})
+    fe.current_facing = "right"
+    fe.vis_flip = 0
+    fe.lock("right", 10.0, now=300.0)
+    for i in range(4):
+        fe.note_visual("left", 0.9, now=300.3 + i * 0.1)
     ck(fe.current_facing == "right" and fe.vis_flip == 0,
-       "攻击锁窗内视觉一律不改（锁优先级最高）", fe.current_facing)
+       "退回档（visual_primary=False）：攻击锁窗内视觉一律不改", fe.current_facing)
+
+    # 视觉主力档：发键只写 cmd_facing、不抢信念；攻击盒另有口径
+    fe = FacingEngine({})
+    ck(not fe.visual_alive(now=0.0),
+       "视觉主力档：开局视觉未活（_vis_ts 初值不许假装活着）", fe._vis_ts)
+    fe.current_facing = "left"
+    fe._vis_ts = time.perf_counter()             # 模拟刚收到过线方向
+    fe.note_dir(1)                               # 走位发右（真实时钟）
+    ck(fe.current_facing == "left" and fe.cmd_facing == "right",
+       "视觉主力档：发键只写 cmd_facing，不顶掉视觉信念（滞后帧不许回流）",
+       (fe.current_facing, fe.cmd_facing))
+    ck(fe.box_facing(now=fe._cmd_ts + 0.2) == "right",
+       "视觉主力档：发键后攻击盒立刻跟 cmd_facing",
+       fe.box_facing(now=fe._cmd_ts + 0.2))
+    ck(fe.box_facing(now=fe._cmd_ts + 2.0) == "left",
+       "视觉主力档：发键超 1.5s 且无锁 → 攻击盒回落信念",
+       fe.box_facing(now=fe._cmd_ts + 2.0))
+
+    # 断检兜底：超过 visual_fallback_sec 没有过线方向 → 发键重新接管信念
+    fe = FacingEngine({})
+    fe.current_facing = "left"
+    fe._vis_ts = time.perf_counter() - 10.0      # 10s 前 → 早断检了
+    fe.note_dir(1)
+    ck(fe.current_facing == "right" and fe.confidence >= 1.0,
+       "断检后发键回执重新接管信念（视觉的兜底通道）",
+       (fe.current_facing, fe.confidence))
 
     fe = FacingEngine({})
     fe.current_facing = "right"

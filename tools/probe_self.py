@@ -417,6 +417,20 @@ def selftest() -> int:
     ck(rj.player_found and "local" not in (rj.cand_parts or ""),
        "局部优先：大跨位移回落全帧粗搜（不靠旧位置硬凑）", rj.cand_parts)
 
+    # 3.76) 信念与攻击盒解耦（2026-12-12 视觉主力档）
+    #       视觉说朝左、但我们刚真发了右键 → 显示/ws.facing 报信念，盒子必须跟指令。
+    #       这条是接线回归：`_assemble` 里两个朝向来源一旦接错，长按会镜像打空。
+    det.facing.current_facing = "left"
+    det.facing.cmd_facing = "right"
+    det.facing._cmd_ts = time.perf_counter()
+    rs2 = det.detect(canvas)
+    _ab = rs2.attack_box
+    ck(rs2.player_found and rs2.facing_direction == "left",
+       "解耦：facing_direction 仍报视觉信念（left）", rs2.facing_direction)
+    ck(_ab[0] >= rs2.player_pos[0] - 2,
+       "解耦：attack_box 跟 cmd_facing（朝右伸出）而非信念（朝左）",
+       (rs2.player_pos[0], tuple(_ab)))
+
     # 3.8) 真机帧回归：整块精检必须认出（**颜色占比不作门限**）。
     #      旧模板是半透明牌子、底色随身后来，实测 0.00~0.02，当年按 <0.10 写。
     #      100% 下重截的 41×17 模板底色固定，实测升到 0.79 —— 但 02 §3.4 的颜色项
