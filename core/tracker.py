@@ -220,6 +220,9 @@ class MonsterTarget:
     mob_id: int = 0
     anchor: Tuple[int, int] = (0, 0)          # 面部锚点，瞄准用（03 §3.2）
     hits: int = 1
+    # 邻域密度：同一批候选里、水平 `density_radius` 内（含自己）有几只。
+    # 只由 `pick_target()` 在候选池内填，1 = 落单（默认值就是「没有同伴」）。
+    density: int = 1
 
     def describe(self) -> str:
         return "%s#%s(%d,%d) d=%.0f %s%s" % (
@@ -291,6 +294,32 @@ class MobTracker:
         # `can_reach()` 当场 False，日志 6 条全是「出框」一次没打出去。
         # 0.6s ≈ 7 帧，够走完「进状态 → 转身 → 出手」；打死/出盒立刻释放，不空等。
         self.hold_sec = float(c.get("hold_sec", 0.6))
+        # ---- 邻域密度加权选怪（2026-12-12 用户拍板）
+        #
+        # 病根：纯按距离最近选，平台一边 1 只落单、另一边 3 只扎堆时，会先跑去打
+        # 落单那 1 只，打完再折回怪堆 —— 清怪效率低，还多跑一趟。
+        #
+        # 算式（只在**同一 reach 档内**比，`reach` 仍是第一优先）：
+        #     eff   = distance + (异侧 ? side_pen : 0)
+        #     score = density * density_w - eff
+        # 即「同档候选里，每多 1 只同伴等效于近 density_w 像素」。
+        #
+        # `side_pen` 把原来的**硬优先级** `same_side` 折成软惩罚（2026-12-12 用户
+        # 拍板），**只在「已经打得到」（盒内 / 只需转身）时算** —— 框外仍纯就近
+        # （2026-12-03 实测口径：给框外加惩罚会「无视身后更近的怪」，不能改回去）。
+        #
+        # 必须说清的边界：攻击盒只有 ~150px 宽，盒内两端到玩家的距离差最大 ~70px，
+        # 所以 **150 在盒内翻不动** —— 现状与原来的「朝向硬优先级」完全等价
+        # （probe_track [9c] 那条用例就是这个）。调到 60~80 才会真的「异侧明显更近
+        # 就转身」。真正把「往怪堆倾斜」做出来的是下面的密度项，作用域在框外。
+        #
+        # `density_radius` 用**画面水平像素**（与 `distance` 同口径，不做坐标换算）。
+        # `density_switch_margin` 是「提前换目标」的门槛，单位 = 只（× density_w）：
+        # 保持锁里的目标只有在被拉开这么多分之后才让位，防两边数量接近时左右横跳。
+        self.density_w = max(0.0, float(c.get("density_w", 175.0)))
+        self.density_radius = max(0.0, float(c.get("density_radius", 200.0)))
+        self.side_pen = max(0.0, float(c.get("side_pen", 150.0)))
+        self.density_margin = max(0.0, float(c.get("density_switch_margin", 1.0)))
         self.max_age = float(c.get("attack_max_age", ATTACK_OBSERVATION_MAX_AGE_SEC))
         self.max_misses_for_attack = int(c.get("attack_max_misses",
                                                ATTACK_OBSERVATION_MAX_MISSES))
@@ -590,50 +619,84 @@ class MobTracker:
             cands.append(snap)
         st["got"] = len(cands)
         st["hold"] = 0     # 本次是否吃了保持锁（1=沿用上一拍的目标）
-        st["drop"] = 0     # 锁未过期但目标已打不到 → 提前释放换人
+        st["drop"] = 0     # 锁未过期但目标已打不到 / 出现更好档 → 提前释放换人
+        st["preempt"] = 0  # 锁被「分数明显更高」的新目标顶掉（密度迟滞让位）
         st["pick_d"] = None    # 选中那只的距离 / 在左还是右（实跑核对排序用）
         st["pick_side"] = ""
+        st["pick_density"] = None   # 选中那只的邻域密度（核对「有没有往怪堆倾斜」）
 
         def mark(c: MonsterTarget) -> None:
             st["pick_d"] = float(c.distance)
             st["pick_side"] = c.relative_direction
+            st["pick_density"] = int(c.density)
 
         self.last_pick_stats = st
         if not cands:
             self._locked_id = None
             return None
 
-        # Hold Latch（§7.2）：上一拍锁的那只还在，而且**现在还打得到**，就继续打它。
-        # 2026-12-03 两条补充（用户口径）：
-        #   · 优先保框内目标 —— 锁只对「盒内 / 可转身」生效；框外候补一律重排，
-        #     否则会出现「盒里有 1 只，却锁着 200px 外那只」→ 记录出框、退出。
-        #   · 死怪/失踪立刻解锁 —— cands 已经滤过 require_fresh（陈旧/漏检的不在池里，
-        #     轨迹被回收的在上一步就清了 _locked_id），这里再兜「还在视野但走出了盒」：
-        #     立刻换下一只，绝不为了这半秒锁着打空的。
+        # ---- 邻域密度（2026-12-12 用户拍板）
+        #
+        # **只在这一批候选里数**：`cands` 已经过 require_fresh + 同层 + 平台过滤，
+        # 拿全量 `tracks` 数会把尸体和上层平台的怪算进同伴数，密度虚高。
+        # 半径用锚点的**画面水平距离**（与 `distance` 同口径，不做坐标换算）。
+        # O(n²) 但 n 是「本帧候选数」（实测十来只），比一次 snapshot 便宜得多。
+        if self.density_w > 0.0 and self.density_radius > 0.0 and len(cands) > 1:
+            _axes = [float(c.anchor[0]) for c in cands]
+            _r = self.density_radius
+            for _i, _c in enumerate(cands):
+                _ax = _axes[_i]
+                _c.density = 1 + sum(1 for _j, _bx in enumerate(_axes)
+                                     if _j != _i and abs(_bx - _ax) <= _r)
+
+        def _score(c: MonsterTarget) -> float:
+            """档内打分：密度折算成「等效负距离」，越大越好。
+
+            `side_pen` 只在**已经打得到**（盒内 / 只需转身）时算 —— 框外要迈步去追，
+            走哪边都是走，纯就近最短（2026-12-03 用户实测口径，不变）。
+            """
+            eff = float(c.distance)
+            if prefer_facing and (c.is_in_attack_range or c.needs_turn):
+                if c.relative_direction != ("right" if facing >= 0 else "left"):
+                    eff += self.side_pen
+            return float(c.density) * self.density_w - eff
+
+        def key(c: MonsterTarget):
+            # 02 §6.2：能直接打 > 只需转身 > 其它。**这一档永远是第一优先** ——
+            # 密度只在同档候选之间分胜负，否则「远处 3 只扎堆」会压过「前盒里 1 只」，
+            # 变成明明能打却转头去追，主动造空挥。
+            reach = 0 if c.is_in_attack_range else (1 if c.needs_turn else 2)
+            return (reach, -_score(c))
+
+        best = min(cands, key=key)
+
+        # Hold Latch（§7.2）：上一拍锁的那只还在、还打得到，就继续打它。
+        #
+        # 2026-12-12 加了两条让位规则（密度选怪之后必须有，否则会左右横跳）：
+        #   · **升级让位**：锁的那只还在框外，而这一拍出现了盒内 / 可转身的目标
+        #     → 立刻换（原来是「框外候补一律重排」，现在只在有更好档时才让）。
+        #   · **分数让位**：同档内，新目标要拉开 `density_margin × density_w`
+        #     才允许顶掉锁 —— 两边数量接近时，怪走两步密度就翻，不加门槛人会在
+        #     平台中间改方向；加了门槛，同档候选基本不会互相抢。
+        # 死怪/失踪不用管：cands 已滤过 require_fresh，轨迹被回收的上一步就清了
+        # `_locked_id`，这里循环进不去，自然落到 `best`。
+        margin = self.density_margin * self.density_w
         if self._locked_id is not None and cur < self._locked_until:
             for c in cands:
                 if c.track_id != self._locked_id:
                     continue
-                if c.is_in_attack_range or c.needs_turn:
-                    st["hold"] = 1
-                    mark(c)
-                    return c
-                st["drop"] = 1
-                break
+                if (not (c.is_in_attack_range or c.needs_turn)
+                        and (best.is_in_attack_range or best.needs_turn)):
+                    st["drop"] = 1
+                    break
+                if (best.track_id != c.track_id
+                        and _score(best) > _score(c) + margin):
+                    st["preempt"] = 1
+                    break
+                st["hold"] = 1
+                mark(c)
+                return c
 
-        def key(c: MonsterTarget):
-            # 02 §6.2：能直接打 > 只需转身 > 其它
-            reach = 0 if c.is_in_attack_range else (1 if c.needs_turn else 2)
-            same_side = 0 if (c.relative_direction == ("right" if facing >= 0 else "left")) else 1
-            # 朝向只在**已经打得到**（盒内 / 只需转身）时当偏好项；要迈步去追的
-            # 框外怪一律纯就近（2026-12-03 用户实测）。
-            # 原来看 same_side：面朝方向 400px 外有只怪，就会把身后 120px 那只压下去，
-            # 先跑远的再回头 —— 看着像「无视身后更近的怪」。框外那只反正要走过去，
-            # 走哪边都是走，就近最短。
-            return (reach, (same_side if (prefer_facing and reach < 2) else 0),
-                    c.distance)
-
-        best = min(cands, key=key)
         mark(best)
         if best.track_id != self._locked_id:
             self._locked_id = best.track_id

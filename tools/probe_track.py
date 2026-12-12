@@ -335,6 +335,94 @@ def selftest() -> int:
        "盒内仍然优先面朝那只（朝向偏好没被一起删掉）",
        "锁了 %s" % (p.describe() if p else "None"))
 
+    # ------------------------------------------------- 9d 邻域密度选怪（2026-12-12）
+    #
+    # 算式：score = density * density_w - (distance + 异侧? side_pen : 0)
+    # 只在**同一 reach 档内**比 —— 「能直接打 > 只需转身 > 框外」仍是第一优先，
+    # 否则远处怪堆会把前盒里那只压下去，变成明明能打却转头去追（主动造空挥）。
+    #
+    # 密度的实际作用域要说清：攻击盒只有 ~150px 宽，而 density_radius=200，
+    # 所以**盒内所有怪的密度恒等** → 盒内比分数等价于纯就近，原行为不变。
+    # 密度真正起作用的地方是「框外有多堆怪，先追哪一堆」。
+    print("\n[9d] 邻域密度选怪：框外舍近求远打怪堆，盒内行为不变")
+    _pick = MobTracker(dict(cfg))
+    p = _pick.pick_target(
+        tracks=[traj(501, 500, 300, 0.0),                       # 左：落单，d=290
+                traj(502, 1300, 300, 0.0),                      # 右：三只堆
+                traj(503, 1350, 300, 0.0),
+                traj(504, 1400, 300, 0.0)],
+        player_pos=(790, 300), facing=1, attack_rect=boxf,
+        include_out_of_range=True, now=0.0)
+    ck(p is not None and p.track_id == 502 and p.density == 3,
+       "框外：右边 3 只堆（d=510）压过左边落单（d=290）",
+       "锁了 %s" % (p.describe() if p else "None"))
+
+    _pick0 = MobTracker(dict(cfg, density_w=0.0))
+    p = _pick0.pick_target(
+        tracks=[traj(511, 500, 300, 0.0), traj(512, 1300, 300, 0.0),
+                traj(513, 1350, 300, 0.0), traj(514, 1400, 300, 0.0)],
+        player_pos=(790, 300), facing=1, attack_rect=boxf,
+        include_out_of_range=True, now=0.0)
+    ck(p is not None and p.track_id == 511,
+       "density_w=0 → 关闭密度、退回纯就近（选 d=290 那只）",
+       "锁了 %s" % (p.describe() if p else "None"))
+
+    _pickr = MobTracker(dict(cfg))
+    p = _pickr.pick_target(
+        tracks=[traj(521, 800, 300, 0.0),                       # 前盒内，d=10
+                traj(522, 1300, 300, 0.0), traj(523, 1350, 300, 0.0),
+                traj(524, 1400, 300, 0.0)],                     # 框外三只堆
+        player_pos=(790, 300), facing=1, attack_rect=boxf,
+        include_out_of_range=True, now=0.0)
+    ck(p is not None and p.track_id == 521,
+       "reach 仍是第一优先：前盒 1 只压过框外 3 只堆（不许舍近求远到打不到）",
+       "锁了 %s" % (p.describe() if p else "None"))
+
+    _pickd = MobTracker(dict(cfg))
+    p = _pickd.pick_target(
+        tracks=[traj(531, 500, 300, 0.0),                       # 落单 d=290
+                traj(532, 1300, 300, 0.0),                      # 距 531 仍有 800
+                traj(533, 1550, 300, 0.0)],                     # 距 532 有 250 > 半径
+        player_pos=(790, 300), facing=1, attack_rect=boxf,
+        include_out_of_range=True, now=0.0)
+    ck(p is not None and p.track_id == 531 and p.density == 1,
+       "density_radius 边界：间距 250px 的两只不算同伴（各 density=1）",
+       "锁了 %s 密度%d" % (p.describe() if p else "None", p.density if p else -1))
+
+    # side_pen：默认 150 在盒内**翻不动**（盒宽只 150，距离差最大 ~70），
+    # 所以盒内行为与原来的「朝向硬优先级」完全一致 —— 上面 [9c] 那条用例就是这个。
+    # 调到 60 之后软惩罚才真正生效：异侧近 70px 就能盖过同侧的 60px 惩罚。
+    _picks = MobTracker(dict(cfg, side_pen=60.0))
+    p = _picks.pick_target(
+        tracks=[traj(541, 760, 300, 0.0),                       # 异侧 d=30
+                traj(542, 890, 300, 0.0)],                      # 同侧 d=100
+        player_pos=(790, 300), facing=1, attack_rect=boxf, now=0.0)
+    ck(p is not None and p.track_id == 541,
+       "side_pen=60 → 盒内软惩罚生效：异侧近 30px 盖过同侧 100px（可调旋钮）",
+       "锁了 %s" % (p.describe() if p else "None"))
+
+    # 迟滞：锁住以后，另一个目标只优一点点不让位；拉开门槛才让位
+    _pickh = MobTracker(dict(cfg))
+    p = _pickh.pick_target(tracks=[traj(601, 600, 300, 0.0)], player_pos=(790, 300),
+                           facing=1, attack_rect=boxf,
+                           include_out_of_range=True, now=0.0)
+    ck(p is not None and p.track_id == 601, "先锁框外 601（唯一候选）",
+       "锁了 %s" % (p.describe() if p else "None"))
+    p = _pickh.pick_target(tracks=[traj(601, 600, 300, 0.10),   # d=190
+                                   traj(602, 960, 300, 0.10)],  # d=170，只优 20
+                           player_pos=(790, 300), facing=1, attack_rect=boxf,
+                           include_out_of_range=True, now=0.10)
+    ck(p is not None and p.track_id == 601,
+       "只优 20px（< margin 175）→ 持锁不换（防左右横跳）",
+       "锁了 %s" % (p.describe() if p else "None"))
+    p = _pickh.pick_target(tracks=[traj(601, 300, 300, 0.20),   # d=490，差 320
+                                   traj(602, 960, 300, 0.20)],
+                           player_pos=(790, 300), facing=1, attack_rect=boxf,
+                           include_out_of_range=True, now=0.20)
+    ck(p is not None and p.track_id == 602,
+       "拉开 320 > margin 175 → 让位换目标（该转就转）",
+       "锁了 %s" % (p.describe() if p else "None"))
+
     print("\n[10] 只打攻击盒内 + 只打新鲜目标")
     tr = MobTracker(cfg)
     tr.step([det(210100, "绿水灵", 400, 300), det(210100, "绿水灵", 900, 300)], ts=0.0)

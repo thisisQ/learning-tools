@@ -858,11 +858,16 @@ class VisionEngine:
                                              _st.get("pick_d") is not None
                                              and math.isfinite(float(_st["pick_d"])))
                                          else
-                                         "(近%.0f 在%s)" % (
+                                         # 密度（2026-12-12）：>1 说明这只身边有同伴，
+                                         # 「近」和「密度」两个数一起看，才能核对
+                                         # 「有没有为了怪堆舍近求远」。
+                                         "(近%.0f 在%s 密度%s)" % (
                                              _st["pick_d"],
-                                             "右" if _st.get("pick_side") == "right" else "左"),
+                                             "右" if _st.get("pick_side") == "right" else "左",
+                                             _st.get("pick_density") or "-"),
                                          " 持锁" if _st.get("hold")
-                                         else (" 解锁" if _st.get("drop") else "")))
+                                         else (" 让位" if _st.get("preempt")
+                                               else (" 解锁" if _st.get("drop") else ""))))
             except Exception as e:
                 self.log("[视] 锁敌异常: %s" % e)
 
