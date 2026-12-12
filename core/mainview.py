@@ -646,6 +646,8 @@ class MainViewDetector:
         self.color_min = float(mc.get("color_min", 0.30))
         self.coarse_scale = float(mc.get("coarse_scale", 0.45))
         self.fine_pad = int(mc.get("fine_pad", 8))
+        # 局部优先快路径的搜索半径（0 = 关，回到每帧全帧粗搜）。见 config.py 注释。
+        self.local_first_pad = int(mc.get("local_first_pad", 80))
         cost = dict(mc.get("cost") or {})
         self.w_score = float(cost.get("w_score", 0.50))
         self.w_color = float(cost.get("w_color", 0.35))
@@ -857,6 +859,22 @@ class MainViewDetector:
         if gray is None:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
+        # ---- 局部优先快路径（2026-12-12）--------------------------------------
+        # 全帧 0.45x 粗搜每帧要约 6 次 matchTemplate（实测 11.8ms/帧，占 detect 64%），
+        # 而 30fps 下人物每帧只移动 2~3px —— 每帧重跑全帧是纯浪费。所以先在上一帧
+        # 成功位置 ±local_first_pad 做**一次 1:1 整块精检**，过线就直接交差。
+        # 判据一字未改：还是 full 块、single_gate、cost_max 这三道，只缩小搜索起点。
+        # 失败（遮挡/传送/大步位移/首次运行）原样回落下面的全帧粗搜，不会丢人。
+        # parts 记 "local" 而不是 "prev"：这是人真的在那儿被认到，不是 §7.3 的
+        # 「沿用上一帧状态」，rescued 必须保持 False，否则诊断字段会误导排查。
+        if self.local_first_pad > 0:
+            hit = self._local_hit(frame, gray, W / 2.0, H / 2.0,
+                                  float(np.hypot(W, H)),
+                                  pad=self.local_first_pad, tag="local",
+                                  full_only=True)
+            if hit is not None:
+                return hit
+
         s = self.coarse_scale
         small = (cv2.resize(gray, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
                  if s < 0.999 else gray)
@@ -950,17 +968,24 @@ class MainViewDetector:
         self.last_reject = None
         return best
 
-    def _fallback_prev(self, frame: np.ndarray, gray: np.ndarray,
-                       cx_screen: float, cy_screen: float,
-                       diag: float) -> Optional[dict]:
-        """粗搜失败出口的兜底：在上一帧成功位置 ±24px 做 1:1 局部精检。
+    def _local_hit(self, frame: np.ndarray, gray: np.ndarray,
+                   cx_screen: float, cy_screen: float, diag: float,
+                   pad: int, tag: str, full_only: bool = False) -> Optional[dict]:
+        """在上一帧成功位置 ±pad 做 1:1 局部精检，返回名牌条目或 None。
 
-        为什么必须单独做这一层：紫光脉动的那几帧，真身名字牌在 0.45x 粗搜里
-        只有 0.27（part_gate 0.55），一票都拿不到 —— 候选池里根本没有真身，
-        调 cost_max 或追加六分区都救不回来（2026-12-10 实测 129/1951 帧丢失，
-        87.6% 是假簇凑够 2 票锁到别人的牌子上）。
-        §7.3 允许找不到人时沿用上一帧状态，这里把位置也沿用一次；最后照样过
-        cost_max，所以不会在旧位置硬凑出误检。
+        两个调用方共用这一份几何/代价代码，只有搜索半径和部件策略不同：
+
+        · `tag="prev"`（`_fallback_prev`，§7.3 兜底，±24）：
+          全帧粗搜失败时沿用上一帧位置。先整块，不过 single_gate 再依次补半边和六分区
+          —— 紫光脉动那几帧真身名牌在 0.45x 里只有 0.27，候选池里根本没有真身，
+          调 cost_max 或追加六分区都救不回来（2026-12-10 实测 129/1951 帧丢失，
+          87.6% 是假簇凑够 2 票锁到别人的牌子上）。这里把位置也沿用一次，
+          最后照样过 cost_max，所以不会在旧位置硬凑出误检。
+
+        · `tag="local"`（`_find_nametag` 开头的快路径，±80）：
+          只跑 full 一块 —— 整块都读不出来说明真被挡住了，那种帧本来就该交给
+          全帧粗搜走分区投票；在这条路上逐块补检等于把刚省下的 CPU 又烧回去。
+          它的意义是「人还在这儿，省掉每帧全帧粗搜」，不是救命，所以不救。
         """
         if self._last_ok is None:
             return None
@@ -968,13 +993,12 @@ class MainViewDetector:
         H, W = gray.shape[:2]
         bx = max(0, min(W - nm.w, int(self._last_ok[0])))
         by = max(0, min(H - nm.h, int(self._last_ok[1])))
-        # 先整块，不过 single_gate 再依次补半边和六分区。局部 ROI 只有几十像素，
-        # 一次 matchTemplate 零点几毫秒，而且只有失败帧才走这条路。
         order = ([nm.full_part] if nm.full_part is not None else [])
-        order += [p for p in nm.parts if p is not nm.full_part]
+        if not full_only:
+            order += [p for p in nm.parts if p is not nm.full_part]
         score, sx, sy = -1.0, bx, by
         for p in order:
-            v, gx, gy = self._fine_score(gray, p, bx + p.ox, by + p.oy, pad=24)
+            v, gx, gy = self._fine_score(gray, p, bx + p.ox, by + p.oy, pad=pad)
             if v > score:
                 score, sx, sy = v, gx, gy
             if score >= self.single_gate:
@@ -993,8 +1017,18 @@ class MainViewDetector:
         if cost > self.cost_max:
             return None
         self.last_reject = None
+        # votes / zone 按调用方区分：prev 是「沿用上一帧、零票」，local 是真认到
+        # 单块 full（等价于全帧路径里「只剩 full 一块且过 single_gate」那一支）。
         return {"box": (x, y, nm.w, nm.h), "score": score, "ratio": ratio,
-                "cost": cost, "votes": 0, "parts": ("prev",), "zone": 1}
+                "cost": cost, "votes": (0 if tag == "prev" else 1),
+                "parts": (tag,), "zone": (1 if tag == "prev" else 0)}
+
+    def _fallback_prev(self, frame: np.ndarray, gray: np.ndarray,
+                       cx_screen: float, cy_screen: float,
+                       diag: float) -> Optional[dict]:
+        """粗搜失败出口的兜底：在上一帧成功位置 ±24px 做 1:1 局部精检（§7.3）。"""
+        return self._local_hit(frame, gray, cx_screen, cy_screen, diag,
+                               pad=24, tag="prev")
 
     # ---------------- YOLO 主角色（2026-12-11）
     def update_player_from_yolo(self, dets, now: Optional[float] = None) -> Optional[dict]:
@@ -1214,6 +1248,6 @@ class MainViewDetector:
         # 视觉模板与运动学 vx 两条旧通道已删除，这里不再报告模板状态。
         fl = "发键回执（走位 note_dir / 转身 note_face）"
         _ = f
-        return "%s | 朝向 %s | 粗搜 %.2fx 门限 %.2f 票≥%d 单块≥%.2f" % (
-            self.nametag.info(), fl,
-            self.coarse_scale, self.part_gate, self.min_votes, self.single_gate)
+        return "%s | 朝向 %s | 粗搜 %.2fx 门限 %.2f 票≥%d 单块≥%.2f 局部优先 ±%d" % (
+            self.nametag.info(), fl, self.coarse_scale, self.part_gate,
+            self.min_votes, self.single_gate, self.local_first_pad)

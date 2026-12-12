@@ -394,6 +394,29 @@ def selftest() -> int:
     det.cost_max = saved
     ck(ok_reject, "§3.4 代价超门限必须判否（门限收到 0 时真牌子也拒）", r6.describe())
 
+    # 3.75) 局部优先快路径（2026-12-12）
+    #       30fps 下人物每帧只走 2~3px，没必要每帧重跑全帧 0.45x 粗搜（≈11.8ms/帧）。
+    #       这里验三件事：默认窗口是 80、小位移帧真的走 local、大跨位移必须回落全帧。
+    ck(det.local_first_pad == 80, "局部优先：默认窗口 ±80px", det.local_first_pad)
+    shift = canvas.copy()
+    shift[300:300 + th, 400:400 + tw] = (150, 180, 210)   # 抹掉旧位置，只留移动后的
+    shift[332:332 + th, 437:437 + tw] = tag               # 相对 (300,400) 位移 (37,32)
+    rs = det.detect(shift)
+    ck(rs.player_found and rs.cand_parts == "local",
+       "局部优先：±80 内的小位移走 local 快路径", rs.cand_parts)
+    ck(not rs.rescued,
+       "局部优先：local 命中不许冒充 rescued（那不是 §7.3 的沿用上一帧）",
+       rs.rescued)
+    ck(abs(rs.nametag_box[0] - 437) <= 3 and abs(rs.nametag_box[1] - 332) <= 3,
+       "局部优先：命中后定位误差 ≤3px", rs.nametag_box)
+
+    jump = shift.copy()                                   # 从 shift 复制：别把 (400,300) 带回来
+    jump[332:332 + th, 437:437 + tw] = (150, 180, 210)
+    jump[120:120 + th, 100:100 + tw] = tag                # 跳 337px，远超 ±80
+    rj = det.detect(jump)
+    ck(rj.player_found and "local" not in (rj.cand_parts or ""),
+       "局部优先：大跨位移回落全帧粗搜（不靠旧位置硬凑）", rj.cand_parts)
+
     # 3.8) 真机帧回归：整块精检必须认出（**颜色占比不作门限**）。
     #      旧模板是半透明牌子、底色随身后来，实测 0.00~0.02，当年按 <0.10 写。
     #      100% 下重截的 41×17 模板底色固定，实测升到 0.79 —— 但 02 §3.4 的颜色项
