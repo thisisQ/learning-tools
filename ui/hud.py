@@ -1298,7 +1298,7 @@ _GAME_KEYS = (
     ("a", "攻击"), ("s", "能力值"), ("g", "家族"), ("h", "悄悄话"), ("k", "技能"),
     ("l", "讯息"), ("semicolon", "勋章"), ("quote", "对话框"),
     ("z", "拣取"), ("x", "坐下"), ("c", "聊天"), ("b", "怪物手册"), ("m", "小地图"),
-    ("shift", "道具"), ("ctrl", "攻击"), ("alt", "跳跃（左）"), ("ralt", "跳跃（右）"),
+    ("shift", "道具"), ("alt", "跳跃（左）"), ("ralt", "跳跃（右）"),
 )
 
 
@@ -1339,7 +1339,12 @@ def apply_key(cb: QComboBox, key) -> None:
         cb.setCurrentIndex(i)
         return
     if k:
-        cb.setCurrentText(k)
+        # 用显示名而不是小写原名：`_key_label` 会把 "ctrl"/"pageup"/"leftbracket"
+        # 变成 "Ctrl"/"PageUp"/"["。否则删掉某条候选后，默认值会突然显示成小写
+        # "ctrl"，看着像手打坏了。手打进来的键也走这里，显示同样规范化。
+        # combo_key 回读不受影响：它对「文本≠选中项显示名」的情况一律按文本取值，
+        # "Ctrl".lower() == "ctrl" ✓。
+        cb.setCurrentText(_key_label(k))
         return
     cb.setCurrentIndex(-1)
     le = cb.lineEdit()
@@ -1392,13 +1397,17 @@ def make_key_combo(default: str = "") -> QComboBox:
     # 死宽 80：最长的一个键名是「Shift」(60px)，文字区 57 —— 只差 3px，看不出来；
     # 不能只给上限 —— sizeHint 跟着当前选中项变，框宽会自己抖
     cb.setFixedWidth(80)
+    # 弹出一屏放 20 项（Qt 默认只弹 10 项）。候选 35 项里「A＝攻击」排第 19 位，
+    # 默认 10 项时它被折在下面，点开根本看不见 —— 2026-12-12 用户说「A 没加进去」
+    # 就是这个：候选里有，但藏在下拉的第二屏。
+    cb.setMaxVisibleItems(20)
     for k, fn in _GAME_KEYS:
         if k not in HID:                        # 截图里有、Pico 发不出去的键直接跳过
             continue
         cb.addItem(_key_label(k), k)            # 只写键名，功能名不放列表里
         cb.setItemData(cb.count() - 1, "游戏内：%s" % fn, Qt.ToolTipRole)
     cb.setToolTip("候选＝游戏内已绑定功能的键（Esc ` 1~5 Tab QWERTYIOP[]\\ ASGHKL;' ZXCBM "
-                  "Shift Ctrl Alt RAlt），也可以直接打字输入其它键")
+                  "Shift Alt RAlt），也可以直接打字输入其它键")
     # 预选和 config 载入走同一份实现（见 apply_key）：默认值不在列表里也能显示，
     # 没给默认就留「选键」占位，不预选第一项免得看着像已配好。
     apply_key(cb, default)
