@@ -76,3 +76,6 @@ logs/_pip_*.log
 _real_dogs_meta.npy
 *.bak
 data/mouse_accel_backup.json
+
+#   *.pt                       —— YOLO 权重（自训产物 + ultralytics 预训练），不入库
+*.pt
