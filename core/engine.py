@@ -263,6 +263,7 @@ class VisionEngine:
         # 再多缩一层只省几毫秒，却会因为"这帧没看见"而永久漏掉一个怪种。
         self.map_mobs: Optional[set] = None
         self._mob_logged = False        # 「本图怪种」那条日志每次换图只打一次
+        self._diag_mob_t = 0.0          # 「[诊断] 怪管线」心跳的限流时间戳（5s）
         self._yp_n = 0                    # 最近一批 YOLO 认出几个主角色框（诊断）
         self.frame = None                 # 最新原始帧（GUI 拿去标注）
         self.mm_result = None
@@ -506,6 +507,29 @@ class VisionEngine:
         """丢掉「把玩家自己整块包住」的检测，返回 (保留, 丢弃)。"""
         return strip_self_dets(dets, player_bbox, self.SELF_IOU_MIN, self.SELF_PAD)
 
+    def _diag_mob(self, t: float, ids, dr) -> None:
+        """怪物管线心跳（2026-12-12，只读诊断，5s 一条）。
+
+        15:46~16:13 那 27 分钟里 `[怪] 2s` / `[锁]` 一条都没有，而 `[向]` 显示
+        YOLO 批在跑、`[图]` 也把地图认出来了 —— 只靠现有日志分不清是
+        「mapid 掉了不扫怪」「YOLO 没吐结果」「吐了但一只没命中」，还是
+        「下面那段统计压根没执行」。这里把四个判据并排打一次，不用再猜。
+        """
+        now = time.perf_counter()
+        if now - self._diag_mob_t < 5.0:
+            return
+        self._diag_mob_t = now
+        try:
+            nplat = self.topo.stats().get("platforms") if self.topo is not None else None
+        except Exception:
+            nplat = "?"
+        ndet = len(getattr(dr, "detections", ()) or ()) if dr is not None else -1
+        ntrk = len(getattr(getattr(self, "tracker", None), "tracks", ()) or ())
+        self.log("[诊断] 怪管线 mapid=%s 扫描集=%d 平台=%s | 新批=%s err=%s 检测=%s 轨迹=%d"
+                 % (self.mapid, len(ids or ()), nplat,
+                    "有" if dr is not None else "无", getattr(dr, "error", None),
+                    ndet, ntrk))
+
     def _mob_stat(self, dr, now: float, player_bbox=None, dropped=()) -> None:
         """`[怪]` 节流统计（2s 一条）。
 
@@ -732,6 +756,7 @@ class VisionEngine:
                 self.active["ids"] = ids
                 self.worker.submit(frame, t, mob_ids=ids)
                 dr = self.worker.poll()
+                self._diag_mob(t, ids, dr)
                 if dr is not None and not dr.error:
                     # YOLO 第 8 类「主角色」：每批交给 MainViewDetector 更新基准/兜底。
                     # 它已经在 yolo_matcher 里被分流走，不在 dr.detections 里，

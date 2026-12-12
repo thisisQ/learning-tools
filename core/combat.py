@@ -1069,6 +1069,12 @@ class CombatFSM:
         self._pos_guard = False         # 位置安全门：True = 正在撤退，禁止再进攻击态
         self._retreat_n = 0             # plat_edge 主动回撤次数（60s 汇总用）
         self._retreat_ms = 0.0          # 回撤耗时累计（秒）
+        # 回撤富余量与到位宽容（2026-12-12 死锁修复，为什么是这两个数见
+        # `_retreat_from_edge` / `_pos_blocked` 的注释）：
+        #   富余量 = 目标点比「安全线 resume」再往里站多少
+        #   宽容   = 与 `walk_to_x(tolerance=...)` 同一个量
+        self.retreat_pad = 32.0
+        self.retreat_tol = 12.0
         self._floor_last = None         # 掉层观测：(platform_id, y) 上一拍
         self._atk_down = False          # hold：攻击键是否正按着（软件侧相信的事实）
         self._atk_dir = ""              # hold：按住时的朝向
@@ -1380,12 +1386,15 @@ class CombatFSM:
     # ---------------------------------------------------------------- §5 状态分发
     def _t_patrol(self, ws: WorldState) -> None:
         if ws.can_reach():
-            if self.attack_mode == "hold" and self._pos_blocked(ws):
-                # 位置不安全（临边/偏桩）→ 先走位，不进攻击态。
-                # **必须真的往内圈走**（2026-12-12）：只 return 等于松了键站在
-                # 悬崖边等，怪再撞一下就掉下去。
-                self._retreat_from_edge(ws)
-                return
+            if self.attack_mode == "hold":
+                # 同一拍只算一次平台，判定与回撤共用（2026-12-12：各算一遍实测会打架）
+                node = self.platform_node(self.platform_of(ws))
+                if self._pos_blocked(ws, node):
+                    # 位置不安全（临边/偏桩）→ 先走位，不进攻击态。
+                    # **必须真的往内圈走**（2026-12-12）：只 return 等于松了键站在
+                    # 悬崖边等，怪再撞一下就掉下去。
+                    self._retreat_from_edge(ws, node)
+                    return
             self.counters["attacks"] += 1
             self.enter(BotState.ATTACKING)
             return
@@ -1393,7 +1402,20 @@ class CombatFSM:
             self.counters["approaches"] += 1
             self.enter(BotState.APPROACHING)
             return
+        # 诊断（2026-12-12，只读）：把「战斗层这一拍到底有没有怪」说出来。
+        # 15:46~16:13 那段 27 分钟 `[锁]`/`[怪]`/`[打击]` 一条没有，事后分不清是
+        # 检测层没喂怪、还是喂了但状态机卡在别的门里。5s 限流，正常挂机不吵。
+        if ws.fresh_target() is None:
+            self._hold_log("diag_notgt",
+                           "[诊断] 无目标：战斗层这一拍没收到怪（平台=%s）"
+                           " → 对照 [诊断] 怪管线" % (ws.platform_id,),
+                           every=5.0)
         if self.topo is None:
+            # 文档外补丁的哨兵（2026-12-12）：topo 没注入时平台/巡逻两维全瘫，
+            # 表现为「站着不动、一刀不出」，以前一句话都不说。
+            self._hold_log("diag_topo",
+                           "[诊断] topo 为空：本图拓扑没注入 → 巡逻与平台判定全瘫",
+                           every=5.0)
             return
         self.patrol.tick(ws)
         self._watch_stuck(ws, want_move=self.patrol.phase is PatrolPhase.EXECUTE)
@@ -2026,7 +2048,7 @@ class CombatFSM:
                 pass
         self._report_hits(now)
 
-    def _pos_blocked(self, ws: WorldState) -> bool:
+    def _pos_blocked(self, ws: WorldState, node=None) -> bool:
         """位置安全门（hold 专用）：人被顶出安全区就先松手走位，别当木桩。
 
         2026-12-12 用户提出：一直按住攻击键时，被怪撞出定点范围、或被顶到平台
@@ -2037,11 +2059,20 @@ class CombatFSM:
         鬼畜（被顶出 1px → 松手 → 走回 1px → 又按住）。回位途中必须走到 `resume`
         内圈才允许重新开打。
 
+        **解除条件要留 `retreat_tol` 的宽容**（2026-12-12 死锁修复）：回撤由
+        `walk_to_x` 执行，它在离目标 `tolerance` 内就判到位返回 —— 若解除仍要求
+        `margin >= resume`，回撤就永远差那 12px 解除不了。实测后果是 27 分钟
+        747 条「回撤 → 0.02s 到位」却一条攻击都没有（16:19 那次）。
+
         **只用世界坐标**：`anchor.x` 与平台 `x_min/x_max` 都是世界口径，拿画面 x
         去比会差一整个相机偏移（`_escape_micro` 收过这个教训）。没有世界坐标就
         不判 —— 与 `_t_hold`「世界坐标没解出就先不动」同口径，宁可维持现状。
 
         只在**跳变那一刻**松键并记日志；已经是 guard 状态时不再重复刷屏。
+
+        `node` 可由调用方传入（2026-12-12）：同一拍里 `_pos_blocked` 与
+        `_retreat_from_edge` 必须拿**同一张平台**算阈值。各算一遍时实测会打架
+        （16:19:53 按 91 宽台判临边，16:19:56 回撤却按 1187 宽台算目标）。
         """
         if self.attack_mode != "hold":
             self._pos_guard = False
@@ -2056,12 +2087,13 @@ class CombatFSM:
             reason, detail = "out_of_anchor", "偏离桩位 %.0fpx" % d
             brk, rsm = self.drift_break, self.drift_resume
         elif self.mode == "platform":
-            node = self.platform_node(self.platform_of(ws))
+            node = node if node is not None else self.platform_node(self.platform_of(ws))
             if node is None:
                 return self._pos_guard
             brk, rsm = self._edge_limits(node)
             margin = min(px - float(node.x_min), float(node.x_max) - px)
-            out, back = margin < brk, margin >= rsm
+            out = margin < brk
+            back = margin >= rsm - self.retreat_tol
             reason = "plat_edge"
             detail = "距平台边 %.0fpx（宽 %.0f → %.0f/%.0f）" % (
                 margin, float(node.x_max) - float(node.x_min), brk, rsm)
@@ -2094,7 +2126,7 @@ class CombatFSM:
             rsm = brk + 2.0
         return max(4.0, brk), rsm
 
-    def _retreat_from_edge(self, ws: WorldState) -> bool:
+    def _retreat_from_edge(self, ws: WorldState, node=None) -> bool:
         """`plat_edge` 触发后往平台内侧真走一段（2026-12-12 用户要求）。
 
         原来 `_t_patrol` / `_t_approach` 在 blocked 时直接 `return`：攻击键是松了，
@@ -2102,11 +2134,20 @@ class CombatFSM:
         现在取离得近的那一边，退到该边内侧 `eff_resume`，退到位后 `_pos_blocked`
         自然解除（滞回在那边判）。
 
+        **目标点要比安全线再往里 `retreat_pad`**（2026-12-12 死锁修复）：
+        `walk_to_x` 离目标 12px 就判到位返回，目标正好压在 `resume` 上时，人会停在
+        `resume - 12` 而解除条件要求 `resume` —— 于是每一拍「回撤 0.02s 到位」、
+        守卫永不解除、`_t_attack`/`_t_approach` 全被挡在门外，27 分钟一刀不出。
+        窄台把富余量夹掉：`resume` 已吃到 0.45×宽，再往里会顶到另一侧（`max(0,…)`
+        是防极端窄台 `resume > 半宽` 时算出负数、反而往危险边沿缩）。
+
         **`interrupt=None` 是硬要求**：回撤途中盒里有怪也不许让行，否则
         `walk_to_x` 第一步就被 `interrupt_check` 截断、return，下一拍仍 blocked，
         再退一次又被截 —— 人永远退不回去。
+
+        `node` 由调用方传入（与 `_pos_blocked` 同一张台，理由见那边注释）。
         """
-        node = self.platform_node(self.platform_of(ws))
+        node = node if node is not None else self.platform_node(self.platform_of(ws))
         if ws.world_pos is None or (node is None and (self.anchor or {}).get("x") is None):
             return False
         px = float(ws.world_pos[0])
@@ -2119,14 +2160,18 @@ class CombatFSM:
             brk, rsm = self.drift_break, self.drift_resume
         else:
             brk, rsm = self._edge_limits(node)
+            half = 0.5 * max(1.0, float(node.x_max) - float(node.x_min))
+            pad = max(0.0, min(self.retreat_pad, half - rsm))
             d_lo, d_hi = px - float(node.x_min), float(node.x_max) - px
-            target = (float(node.x_min) + rsm) if d_lo <= d_hi else (float(node.x_max) - rsm)
+            if d_lo <= d_hi:
+                target, tag = float(node.x_min) + rsm + pad, "往左内侧"
+            else:
+                target, tag = float(node.x_max) - rsm - pad, "往右内侧"
             target = min(max(target, float(node.x_min) + 1.0), float(node.x_max) - 1.0)
-            tag = "往左内侧" if d_lo <= d_hi else "往右内侧"
         t0 = time.perf_counter()
         ok = self.motion.walk_to_x(
             target, self.get_player_x,
-            tolerance=12,
+            tolerance=self.retreat_tol,
             platform_bounds=bounds,
             timeout_sec=1.5,
             stop_event=self.stop_event,
@@ -2134,8 +2179,12 @@ class CombatFSM:
         dt = time.perf_counter() - t0
         self._retreat_n += 1
         self._retreat_ms += dt
-        self.log("[位置] 回撤 → 目标 x=%.0f（现 %.0f，%s，%.0f/%.0f，%.2fs%s）"
-                 % (target, px, tag, brk, rsm, dt, "" if ok else " 未到位"))
+        # 1s 限流（2026-12-12）：这一行原来每拍一条，卡死那 27 分钟里 747 条全被它
+        # 占满，`[锁]`/`[打击]`/`[走位]` 一条都没留下，事后根本看不出现场。
+        self._hold_log("retreat",
+                       "[位置] 回撤 → 目标 x=%.0f（现 %.0f，%s，%.0f/%.0f，%.2fs%s）"
+                       % (target, px, tag, brk, rsm, dt, "" if ok else " 未到位"),
+                       every=1.0)
         self._watch_stuck(ws, want_move=True)
         return ok
 
@@ -2218,9 +2267,11 @@ class CombatFSM:
         if ws.can_reach():
             # 位置不安全时不进攻击态（2026-12-12 用户要求）：`_t_attack` 会把人
             # 踢回 PATROLLING，这里再放进来就是「进 → 踢 → 进」死循环。
-            if self.attack_mode == "hold" and self._pos_blocked(ws):
-                self._retreat_from_edge(ws)
-                return
+            if self.attack_mode == "hold":
+                node = self.platform_node(self.platform_of(ws))
+                if self._pos_blocked(ws, node):
+                    self._retreat_from_edge(ws, node)
+                    return
             self.counters["attacks"] += 1
             self.enter(BotState.ATTACKING)
             return

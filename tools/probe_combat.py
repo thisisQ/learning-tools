@@ -1615,11 +1615,103 @@ def _test_states(ck: Check) -> None:
     okR = fsmR._retreat_from_edge(_wg(130.0, pid=9))
     ck(okR is True and bool(_calls), "临边后真的调走位回撤（不是只松手罚站）", _calls)
     _tx, _kw = _calls[-1]
-    ck(abs(_tx - 74.8) < 0.6,
-       "136 宽台靠右（离边 6px）→ 退到右内侧 resume 61.2，目标≈74.8", _tx)
+    ck(abs(_tx - 68.0) < 0.6,
+       "136 宽台靠右（离边 6px）→ 退到 右内侧 resume 61.2 + pad 6.8，目标≈68",
+       _tx)
     ck(_kw.get("interrupt") is None,
        "回撤 interrupt=None（盒里有怪也不许打断，否则一步都退不回去）", _kw)
     ck(_kw.get("platform_bounds") == (0.0, 136.0), "回撤带平台边界", _kw)
+    ck(abs(float(_kw.get("tolerance")) - fsmR.retreat_tol) < 1e-6,
+       "回撤 tolerance 与解除条件的宽容同一个量（差 12px 判到位 → 必须一起放）", _kw)
+
+    # 回撤死锁修复（2026-12-12，16:19 那次 27 分钟一刀不出的根因）：
+    #   目标点原来正好压在 `resume` 上，`walk_to_x` 差 12px 就判到位 → 停在
+    #   `resume-12` → 解除条件仍要 `resume` → 守卫永不解除 → 每拍「回撤 0.02s
+    #   到位」却永远不进攻击态。修法：目标再加 `retreat_pad`，解除留 `retreat_tol`。
+    fsmQ, _bQ, dQ, _pQ = _mk_fsm(attack_mode="hold")
+    _qlogs: list = []
+    fsmQ.log = _qlogs.append
+    fsmQ.mode = "platform"
+    fsmQ.anchor = None
+    _nQ = SimpleNamespace(x_min=0.0, x_max=1187.0)
+    fsmQ.topo = SimpleNamespace(_by_id={11: _nQ})
+    fsmQ._atk_down = True
+    fsmQ._atk_t0 = time.perf_counter()
+    _qok = []
+    fsmQ.motion.walk_to_x = lambda tx, *a, **k: (_qok.append(float(tx)), True)[1]
+    ck(fsmQ._pos_blocked(_wg(6.0, pid=11)) is True,
+       "1187 宽台离边 6px < break 150 → 松手走位", fsmQ._pos_guard)
+    fsmQ._retreat_from_edge(_wg(6.0, pid=11), _nQ)
+    ck(abs(_qok[-1] - 232.0) < 0.6,
+       "宽台回撤目标 = 边 + resume 200 + pad 32 = 232（不再压线）", _qok)
+
+    # 窄台把 pad 夹住 → 目标落在**平台中心**；walk 差 12px 停下也必须解除守卫
+    fsmZ, _bZ, dZ, _pZ = _mk_fsm(attack_mode="hold")
+    _zlogs: list = []
+    fsmZ.log = _zlogs.append
+    fsmZ.mode = "platform"
+    fsmZ.anchor = None
+    _nZ = SimpleNamespace(x_min=0.0, x_max=91.0)
+    fsmZ.topo = SimpleNamespace(_by_id={12: _nZ})
+    fsmZ._atk_down = True
+    fsmZ._atk_t0 = time.perf_counter()
+    _zok = []
+    fsmZ.motion.walk_to_x = lambda tx, *a, **k: (_zok.append(float(tx)), True)[1]
+    ck(fsmZ._pos_blocked(_wg(6.0, pid=12), _nZ) is True,
+       "91 宽台离边 6px < break 27.3 → 松手走位", fsmZ._pos_guard)
+    fsmZ._retreat_from_edge(_wg(6.0, pid=12), _nZ)
+    ck(abs(_zok[-1] - 45.5) < 0.6,
+       "91 宽台 pad 被夹到 4.55 → 目标正好是平台中心 45.5", _zok)
+    ck(fsmZ._pos_blocked(_wg(33.5, pid=12), _nZ) is False,
+       "窄台走到 中心-12（walk 的判到位误差）→ 守卫必须解除，不能永远差 12px",
+       fsmZ._pos_guard)
+
+    # 极端窄台：pad 夹到 0 也要落在台内，不许算出负数往危险边缩
+    fsmY, _bY, dY, _pY = _mk_fsm(attack_mode="hold")
+    fsmY.log = lambda s: None
+    fsmY.mode = "platform"
+    fsmY.anchor = None
+    _nY = SimpleNamespace(x_min=0.0, x_max=8.0)
+    fsmY.topo = SimpleNamespace(_by_id={13: _nY})
+    fsmY._atk_down = True
+    fsmY._atk_t0 = time.perf_counter()
+    _yok = []
+    fsmY.motion.walk_to_x = lambda tx, *a, **k: (_yok.append(float(tx)), True)[1]
+    fsmY._retreat_from_edge(_wg(1.0, pid=13), _nY)
+    ck(0.0 < _yok[-1] < 8.0, "8 宽台 pad 被 max(0,…) 夹住 → 目标仍在台内", _yok)
+
+    # 同一拍判定与回撤必须用同一张台（各算一遍实测会打架：91 宽台判临边、
+    # 1187 宽台算目标）
+    fsmW, _bW, dW, _pW = _mk_fsm(attack_mode="hold")
+    fsmW.log = lambda s: None
+    fsmW.mode = "platform"
+    fsmW.anchor = None
+    _nW = SimpleNamespace(x_min=0.0, x_max=1187.0)
+    fsmW.topo = SimpleNamespace(_by_id={5: _nW, 12: _nZ})
+    fsmW._atk_down = True
+    fsmW._atk_t0 = time.perf_counter()
+    fsmW.motion.walk_to_x = lambda *a, **k: True
+    # px=45：按 91 宽台算 margin 45 ≥ break 27.3（不临边）；按 1187 宽台算 45 < 150
+    ck(fsmW._pos_blocked(_wg(45.0, pid=5), _nZ) is False,
+       "传入 91 宽台 → 按窄台判（margin 45 不临边）", fsmW._pos_guard)
+    ck(fsmW._pos_blocked(_wg(45.0, pid=12), _nW) is True,
+       "传入 1187 宽台 → 按宽台判（margin 45 < 150 临边）", fsmW._pos_guard)
+
+    # 回撤日志 1s 限流（卡死那 27 分钟 747 条全是这一句，把现场冲干净了）
+    fsmL, _bL, dL, _pL = _mk_fsm(attack_mode="hold")
+    _llogs: list = []
+    fsmL.log = _llogs.append
+    fsmL.mode = "platform"
+    fsmL.anchor = None
+    fsmL.topo = SimpleNamespace(_by_id={9: SimpleNamespace(x_min=0.0, x_max=136.0)})
+    fsmL._atk_down = True
+    fsmL._atk_t0 = time.perf_counter()
+    fsmL.motion.walk_to_x = lambda *a, **k: True
+    fsmL._retreat_from_edge(_wg(130.0, pid=9))
+    fsmL._retreat_from_edge(_wg(130.0, pid=9))
+    fsmL._retreat_from_edge(_wg(130.0, pid=9))
+    ck(sum(1 for s in _llogs if "回撤 → 目标" in s) == 1,
+       "连续 3 次回撤只留 1 条日志（1s 限流）", _llogs)
 
     # 掉层观测：只在「平台变了 + y 下沉 > 一格」时记一行，置空不算
     _flogs: list = []
