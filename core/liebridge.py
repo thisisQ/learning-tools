@@ -115,6 +115,20 @@ class ClientGeometry:
         return self._hwnd or 0
 
 
+def _ovr_call(fn, *args, **kwargs):
+    """走 `InputDriver` 的 override 通道；driver 没有该形参就退回普通调用。
+
+    测谎期间主控把 driver 挂上了 `override_active` 闸门（普通挂机键全拦），
+    桥接的控鼠 MM 和确认框 ESC 必须带 `override=True` 才发得出去。
+    第三方 / 旧桩 driver（`tools/lie/bridge_pico.py` 之类）没有这个参数，
+    退回普通调用 —— 那种情况下本来也没有闸门，行为不变。
+    """
+    try:
+        return fn(*args, override=True, **kwargs)
+    except TypeError:
+        return fn(*args, **kwargs)
+
+
 def game_is_foreground(geom: "ClientGeometry") -> bool:
     """前台窗口是不是我们盯的那个游戏窗口。
 
@@ -294,7 +308,12 @@ class ConfirmWatcher:
                                 print("[esc] DRY-RUN 命中，未实际按键", flush=True)
                             else:
                                 try:
-                                    self.driver.tap("esc", hold=0.05)
+                                    # override=True：确认框出现时主控可能还挂着
+                                    # 测谎闸门，不带标记这一按会被静默丢掉，
+                                    # 确认框关不掉、测谎流程卡死。
+                                    # 前台判定在上面的 `_game_is_foreground()`，
+                                    # 所以放行不会误按到别的窗口。
+                                    _ovr_call(self.driver.tap, "esc", hold=0.05)
                                     self.n_press += 1
                                     print("[esc] 已发 ESC 关确认框（第 %d 次）"
                                           % self.n_press, flush=True)
@@ -428,7 +447,9 @@ class Bridge:
         self._res[0] -= mx
         self._res[1] -= my
         try:
-            self.driver.move_by(mx, my)
+            # override=True：测谎接管期间主控挂的是 `override_active` 闸门，
+            # 不带这个标记会被当成「普通挂机键」拦掉，鼠标就拖不动了。
+            _ovr_call(self.driver.move_by, mx, my)
         except Exception as e:
             print("[bridge] move_by 失败: %r" % (e,), flush=True)
             return

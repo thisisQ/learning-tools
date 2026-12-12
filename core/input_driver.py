@@ -249,6 +249,15 @@ class InputDriver:
         # 暂停闸门（用户 2026-12-02：测试时别动我键盘）。置位后所有按键静默丢弃，
         # 只有 RELEASE 放行 —— 否则暂停那一刻按住的键会一直卡在按下状态。
         self.paused = False
+        # 第二层闸门（2026-12-12 用户拍板）：测谎接管。
+        # 置位后只放行 `override=True` 的通道（Bridge 控鼠 MM / ConfirmWatcher 的 ESC），
+        # 普通挂机键全拦。**不能复用 `paused` 做这件事**：那样桥接也会被拦死，
+        # 测谎程序拖不动鼠标、确认框关不掉（`ui/hud.py` 内嵌启动的 Bridge
+        # 与主控共用同一个 driver 实例）。
+        self.override_active = False
+        # 闸门拦下的计数：(命令字, 原因) → 次数。`set_override(False)` 时打一条
+        # `[闸]` 汇总 —— 这是判断「桥接到底有没有在用这条链路」的唯一直接证据。
+        self._blocked: dict = {}
         # 指针加速是否被我关掉了（退出要还原）。只有握手成功才关——板子都没连上
         # 的时候去动用户系统设置没有道理。
         self._accel_off = False
@@ -397,16 +406,33 @@ class InputDriver:
             self._accel_off = False
 
     # ---------------------------------------------------------------- 底层
-    def _write(self, line: str) -> bool:
+    def _note_block(self, line: str, why: str) -> None:
+        """记一次拦截。只做计数，不打日志（60Hz 的鼠标路径不能刷屏）。"""
+        k = (line.split(" ", 1)[0], why)
+        self._blocked[k] = self._blocked.get(k, 0) + 1
+
+    def _write(self, line: str, override: bool = False) -> bool:
         """真正落串口：**唯一**的写入口，锁在这一层。
 
         锁只包 write+flush（微秒级），不包随机延时，否则 60Hz 的控鼠线程会被
         键盘的拟人延时堵在后面。
+
+        闸门优先级（2026-12-12 用户拍板，顺序不能换）：
+          · RELEASE 永远放行 —— 暂停那一刻正按着的键必须能松开；
+          · `paused`（人工急停 / 失焦）**拦一切，连 override 也不放**：
+            真想急停时不能因为测谎接管还在就继续动鼠标；
+          · `override_active`（测谎接管）只放行 `override=True` 的通道，
+            普通挂机键一律拦。
         """
         if not self._ser or not self.verified:
             return False
-        if self.paused and not line.startswith("RELEASE"):
-            return False
+        if not line.startswith("RELEASE"):
+            if self.paused:
+                self._note_block(line, "急停")
+                return False
+            if self.override_active and not override:
+                self._note_block(line, "测谎")
+                return False
         with self._lock:
             try:
                 self._ser.write((line + "\n").encode("utf-8"))
@@ -417,53 +443,56 @@ class InputDriver:
                 return False
         return True
 
-    def _send(self, line: str) -> bool:
+    def _send(self, line: str, override: bool = False) -> bool:
         """键盘路径：写完后按 `random_delay_ms` 做拟人扰动。"""
-        if not self._write(line):
+        if not self._write(line, override=override):
             return False
         if self.random_delay_ms:
             # 拟人化：给每帧按键周期加一点高斯扰动，避免固定节奏
             time.sleep(random.uniform(0, self.random_delay_ms) / 1000.0)
         return True
 
-    def _send_raw(self, line: str) -> bool:
+    def _send_raw(self, line: str, override: bool = False) -> bool:
         """鼠标 / 伺服路径：写完立刻返回，不加拟人延时。
 
         60Hz 一拍 16.7ms，`random_delay_ms=8` 会白睡掉最多 48% 的控制周期。
         """
-        return self._write(line)
+        return self._write(line, override=override)
 
     # ---------------------------------------------------------------- 键盘
-    def key_down(self, key: str) -> None:
+    def key_down(self, key: str, override: bool = False) -> None:
         code = hid_of(key)
-        if self._send("KD %d" % code):
+        if self._send("KD %d" % code, override=override):
             self._held.add(code)
 
-    def key_up(self, key: str) -> None:
+    def key_up(self, key: str, override: bool = False) -> None:
         code = hid_of(key)
-        if self._send("KU %d" % code):
+        if self._send("KU %d" % code, override=override):
             self._held.discard(code)
 
-    def tap(self, key: str, hold: float = 0.05) -> None:
+    def tap(self, key: str, hold: float = 0.05, override: bool = False) -> None:
         """端侧原子 PRESS：按下和抬起在同一块板子上连着做，避免串口抖动拆成两次。"""
-        self._send("PRESS %d %d" % (hid_of(key), int(max(0.01, hold) * 1000)))
+        self._send("PRESS %d %d" % (hid_of(key), int(max(0.01, hold) * 1000)),
+                   override=override)
 
     # 兼容文档里的命名（05 §5 用 tap_key）
     tap_key = tap
 
-    def combo(self, keys: Iterable[str], gap: float = 0.02) -> None:
+    def combo(self, keys: Iterable[str], gap: float = 0.02,
+              override: bool = False) -> None:
         codes = [hid_of(k) for k in keys]
         for c in codes:
-            self._send("KD %d" % c)
+            self._send("KD %d" % c, override=override)
             if gap:
                 time.sleep(gap)
         time.sleep(0.02)
         for c in reversed(codes):
-            self._send("KU %d" % c)
+            self._send("KU %d" % c, override=override)
 
-    def macro(self, keys: Iterable[str], gap: float = 0.02, hold: float = 0.03) -> None:
+    def macro(self, keys: Iterable[str], gap: float = 0.02, hold: float = 0.03,
+              override: bool = False) -> None:
         parts = ["PRESS %d %d" % (hid_of(k), int(hold * 1000)) for k in keys]
-        self._send("MACRO " + ";".join(parts))
+        self._send("MACRO " + ";".join(parts), override=override)
 
     def release_all(self) -> None:
         """松开全部按键。**不关串口**，停止后还能立刻再启动。"""
@@ -474,10 +503,13 @@ class InputDriver:
         self._held.clear()
 
     def set_paused(self, paused: bool) -> None:
-        """暂停 / 恢复按键输出（F10 热键）。
+        """暂停 / 恢复按键输出（F10 热键 / 失焦）。
 
         进入暂停先 `release_all()`：那一刻可能正按着方向键，光拦后续 `_send`
         会让那个键永远停在按下状态，角色会一直往一个方向走。
+
+        这是**最强的一层**：置位后连 `override=True` 的桥接通道也拦
+        （人工急停优先，见 `_write` 的闸门顺序）。
         """
         paused = bool(paused)
         if paused == self.paused:
@@ -485,6 +517,31 @@ class InputDriver:
         self.paused = paused
         if paused:
             self.release_all()
+
+    def set_override(self, active: bool) -> None:
+        """测谎接管闸门（2026-12-12 用户拍板）。
+
+        进入：先松掉所有按键（那一刻可能正按着方向键），再挂上闸门 —— 之后
+        普通挂机键全拦，只放行 `override=True` 的 Bridge 控鼠 / 确认框 ESC。
+        退出：打一条 `[闸]` 汇总，把接管期间被拦下的量按命令字报出来。
+
+        为什么必须单独一层而不是复用 `set_paused`：`paused` 会连桥接一起拦死，
+        测谎程序拖不动鼠标、确认框关不掉；而测谎恰恰需要这两件事继续工作。
+        """
+        active = bool(active)
+        if active == self.override_active:
+            return
+        self.override_active = active
+        if active:
+            self.release_all()
+        elif self._blocked:
+            # 接管期间到底拦了多少、拦的什么 —— 「桥接有没有在用这条链路」
+            # 只能靠这个数确认（MM 为 0 = 外部程序根本不走桥，别怀疑闸门）。
+            parts = []
+            for (cmd, why), n in sorted(self._blocked.items()):
+                parts.append("%s/%s %d" % (cmd, why, n))
+            self.log("[闸] 测谎接管期间拦下：" + " ".join(parts))
+            self._blocked.clear()
 
     def stop_all(self) -> None:
         """急停：等价于 release_all，语义上给状态机用。"""
@@ -500,8 +557,11 @@ class InputDriver:
         """系统光标坐标。**不是**游戏内准星；岩石区可能读不到真实值。"""
         return cursor_pos()
 
-    def move_by(self, dx: int, dy: int) -> None:
+    def move_by(self, dx: int, dy: int, override: bool = False) -> None:
         """相对移动（固件 `MM`）。单包 ±127，超出自动拆步。
+
+        `override=True` 给测谎桥接用：`override_active` 期间普通挂机键全拦，
+        但外部程序拖动鼠标必须走得通（否则测谎小游戏做不动）。
 
         拆步之间留 2ms：Pico 每收一条就 `send_mouse()` 一次，背靠背连发会被
         USB 缓冲合并成一条报告，位移丢掉。单步（60Hz 伺服的常态）不打这个
@@ -523,11 +583,12 @@ class InputDriver:
         # 位移串到下一轮去（实测 move_to 交替成功/失败，dy=0 的轮次却走了 +139）。
         # 6ms 给足一条报文被读走 + send_mouse 落地的余量，实测精确。
         for i, (sx, sy) in enumerate(steps):
-            self._send_raw("MM %d %d" % (sx, sy))
+            self._send_raw("MM %d %d" % (sx, sy), override=override)
             if i + 1 < len(steps):
                 time.sleep(0.006)
 
-    def move_to(self, x: int, y: int, max_iter: int = 24, tol: int = 2) -> None:
+    def move_to(self, x: int, y: int, max_iter: int = 24, tol: int = 2,
+                override: bool = False) -> None:
         """闭环绝对定位：读真实光标 → 算差值 → 相对移动 → 再读。
 
         **每轮只发一条报文（≤127）**，不依赖 `move_by` 的拆步：拆步报文在 CDC
@@ -542,7 +603,7 @@ class InputDriver:
                 return
             dx = max(-127, min(127, dx))
             dy = max(-127, min(127, dy))
-            self.move_by(dx, dy)
+            self.move_by(dx, dy, override=override)
             # 盯到光标真的动为止。**每轮只发了一条**，所以「变了」就等于这条
             # 报文生效了，不会像多条拆步那样提前 break。固定 sleep 不行：一条
             # 报文从串口到光标更新要 10~20ms（串口 0.7ms + 固件 2ms 轮询 +

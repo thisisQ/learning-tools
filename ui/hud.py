@@ -3145,7 +3145,10 @@ class HudWindow(QMainWindow):
             return
         self._lie_hold = True
         self._lie_deadline = now + LIE_HOLD_MAX
-        self.eng.set_paused(True)
+        # 走 set_lie_override（不是 set_paused）：driver 上挂 `override_active` 闸门，
+        # 普通挂机键全拦，但桥接的控鼠 MM / 确认框 ESC 带 override=True 照常放行。
+        # 用 set_paused 会把桥接一起拦死 —— 测谎程序拖不动鼠标、确认框关不掉。
+        self.eng.set_lie_override(True)
         self.title.setText("测谎中 · 已暂停打怪")
         self.on_log("[测谎] 看到提示图（%.3f）：已暂停按键，等测谎结束" % sc)
 
@@ -3167,7 +3170,9 @@ class HudWindow(QMainWindow):
         # 测谎结束时焦点早就在游戏上了（确认框分支还专门判过前台），
         # 别让失焦标记卡着，否则下一次真失焦时「是否已暂停」判断会错。
         self._focus_paused = False
-        self.eng.set_paused(False)
+        # 与 _poll_lie 的进入路径配对：摘 override 闸门 + 恢复视觉 + 清瞬态。
+        # 若用户在这期间按过 F10，状态机保持冻结（急停优先于接管恢复）。
+        self.eng.set_lie_override(False)
         self.title.setText("战斗中（恢复中…）")
         self.on_log("[测谎] 结束（%s）：恢复打怪" % why)
 

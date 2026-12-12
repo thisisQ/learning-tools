@@ -265,6 +265,15 @@ class VisionEngine:
                                          "wpos": None, "fps": 0.0,
                                          "hp": None, "mp": None}
         self.stop_ev = threading.Event()
+        # 测谎接管挂起（2026-12-12 用户拍板）：置位后只保留 5Hz 抓帧更新
+        # `self.frame`，跳过 detect / YOLO / tracker —— 单机下这三样才是跟测谎
+        # 抢 CPU/GPU 的大头（YOLO 8ms/帧 ≈ 24% 单核 + 显存）。
+        # **不能完全停抓帧**：`ui/hud.py:_poll_lie()` 复用的就是 `self.frame`，
+        # 停掉就永远看不见测谎确认框，只能等 LIE_HOLD_MAX 兜底干等。
+        self.suspend_ev = threading.Event()
+        self._suspend_dt = 0.2            # 挂起期间的抓帧间隔（5Hz）
+        self._suspend_t = 0.0             # 上次挂起抓帧的时刻
+        self._suspend_log_t = 0.0         # 「已挂起」日志限流
         self.active: Dict[str, object] = {"ids": None}
         # 本图会刷的怪种（来自地图数据 life，只读 id）。None = 地图还没认出/数据没有。
         # 扫描范围恒等于它，不再做二次收缩：本图通常只有几只到十几只，
@@ -650,6 +659,21 @@ class VisionEngine:
 
         while not self.stop_ev.is_set():
             _limit()
+            if self.suspend_ev.is_set():
+                # 测谎接管：只抓帧、不识别。抓帧是给 HUD 判确认框/提示图用的，
+                # 必须继续（否则测谎结束检测不到）；识别/推理/追踪全跳。
+                now_s = time.perf_counter()
+                if now_s - self._suspend_t >= self._suspend_dt:
+                    self._suspend_t = now_s
+                    f = self.cap.grab()
+                    if f is not None:
+                        self.frame = f
+                    if now_s - self._suspend_log_t >= 10.0:
+                        self._suspend_log_t = now_s
+                        self.log("[视] 测谎接管中：只留 5Hz 抓帧，识别/推理已挂起")
+                else:
+                    time.sleep(0.02)
+                continue
             frame = self.cap.grab()
             if frame is None:
                 time.sleep(0.05)
@@ -943,6 +967,9 @@ class CombatEngine:
         self.stops = None
         # 暂停：tick() 直接不推进，状态机时间冻结，视觉线程照跑（还能看画面/对坐标）
         self.paused = False
+        # 测谎接管标记（2026-12-12）：True = driver 挂的是 override 闸门（不是 paused），
+        # 普通挂机键全拦、桥接的 MM/ESC 放行。与 `paused` 是两套，别混。
+        self._lie_ovr = False
 
     # ------------------------------------------------------------------ 构建
     def _make_driver(self):
@@ -1111,16 +1138,9 @@ class CombatEngine:
                         len(v.topo.pg.ladders)))
         self.fsm.tick()
 
-    def set_paused(self, paused: bool) -> bool:
-        """暂停 / 恢复动作输出。返回生效后的状态。
-
-        两层一起切：`self.paused` 冻结状态机，driver 的闸门兜住所有按键出口
-        （含 tick 之外的路径，例如以后加的测试按钮）。
-        """
+    def _freeze(self, paused: bool) -> None:
+        """只冻结状态机（含长按状态），不碰 driver 的任何闸门。"""
         self.paused = bool(paused)
-        d = self.driver
-        if d is not None and hasattr(d, "set_paused"):
-            d.set_paused(self.paused)
         # 状态机也要知道（2026-12-12）：长按模式下 driver 的 `release_all()` 会把攻击键
         # 松掉，而 FSM 的 `_atk_down` 还停在 True —— 恢复后它会认为「还按着」→ 一条 `KD`
         # 都不补 → 人站着不动，日志却全是正常起手。这条静默失效只有 hold 才有。
@@ -1130,7 +1150,86 @@ class CombatEngine:
                 f.on_pause(self.paused)
             except Exception as e:
                 self.log("[战] 通知状态机暂停失败：%s" % e)
+
+    def set_paused(self, paused: bool) -> bool:
+        """暂停 / 恢复动作输出（F10 人工急停 / 失焦）。返回生效后的状态。
+
+        两层一起切：`self.paused` 冻结状态机，driver 的闸门兜住所有按键出口
+        （含 tick 之外的路径，例如以后加的测试按钮）。
+
+        **这是最强的一层**：driver 的 `paused` 连测谎桥接的 override 通道一起拦
+        （人工急停优先，见 `InputDriver._write`）。
+        """
+        # 测谎接管还没结束时，解除急停不许把状态机放开（接管期间 tick 一跑，
+        # 会在原地判怪/走位，恢复后位置全乱）。driver 的急停照常解除。
+        self._freeze(bool(paused) or bool(self._lie_ovr))
+        d = self.driver
+        if d is not None and hasattr(d, "set_paused"):
+            d.set_paused(bool(paused))
         return self.paused
+
+    def set_lie_override(self, active: bool) -> bool:
+        """测谎接管：暂停挂机 + 让出算力 + 只放开桥接通道（2026-12-12 用户拍板）。
+
+        与 `set_paused` 的分工（必须分清，否则闸门互相覆盖）：
+          · `set_paused` 动 driver 的 `paused` —— 拦一切，含桥接。急停 / 失焦用它。
+          · 这里动 driver 的 `override_active` —— 只拦普通挂机键，
+            Bridge 的控鼠 MM 与确认框 ESC 带 `override=True` 照走。
+        **不能复用 `set_paused` 去设 driver**：`paused` 优先于 override，
+        两条一起设等于把测谎的鼠标和 ESC 一起拦死。
+
+        进入：先挂 override（顺带 `release_all()` 松键）→ 再挂起视觉 → 冻状态机。
+        退出：清瞬态 → 放开视觉 → 摘 override → 按「是否还在人工急停」决定
+        状态机冻不冻（急停优先于接管恢复）。
+        """
+        act = bool(active)
+        if act == bool(getattr(self, "_lie_ovr", False)):
+            return self.paused
+        self._lie_ovr = act
+        d, v = self.driver, self.vision
+        if act:
+            if d is not None and hasattr(d, "set_override"):
+                d.set_override(True)
+            if v is not None:
+                v.suspend_ev.set()
+            self._freeze(True)
+        else:
+            self._clear_lie_transient()
+            if v is not None:
+                v.suspend_ev.clear()
+            if d is not None and hasattr(d, "set_override"):
+                d.set_override(False)
+            # 测谎期间用户按了 F10 就保持冻结：急停的意图不该被「测谎结束」解掉。
+            self._freeze(bool(getattr(d, "paused", False)))
+        return self.paused
+
+    def _clear_lie_transient(self) -> None:
+        """测谎结束后清一次瞬态：测谎那一分钟画面/坐标跟挂机完全无关。
+
+        · tracker：轨迹和锁定目标全清（怪早就换了一批，留着会让第一拍去追幽灵）；
+        · worldcoord.motion：速度估计清零（测谎的拖动/瞬移会被当成「人在高速移动」，
+          不清的话恢复后头几拍会带着假速度预测，走位过冲）。
+
+        不动 `wc.reset()`：那会连 canvas 可信度与 bias 结论一起清（重进图才该做的事），
+        恢复后要多花一轮重新验证，不值得。
+        """
+        v = self.vision
+        if v is None:
+            return
+        try:
+            tr = getattr(v, "tracker", None)
+            if tr is not None:
+                tr.tracks.clear()
+                tr._locked_id = None
+                tr._locked_until = 0.0
+        except Exception as e:
+            self.log("[测谎] 清轨迹失败：%s" % e)
+        try:
+            wc = getattr(v, "wc", None)
+            if wc is not None and getattr(wc, "motion", None) is not None:
+                wc.motion.reset()
+        except Exception as e:
+            self.log("[测谎] 清速度估计失败：%s" % e)
 
     def replan(self, stops: Optional[list] = None, mode: Optional[str] = None,
                anchor: Optional[dict] = None) -> bool:

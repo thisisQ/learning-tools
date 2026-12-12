@@ -2797,6 +2797,9 @@ def _test_pause_gate(ck) -> None:
     # 段（巡逻/换层/下绳）都跑不到 —— 2026-12-10 补齐。
     d._lock = threading.Lock()
     d.random_delay_ms = 0
+    # `__new__` 同样绕过 2026-12-12 加的第二层闸门字段（测谎接管）。
+    d.override_active = False
+    d._blocked = {}
     d._ser = SimpleNamespace(write=lambda b: sent.append(b), flush=lambda: None)
     d.log = lambda m: None
 
@@ -2816,6 +2819,28 @@ def _test_pause_gate(ck) -> None:
     d.set_paused(True)
     ck(d._held == set() and any(b"RELEASE" in x for x in sent),
        "进入暂停先松键，不留按下状态", (d._held, sent))
+
+    # 第二层闸门（2026-12-12 用户拍板）：测谎接管只拦普通键，桥接通道放行。
+    # 这一层的存在理由是 `ui/hud.py` 内嵌启动的 Bridge 与主控共用同一个 driver ——
+    # 拿 `paused` 当接管开关会把 Bridge 的控鼠 MM 和确认框 ESC 一起拦死。
+    sent.clear()
+    d.paused = False
+    d.set_override(True)
+    ck(any(b"RELEASE" in x for x in sent), "进入测谎接管也先松键", sent)
+    sent.clear()
+    d._send("KD 4")
+    d._send_raw("MM 5 0")
+    ck(sent == [], "测谎接管期间普通键与普通 MM 全拦", sent)
+    d._send_raw("MM 5 0", override=True)
+    d._send("PRESS 41 50", override=True)
+    ck(len(sent) == 2, "测谎接管期间 override 通道放行（桥接控鼠/ESC）", sent)
+    sent.clear()
+    d.paused = True
+    d._send_raw("MM 5 0", override=True)
+    ck(sent == [], "急停优先于接管：paused 期间 override 也一样拦", sent)
+    d.paused = False
+    d.set_override(False)
+    sent.clear()
 
     # 走位是阻塞的：光靠 tick 早退，按了暂停它还会等一个永远到不了的坐标，
     # 最长空转到 walk timeout 才松手（用户看到「说暂停了还在走」）。所以暂停
