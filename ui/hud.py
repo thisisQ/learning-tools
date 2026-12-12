@@ -1270,8 +1270,11 @@ class TemplatePanel(QWidget):
 
 
 # ---------------------------------------------------------------------- 自动动作
-# 主页「自动动作」区。**目前只做界面，不接任何逻辑**：勾选、改数值、换键都不会发按键，
-# 也不写配置。等逻辑层（回血/回蓝/BUFF/连发）做出来再把这些控件接上去。
+# 主页「自动动作」区。**回血/回蓝已接入逻辑层**（2026-12-12，见 core/hpbar.py 与
+# CombatFSM._maybe_potion）：勾选、阈值、按键落进 config 的 action 段后，战斗线程每拍
+# 按底部血条读数决定要不要喝。四个「连发」仍然只有界面、不接逻辑。
+# 注意改动即时生效：_maybe_potion 每拍现读 `cfg["action"]`，这个面板直接改内存里那份
+# `self.cfg`，所以拉阈值/换键不用重启 HUD（改本文件才要重启）。
 _KEY_LABEL = {
     "ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "ralt": "RAlt", "space": "Space",
     "enter": "Enter", "esc": "Esc", "tab": "Tab", "backspace": "Backspace",
@@ -1474,7 +1477,7 @@ def make_skill_combo(cfg: Optional[dict] = None) -> QComboBox:
 
 
 class AutoActionPanel(QWidget):
-    """05 §2 之外的补给/连发动作：界面先做，逻辑未接。"""
+    """05 §2 之外的补给/连发动作：回血/回蓝已接逻辑，连发未接。"""
 
     skill_changed = Signal(str)      # 选中的技能ID（空 = 未选）
 
@@ -1489,7 +1492,7 @@ class AutoActionPanel(QWidget):
         t = QLabel("自动动作")
         t.setStyleSheet("color:#9a9a9a;font-size:11px;")
         head.addWidget(t)
-        hint = QLabel("界面已就绪 · 逻辑未接")
+        hint = QLabel("回血回蓝已接入 · 连发未接")
         hint.setStyleSheet("color:#6f6f6f;font-size:10px;")
         head.addWidget(hint)
         head.addStretch(1)
@@ -2094,7 +2097,7 @@ class HudWindow(QMainWindow):
         grid.setRowStretch(per_col, 1)
         hstate.addLayout(grid, 1)
 
-        # 右：自动动作（回血 / 回蓝 / 4 个连发）—— 目前只有界面，不接逻辑
+        # 右：自动动作（回血 / 回蓝 已接逻辑；4 个连发仍只有界面）
         self.auto = AutoActionPanel()
         # 灌回配置必须在连信号**之前**：构造期 self.log 还没建出来，
         # setCurrentIndex 会立刻回调 _on_skill_changed → AttributeError。

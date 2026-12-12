@@ -243,6 +243,12 @@ class WorldState:
     # 折算成黄点口径，否则 climb_ladder 的下绳/翻越验收恒差一个 bias
     # （遗迹之墓4 实测 51，见 2026-12-10 的下绳假失败）。
     bias: float = 0.0
+    # 底部状态栏的填充比例 0~1（2026-12-12 新增，自动回血用）。
+    # **None = 这一拍读不到**（ROI 失配 / 加载黑屏 / 角色死亡 / 受击闪白），
+    # 与 0.0 完全不同：0.0 会让「血空了」成立就去喝药，None 必须不动作。
+    # 来源是 `core.hpbar.BarReader`（已做 5 帧中位数滤波，扛得住低血闪烁）。
+    hp_pct: Optional[float] = None
+    mp_pct: Optional[float] = None
 
     # ---- 便捷判定
     def fresh_target(self):
@@ -1083,6 +1089,17 @@ class CombatFSM:
         self.retreat_pad = 32.0
         self.retreat_tol = 12.0
         self._floor_last = None         # 掉层观测：(platform_id, y) 上一拍
+        # ---- 自动回血/回蓝（2026-12-12 新增，见 `_maybe_potion`）
+        # 参数不放进 config 的 `action` 段：那一段由 HUD 整段 read-modify-write 落盘，
+        # 写进去的字段下次点一下界面就被抹掉了。代码常量更可靠。
+        self.potion_cd = 0.8            # 两次喝药的最小间隔（秒）
+        self.potion_max_fail = 8        # 连喝这么多次血还不涨 → 判「没药了」停手
+        self.potion_none_limit = 60     # 连续这么多拍读不到血条 → 判 ROI 失配停手
+        self._pot_ts = {}               # name → 上次喝的时刻
+        self._pot_last = {}             # name → 上次喝时的血量（判「这口有没有效」）
+        self._pot_fail = {}             # name → 连喝未生效次数
+        self._pot_none = {}             # name → 连续「读不到」拍数
+        self._pot_stop = {}             # name → True = 已停手（不再尝试）
         self._atk_down = False          # hold：攻击键是否正按着（软件侧相信的事实）
         self._atk_dir = ""              # hold：按住时的朝向
         self._atk_kd_t = 0.0            # hold：上次发 KD 的时刻（续命计时）
@@ -1342,6 +1359,10 @@ class CombatFSM:
         self._watch_floor(ws)
         if self.state is BotState.IDLE:
             return self.state
+        # 自动补给在**状态机之前**判（2026-12-12）：回血跟当前在打/在走/在脱困无关，
+        # 挂进某个状态分支里就会出现「PATROLLING 时不喝」这种坑。IDLE 是「未接管」，
+        # 那时不出手，用户自己玩的时候不该被脚本抢按键。
+        self._maybe_potion(ws, ws.now or time.perf_counter())
         if self.state is BotState.PATROLLING:
             if self.mode == "hold":
                 self._t_hold(ws)
@@ -1358,6 +1379,112 @@ class CombatFSM:
         elif self.state is BotState.LOOTING:
             self.enter(BotState.PATROLLING)
         return self.state
+
+    # ---------------------------------------------------------------- 自动补给
+    @staticmethod
+    def _is_modifier(key: str) -> bool:
+        """0xE0~0xE7 是 HID 修饰键，端侧对它们走 modifier 位图。
+
+        `tap()` 发的是端侧原子 `PRESS`，它**不会**碰 `_held`（所以按着攻击键时插一个
+        普通键是安全的）；但修饰键不同——走位图覆盖，会把正按着的攻击键一起冲掉。
+        喝药键被设成这类键就不接，宁可不回血也不乱松攻击键。
+        """
+        try:
+            from core.input_driver import hid_of
+            return 0xE0 <= int(hid_of(key)) <= 0xE7
+        except Exception:
+            return False
+
+    def _maybe_potion(self, ws: WorldState, now: float) -> None:
+        """自动回血 / 回蓝（2026-12-12 用户拍板新增，**文档外补丁**）。
+
+        03 §4.1 只要求把底部血条在掩码里置零（防图标被当怪），从没规定「读血条」；
+        05 也没有补给章。所以这块是从零加的能力，边界逐条经用户确认：
+
+          · **只用条形填充比例，不做数字 OCR**：条上方「1116/1510」看着准，但字体/
+            描边/缩放一变就废；164px 的槽上 1px = 0.6%，对「几十个百分点」的阈值
+            完全够用。见 `core/hpbar.py` 顶部的实测标定。
+          · **`None` 绝不喝**：死亡 / 换图 / 加载黑屏 / 受击闪白都会读不到，当成 0%
+            会把整背包药喝光。读数已过 `BarReader` 的 5 帧中位数，单帧污染进不来。
+          · **有效性的判据是「喝完之后涨了没有」**，不是「有没有超过阈值」：
+            被怪连续压血时，药确实在生效但永远超不过阈值，按「超阈值才算有效」
+            会把这种情况误判成「没药了」而提前停手。
+          · **一拍最多喝一种**（HP 优先）：`tap` 默认 hold 50ms，两种连着喝会把这一拍
+            拖长一倍，战斗状态机本来就按 25ms 节拍跑。
+          · 三条停手条件（用户拍板：「停手 + 打一条日志」而不是继续硬按）。
+        """
+        if not isinstance(self._cfg, dict):
+            return
+        a = self._cfg.get("action")
+        if not isinstance(a, dict) or not a:
+            return
+        if getattr(self.driver, "paused", False):
+            return
+        for name, pct in (("hp", ws.hp_pct), ("mp", ws.mp_pct)):
+            c = a.get(name)
+            if not isinstance(c, dict) or not c.get("on"):
+                continue
+            key = str(c.get("key") or "").strip()
+            if not key:
+                continue
+            if self._pot_stop.get(name):
+                continue
+            try:
+                th = float(c.get("value", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if th > 1.0:
+                th = th / 100.0
+            if th <= 0.0:
+                continue
+
+            label = "回血" if name == "hp" else "回蓝"
+            if pct is None:
+                n = self._pot_none.get(name, 0) + 1
+                self._pot_none[name] = n
+                if n >= self.potion_none_limit:
+                    self._pot_stop[name] = True
+                    self.log("[药] %s(%s) 连续 %d 拍读不到血条 → 停手"
+                             "（ROI 可能失配，标定值见 core/hpbar.py）"
+                             % (label, name.upper(), n))
+                continue
+            self._pot_none[name] = 0
+            if pct >= th:
+                self._pot_fail[name] = 0        # 血回来了 → 失败计数复位
+                continue
+            if now - self._pot_ts.get(name, 0.0) < self.potion_cd:
+                continue
+
+            last = self._pot_last.get(name)
+            if last is not None and pct > last + 0.02:
+                self._pot_fail[name] = 0        # 上次那口确实回了 2% 以上 → 有效
+                last = None
+            fail = self._pot_fail.get(name, 0)
+            if fail >= self.potion_max_fail:
+                self._pot_stop[name] = True
+                self.log("[药] %s(%s) 连喝 %d 次不涨（现 %.0f%%，阈值 %.0f%%）→ 停手"
+                         "（背包没药 / 键设错了？）"
+                         % (label, name.upper(), fail, pct * 100.0, th * 100.0))
+                continue
+            if self._is_modifier(key):
+                # `_pot_stop` 设了就再也不会进这个分支，日志天然只打一次，
+                # 不需要额外的 `_pot_warned` 去重（少一个状态就少一处对不齐）。
+                self._pot_stop[name] = True
+                self.log("[药] %s 键 %r 是修饰键（Shift/Ctrl/Alt 一类），"
+                         "端侧 PRESS 会覆盖 modifier 位图、把按着的攻击键冲掉 → 不接"
+                         % (label, key))
+                continue
+
+            self._pot_fail[name] = fail + 1
+            self._pot_ts[name] = now
+            self._pot_last[name] = pct
+            self.log("[药] %s %.0f%% < %.0f%% → 按 %s（本轮第 %d 次）"
+                     % (label, pct * 100.0, th * 100.0, key, fail + 1))
+            try:
+                self.driver.tap(key)
+            except Exception as e:
+                self.log("[药] %s 按键失败: %s" % (label, e))
+            return                              # 一拍最多喝一种，HP 已优先
 
     def _watch_floor(self, ws: WorldState) -> None:
         """掉层观测（2026-12-12）：用户亲眼看到人被顶下平台，但日志里一点痕迹都没有。

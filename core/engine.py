@@ -38,6 +38,9 @@ from typing import Dict, Optional, Tuple
 
 from .combat import CombatFSM, WorldState, to_rect
 from .config import get as _cfg_get
+# 底部状态栏血/蓝条读数（2026-12-12）：纯函数 + 中位数滤波，无外部依赖。
+# 这一层只负责「每帧算一次写进快照」，要不要喝、喝多少由 combat._maybe_potion 决定。
+from .hpbar import BarReader
 from .matcher import _iou
 from .motion import MotionController
 
@@ -252,10 +255,15 @@ class VisionEngine:
         self.wc = None
         self.pg = None
         self.topo = None
+        # 底部血/蓝条读数（2026-12-12）。不依赖任何其它组件，构造即可用；
+        # `_bar` 是最近一帧的结果，`cache` 里的 hp/mp 供 GUI/诊断读。
+        self.bar = BarReader()
+        self._bar: Dict[str, Optional[float]] = {"hp": None, "mp": None}
 
         # 快照与状态
         self.cache: Dict[str, object] = {"ws": None, "pos": None, "res": None,
-                                         "wpos": None, "fps": 0.0}
+                                         "wpos": None, "fps": 0.0,
+                                         "hp": None, "mp": None}
         self.stop_ev = threading.Event()
         self.active: Dict[str, object] = {"ids": None}
         # 本图会刷的怪种（来自地图数据 life，只读 id）。None = 地图还没认出/数据没有。
@@ -647,6 +655,10 @@ class VisionEngine:
                 time.sleep(0.05)
                 continue
             t = time.perf_counter()
+            # 血/蓝条读数（2026-12-12）：ROI 164×16，一次约 0.05ms，每帧都算。
+            # 放在 `detect` **之前**：人物识别抛异常 continue 时，血条也不能跟着断供
+            # —— 人物丢失的几秒正好是最该回血的时候。
+            self._bar = self.bar.read(frame)
             try:
                 res = self.mv.detect(frame, now=t)
             except Exception as e:
@@ -890,7 +902,12 @@ class VisionEngine:
                 # 回身盒一起进 WorldState：战斗线程的 `in_box_now()` 要用它算
                 # 「转身就能打到」，否则身后那只会被当成出框（2026-12-11）。
                 attack_rect=to_rect(res.attack_box),
-                rear_rect=to_rect(res.rear_attack_box), target=tgt)
+                rear_rect=to_rect(res.rear_attack_box), target=tgt,
+                # 血/蓝条（2026-12-12）：None = 这一拍读不到（加载黑屏/死亡/闪白）。
+                # 战斗层的 `_maybe_potion` 只在非 None 时才可能出手。
+                hp_pct=self._bar.get("hp"), mp_pct=self._bar.get("mp"))
+            self.cache["hp"] = self._bar.get("hp")
+            self.cache["mp"] = self._bar.get("mp")
             self.frame = frame
 
             cnt += 1
