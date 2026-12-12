@@ -1282,9 +1282,12 @@ _KEY_LABEL = {
     "backslash": "\\", "semicolon": ";", "quote": "'", "comma": ",",
     "period": ".", "slash": "/", "grave": "`",
 }
-# 游戏内**已绑定功能**的键（用户 2026-12-12 换客户端后重拍的按键设置截图，
-# 玫红键帽那 33 个），按键盘物理顺序排。没绑功能的键（6~0、T、U、D、F、J、V、
-# N、方向键、左右 Shift/Ctrl…）按下去游戏没反应，列出来只会让人选错，所以下拉只给这些。
+# 游戏内按键设置里**能按出反应**的键，按键盘物理顺序排。
+# 2026-12-12 用户先后两次要求「菜单要全」「这几个键都没有」：
+#   · 第一批 33 个玫红键帽（绑了功能，键帽下有中文名）；
+#   · 第二批是他截图里的六个编辑键（Ins Hm Pup / Del End Pdn）—— 白色键帽 + 红字，
+#     设置界面**没标功能名**，但用户明确要求进候选，所以照加（fn 留空 → tooltip 不编造）。
+# 仍不列的：6~0、T U D F J V N、方向键（也没标功能，但用户没提，列了纯属噪音）。
 # (HID 键名, 截图上的功能名)。功能名超 3 字会被下拉框裁掉，完整名字看 tooltip。
 _GAME_KEYS = (
     ("esc", "目录"),
@@ -1299,6 +1302,10 @@ _GAME_KEYS = (
     ("l", "讯息"), ("semicolon", "勋章"), ("quote", "对话框"),
     ("z", "拣取"), ("x", "坐下"), ("c", "聊天"), ("b", "怪物手册"), ("m", "小地图"),
     ("shift", "道具"), ("alt", "跳跃（左）"), ("ralt", "跳跃（右）"),
+    # 编辑键区（2026-12-12 用户第二次要求）：设置界面只印键名、没有中文功能名，
+    # 所以 fn 留空，tooltip 直接说「未标功能」，不替用户编一个。
+    ("insert", ""), ("home", ""), ("pageup", ""),
+    ("delete", ""), ("end", ""), ("pagedown", ""),
 )
 
 
@@ -1387,7 +1394,7 @@ def patch_config(section: str, value, log=None) -> dict:
 
 
 def make_key_combo(default: str = "") -> QComboBox:
-    """可输入 + 下拉的按键框。下拉候选 = `_GAME_KEYS`（游戏里绑了功能的键，只显示键名）；
+    """可输入 + 下拉的按键框。下拉候选 = `_GAME_KEYS`（游戏按键设置里列出的键，只显示键名）；
     仍允许手打输入其它键 —— 只要在 `core.input_driver.HID` 里，Pico 就发得出去。"""
     from core.input_driver import HID
     cb = QComboBox()
@@ -1397,17 +1404,24 @@ def make_key_combo(default: str = "") -> QComboBox:
     # 死宽 80：最长的一个键名是「Shift」(60px)，文字区 57 —— 只差 3px，看不出来；
     # 不能只给上限 —— sizeHint 跟着当前选中项变，框宽会自己抖
     cb.setFixedWidth(80)
-    # 弹出一屏放 20 项（Qt 默认只弹 10 项）。候选 35 项里「A＝攻击」排第 19 位，
-    # 默认 10 项时它被折在下面，点开根本看不见 —— 2026-12-12 用户说「A 没加进去」
-    # 就是这个：候选里有，但藏在下拉的第二屏。
-    cb.setMaxVisibleItems(20)
+    # 弹出高度 = 候选总数（Qt 默认只弹 10 项）。踩过两次坑：
+    #   · 2026-12-12 第一次：「A＝攻击」排第 20 位，默认 10 项时折在下面，用户点开
+    #     看不见就说「A 没加进去」——那是候选里有、藏起来了；
+    #   · 同一天第二次：六个编辑键排在 36~41 位，maxVisible=20 时又在第二屏，
+    #     用户再报一次「这几个键都没有」。
+    # 所以不再猜一个「够用」的数字，直接全展开；真超出屏幕高度时 Qt 会自己截断
+    # 并给滚动条 —— 滚动条本身就是「还有内容」的提示，不会再被误判成没加。
+    cb.setMaxVisibleItems(len(_GAME_KEYS))
     for k, fn in _GAME_KEYS:
         if k not in HID:                        # 截图里有、Pico 发不出去的键直接跳过
             continue
         cb.addItem(_key_label(k), k)            # 只写键名，功能名不放列表里
-        cb.setItemData(cb.count() - 1, "游戏内：%s" % fn, Qt.ToolTipRole)
-    cb.setToolTip("候选＝游戏内已绑定功能的键（Esc ` 1~5 Tab QWERTYIOP[]\\ ASGHKL;' ZXCBM "
-                  "Shift Alt RAlt），也可以直接打字输入其它键")
+        cb.setItemData(cb.count() - 1,
+                       ("游戏内：%s" % fn) if fn else "编辑键区（设置界面未标功能）",
+                       Qt.ToolTipRole)
+    cb.setToolTip("候选＝游戏按键设置里列出的键（Esc ` 1~5 Tab QWERTYIOP[]\\ ASGHKL;' "
+                  "ZXCBM Shift Alt RAlt Insert Home PageUp Delete End PageDown），"
+                  "也可以直接打字输入其它键")
     # 预选和 config 载入走同一份实现（见 apply_key）：默认值不在列表里也能显示，
     # 没给默认就留「选键」占位，不预选第一项免得看着像已配好。
     apply_key(cb, default)
