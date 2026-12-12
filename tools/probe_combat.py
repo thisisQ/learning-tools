@@ -1284,14 +1284,32 @@ def _test_states(ck: Check) -> None:
     fsmK.tick()
     ck(dK.seq() == [("down", "ctrl")], "距上次 KD ≥0.45s → 补一枪续命", dK.seq())
 
-    # 换向：先松 → 再转 → 再按住（按着攻击键发方向键会被客户端吞掉）
+    # 换向：先松 → **等这一刀播完** → 再转 → 再按住（2026-12-12 用户拍板）
+    #
+    # `KU` 不打断客户端正在播的挥刀（实测 0.63~0.75s），同拍发出去的方向键必被吞
+    # → 原来每次换向都白吃一次「转身被吞」。现在松键后把 `attack_cd_until` 压到
+    # 「这一刀播完 + turn_wait」，下一拍由 `_t_attack` 开头的冷却门挡住，到期才从
+    # 起手分支发 face。所以这里断言的是「当拍只有 KU」，不是「KU+tap+KD」。
     boxK["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120,
                             relative_direction="right"), facing=1)
     dK.clear()
+    _t_before = time.perf_counter()
     fsmK.tick()
-    ck(dK.seq()[:3] == [("up", "ctrl"), ("tap", "right"), ("down", "ctrl")],
-       "换向：先松攻击键 → 转身 → 再按住（绝不按着键转身）", dK.seq())
+    ck(dK.seq() == [("up", "ctrl")],
+       "换向：只松攻击键、当拍不发方向键（等这一刀播完）", dK.seq())
     ck(fsmK._atk_breaks == 1, "换向断按计数 +1", fsmK._atk_breaks)
+    ck(fsmK._atk_down is False
+       and fsmK.attack_cd_until > _t_before + fsmK.turn_wait,
+       "换向：冷却压到「这一刀播完 + turn_wait」",
+       round(fsmK.attack_cd_until - _t_before, 3))
+    dK.clear()
+    fsmK.tick()
+    ck(dK.seq() == [], "换向冷却期内零按键（不发方向键去撞硬直）", dK.seq())
+    fsmK.attack_cd_until = 0.0          # 模拟「这一刀播完」
+    dK.clear()
+    fsmK.tick()
+    ck(dK.seq() == [("tap", "right"), ("down", "ctrl")],
+       "换向冷却到期 → 转身 + 按住（方向键不再撞硬直）", dK.seq())
 
     # 起手保护窗：刚起手 0.12s 内连续出盒也不退（这一刀还没打完，锚点抖是常态）
     fsmK._atk_t0 = time.perf_counter()
@@ -1384,6 +1402,7 @@ def _test_states(ck: Check) -> None:
     #    「朝左打怪」每进一次 ATTACKING 白断两次按。这一点不许改。
     #    但「没有视觉证据」≠「方向对」：怪在这一组盒子里落在**前盒**（anchor
     #    820 在 FRONT 700~960 内）→ 几何也证明打得到 → 不纠偏。
+    fsmT.attack_cd_until = 0.0          # ① 松键后压了冷却，这里模拟已到期
     fsmT._atk_down = True
     fsmT._atk_dir = "right"
     fsmT._atk_turn_retry = 0
@@ -1395,6 +1414,7 @@ def _test_states(ck: Check) -> None:
        "视觉没确认过 + 怪在前盒 → 不纠偏（防误伤朝左打怪）", dT.seq())
 
     # ③ 未过 grace → 不纠偏（0.15s 发键守卫窗 + stable=2 批 ≈ 0.28s 才可能报新方向）
+    fsmT.attack_cd_until = 0.0
     fsmT._atk_down = True
     fsmT._atk_dir = "right"
     fsmT._faced = ("right", time.perf_counter())      # 刚发键
@@ -1404,18 +1424,35 @@ def _test_states(ck: Check) -> None:
     ck(("up", "ctrl") not in dT.seq(), "刚发键不到 grace → 不纠偏（防旧帧回弹）",
        dT.seq())
 
-    # ④ 达到重试上限 → 不再松键（否则退态→起手→再被吞 = 无限断招）
+    # ④ 额度用尽 + 证据仍在 → 「背身放弃」：松键退态重进，不再死磕空挥
+    #    （2026-12-12 用户要求）原来这一路让 `_turn_swallowed()` 永久 False，
+    #    既不重转也不退态 → 按住背身空挥到怪自己走出回身盒。
+    fsmT.attack_cd_until = 0.0
+    fsmT.state = BotState.ATTACKING
     fsmT._atk_down = True
     fsmT._atk_dir = "right"
     fsmT._atk_turn_retry = 2
     fsmT._faced = ("right", time.perf_counter() - 0.50)
     dT.clear()
+    _logT.clear()
     fsmT.tick()
-    ck(("up", "ctrl") not in dT.seq() and fsmT._atk_turn_fix == 1,
-       "重试已达上限 2 → 不再断按（回到继续按着的现状）", dT.seq())
-    ck(fsmT._atk_down is True, "达上限后仍按着攻击键（不断连招）", fsmT._atk_down)
+    ck(("up", "ctrl") in dT.seq() and fsmT._atk_abandon == 1,
+       "额度用尽仍背身 → 松键 + 背身放弃计数 +1", (dT.seq(), fsmT._atk_abandon))
+    ck(fsmT._atk_down is False and fsmT.state is BotState.PATROLLING,
+       "背身放弃：退态到 PATROLLING（下一拍由 _t_patrol 重新进 ATTACKING）",
+       (fsmT._atk_down, fsmT.state))
+    ck(fsmT._atk_turn_retry == 0, "退态经 enter() → 重转额度复位（下一轮还能救）",
+       fsmT._atk_turn_retry)
+    ck(any("背身放弃" in s for s in _logT),
+       "背身放弃要打日志（这是「永久空挥」的唯一指纹）",
+       [s for s in _logT if "背身放弃" in s][:1])
 
     # ⑤ 视觉确认同向 → 纠偏额度复位
+    fsmT.attack_cd_until = 0.0
+    fsmT.state = BotState.ATTACKING
+    fsmT._atk_down = True
+    fsmT._atk_dir = "right"
+    fsmT._faced = ("right", time.perf_counter() - 0.10)
     fsmT._atk_turn_retry = 2
     boxT["ws"] = _ws_tf(_tgtT, 1)
     fsmT.tick()
@@ -1425,6 +1462,8 @@ def _test_states(ck: Check) -> None:
     #     而怪**只在回身盒**（朝右口径的 x<px 那半）、不在前盒 → 那记 left 没生效，
     #     盒子朝向（=视觉信念）还停在右。视觉一次没确认过也要重转。
     _tgtL = _tgt(anchor=(520, 440), distance=120, relative_direction="left")
+    fsmT.attack_cd_until = 0.0
+    fsmT.state = BotState.ATTACKING
     fsmT._atk_down = True
     fsmT._atk_dir = "left"
     fsmT._atk_turn_retry = 0
@@ -1439,6 +1478,8 @@ def _test_states(ck: Check) -> None:
     ck(any("未知/后盒" in s for s in _logT),
        "该路径日志写「视觉=未知/后盒」，不许打成「左」",
        [s for s in _logT if "转身被吞" in s][:1])
+    ck(fsmT.attack_cd_until > time.perf_counter(),
+       "重转同样要等这一刀播完（否则重按照样撞硬直）", fsmT.attack_cd_until)
 
     # ⑤'' `_rear_only()` 的三道边界（纯函数直测，不走 tick 免得搅乱计数）
     _wsO = _ws_tf(_tgt(anchor=(730, 440), distance=80, relative_direction="left"), 0)
@@ -1452,6 +1493,30 @@ def _test_states(ck: Check) -> None:
     _wsF = _ws_tf(_tgt(anchor=(520, 440), distance=120, relative_direction="left"), 0)
     ck(fsmT._rear_only(_wsF, _wsF.target) is True,
        "只在回身盒（440~700）、不在前盒 → 才算几何证据")
+
+    # ⑤''' `_swing_left()` 相位取余（纯函数直测，2026-12-12）
+    #
+    #     hold 是「按住让客户端自己连砍」，`_atk_t0` 只是按下那一刻。第二刀起必须
+    #     按周期取余；直接用 `_atk_t0 + swing - now` 只在第一刀准，之后会偏掉整整
+    #     一个周期（等成 0 或等成两刀），方向键照样撞硬直。
+    ck(fsmT.hold_swing_sec > 0.0, "hold_swing_sec 默认开启（0.70）", fsmT.hold_swing_sec)
+    _nowW = time.perf_counter()
+    fsmT._atk_t0 = 0.0
+    ck(fsmT._swing_left(_nowW) == 0.0, "没按着（_atk_t0=0）→ 不等")
+    fsmT._atk_t0 = _nowW
+    ck(abs(fsmT._swing_left(_nowW) - 0.70) < 1e-6, "刚按下 → 等整刀 0.70s",
+       fsmT._swing_left(_nowW))
+    fsmT._atk_t0 = _nowW - 0.10
+    ck(abs(fsmT._swing_left(_nowW) - 0.60) < 0.02, "第一刀播了 0.10s → 还剩 0.60s",
+       fsmT._swing_left(_nowW))
+    fsmT._atk_t0 = _nowW - 0.75
+    ck(abs(fsmT._swing_left(_nowW) - 0.65) < 0.02,
+       "第二刀（相位 0.75 % 0.70）→ 还剩 0.65s，不是 0 也不是 1.35",
+       fsmT._swing_left(_nowW))
+    fsmT.hold_swing_sec = 0.0
+    ck(fsmT._swing_left(_nowW) == 0.0, "hold_swing_sec=0 → 关掉等待（一键回退老行为）")
+    fsmT.hold_swing_sec = 0.70
+    fsmT._atk_t0 = 0.0
 
     # ⑥ grace=0 = 一键关闭（用户回退旋钮）
     fsmG, boxG, dG, _pG = _mk_fsm(attack_mode="hold", hold_turn_grace=0.0)

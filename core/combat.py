@@ -1052,6 +1052,13 @@ class CombatFSM:
             self.hold_turn_retry = max(0, int(cb.get("hold_turn_retry_max", 2)))
         except (TypeError, ValueError):
             self.hold_turn_retry = 2
+        # 一刀的动画长度（秒），只用于「松键后等这一刀播完再发方向键」。
+        # 用户 2026-12-12 实测长按下一刀 0.63~0.75s，取中间值。0 = 关闭等待
+        # （退回「松键后下一拍立刻重按」的老行为）。
+        try:
+            self.hold_swing_sec = max(0.0, float(cb.get("hold_swing_sec", 0.70)))
+        except (TypeError, ValueError):
+            self.hold_swing_sec = 0.70
         # 位置安全门（2026-12-12 用户要求）：越界先松手走位，别当木桩。
         # 成对阈值 = 滞回，单阈值会在边界线上「松手→走回 1px→又按住」鬼畜。
         self.drift_break = float(cb.get("hold_drift_break", 120.0))
@@ -1084,6 +1091,9 @@ class CombatFSM:
         self._atk_starts = 0            # hold：起手次数
         self._atk_breaks = 0            # hold：换向断按次数
         self._atk_turn_fix = 0          # hold：转身被吞后主动重转的次数（观测）
+        # hold：重转额度用尽后「松键退态」的次数（2026-12-12）。它 > 0 就说明
+        # 那段时间的背身光靠重转救不回来，只能一轮一轮重试 —— 实机最该盯的数。
+        self._atk_abandon = 0
         # 本次按住期间已纠正几次。只由「视觉确认同向」或 `enter()` 清零 ——
         # 不能在 `_release_attack()` 里清，否则重转后清零 = 无限重试。
         self._atk_turn_retry = 0
@@ -1851,9 +1861,10 @@ class CombatFSM:
                             for k, v in sorted(self._rel_cnt.items(), key=lambda x: -x[1])
                             if v)
             self.log("[出手] 60s hold 起手%d 断按%d 缺帧退态%d 按住%.1fs 均距%d"
-                     " | 吞键重转%d | 松手 %s | 回撤 %d 次 均%.2fs | 最近 %s"
+                     " | 吞键重转%d 背身放弃%d | 松手 %s | 回撤 %d 次 均%.2fs | 最近 %s"
                      % (self._atk_starts, self._atk_breaks, self._atk_miss_exit, held,
                         int(self._hit_dsum / max(1, self._hit_n)), self._atk_turn_fix,
+                        self._atk_abandon,
                         _rel or "-",
                         self._retreat_n,
                         self._retreat_ms / max(1, self._retreat_n), self._hit_last))
@@ -1861,6 +1872,7 @@ class CombatFSM:
             self._atk_breaks = 0
             self._atk_miss_exit = 0
             self._atk_turn_fix = 0
+            self._atk_abandon = 0
             self._rel_cnt = {}
             self._retreat_n = 0
             self._retreat_ms = 0.0
@@ -1910,12 +1922,17 @@ class CombatFSM:
         except (TypeError, ValueError):
             return False
 
-    def _turn_swallowed(self, ws: WorldState, now: float, t=None) -> bool:
-        """「按住时那记转身键被收招硬直吞了」的判据（2026-12-12 用户拍板）。
+    def _turn_wrong(self, ws: WorldState, now: float, t=None) -> bool:
+        """**纯证据**：这一刀的朝向事实还错着（不判纠偏额度）。
+
+        与 `_turn_swallowed()` 的分工（2026-12-12 拆分）：那个回答「该不该再重转
+        一次」，这个回答「事实是不是还错着」。额度用尽后 `_turn_swallowed()` 恒
+        False，但「背身」这件事并没好 —— `_hold_tick` 的「背身放弃」分支要的正是
+        这条**不会被额度掐断**的证据，否则只能把判据抄一遍。
 
         三个条件必须同时成立：
-          ① hold 模式、真的按着、`_atk_dir` 有效、且纠偏次数未达上限；
-          ② 距那记 `face()` 已超过 `hold_turn_grace`（0 = 关闭纠偏）；
+          ① `hold_turn_grace > 0`（= 整套纠偏的总开关）且 `_atk_dir` 有效；
+          ② 距那记 `face()` 已超过 `hold_turn_grace`；
           ③ **视觉确认过**的方向与 `_atk_dir` **相反**；视觉一次都没确认过时
             （`facing_vis == 0`）退回 `_rear_only()` 的几何证据。
 
@@ -1934,12 +1951,10 @@ class CombatFSM:
         （`_report_hits` 里 `_atk_t0 = now`），拿它计时会让纠偏在窗口边界被推迟。
         `_faced[1]` 记的正是那记转身键发出去的时刻，语义干净。
 
-        已知边界：`_faced` 被 `enter()` 清成 None 时不纠偏 —— 那说明手里没有可信
+        已知边界：`_faced` 被 `enter()` 清成 None 时不判 —— 那说明手里没有可信
         事实，宁可维持现状也不重转（重转是主动断招，宁可不做）。
         """
-        if self.attack_mode != "hold" or not self._atk_down:
-            return False
-        if self.hold_turn_grace <= 0.0 or self._atk_turn_retry >= self.hold_turn_retry:
+        if self.hold_turn_grace <= 0.0:
             return False
         d = self._atk_dir
         if d not in ("left", "right"):
@@ -1954,13 +1969,44 @@ class CombatFSM:
             return vis != (1 if d == "right" else -1)
         return self._rear_only(ws, t)          # 视觉哑火 → 只剩几何证据
 
+    def _turn_swallowed(self, ws: WorldState, now: float, t=None) -> bool:
+        """额度**内**的「转身被吞」：`_turn_wrong()` 成立且纠偏次数还没用完。
+
+        额度（`hold_turn_retry`，默认 2）是止损：重转要主动松一次键、断一招，不能
+        无限断下去。额度用尽后不在这里继续死磕，交给 `_hold_tick` 的「背身放弃」
+        分支退态重进（`enter()` 会把额度复位）。
+        """
+        if self.attack_mode != "hold" or not self._atk_down:
+            return False
+        if self._atk_turn_retry >= self.hold_turn_retry:
+            return False
+        return self._turn_wrong(ws, now, t)
+
+    def _swing_left(self, now: float) -> float:
+        """离当前这一刀播完还剩多久（秒）；`hold_swing_sec = 0` 返回 0 = 不等。
+
+        **必须按相位取余**：hold 是「按住让客户端自己连砍」，`_atk_t0` 只是按下
+        那一刻，之后的刀一刀接一刀循环。直接写 `_atk_t0 + hold_swing_sec - now`
+        只在第一刀准，第二刀起就偏掉整整一个周期。
+
+        取 `hold_swing_sec`（用户实测 0.63~0.75，默认 0.70）：宁可在刀尾多等
+        50ms，也别把方向键卡在硬直尾巴上。
+        """
+        if self.hold_swing_sec <= 0.0 or self._atk_t0 <= 0.0:
+            return 0.0
+        return self.hold_swing_sec - (now - self._atk_t0) % self.hold_swing_sec
+
     def _hold_tick(self, ws: WorldState, t, want: str) -> None:
-        """长按模式的一拍：起手 / 维持续命 / 换向重按（2026-12-12 用户拍板）。
+        """长按模式的一拍：起手 / 维持续命 / 换向（等这一刀播完再重按）。
 
         与 `_strike` 的分工：`_strike` 是「按一下就走」，这里是「按住，让客户端
         自己连砍」。所以这里**没有 `attack_delay` 的等待** —— 脚本侧 0ms，节奏
         全归客户端；唯一的周期性动作是每 `hold_refresh`（默认 0.45s）补一枪 `KD`
         压看门狗。
+
+        三类「断一招」的动作（换向 / 转身被吞 / 背身放弃）都**不在当拍重按**：
+        `KU` 不打断客户端正在播的挥刀，0ms 后发出去的方向键会被吞。统一压
+        `attack_cd_until`，由 `_t_attack` 开头的冷却门挡到这一刀播完。
         """
         now = time.perf_counter()
         # 纠偏额度复位：视觉确认了 `_atk_dir` → 前面那次「被吞」已经修好了。
@@ -1968,13 +2014,29 @@ class CombatFSM:
             _v = int(getattr(ws, "facing_vis", 0) or 0)
             if _v == (1 if self._atk_dir == "right" else -1):
                 self._atk_turn_retry = 0
-        # ---- 换向：必须先松 → 再转 → 再按
+        # ---- 换向：必须先松 → **等这一刀播完** → 再转 → 再按
         #
-        # 按着攻击键时客户端正在播攻击动作，这一拍发出去的方向键会被吞掉，人实际
-        # 没转 → 以为转了照样砍 → 背身。代价是一次 KU+KD（串口往返约 4ms），必须付。
+        # 按着攻击键时客户端正在播攻击动作（实测 0.63~0.75s），`KU` 并不会打断它。
+        # 同拍发出去的 `face()` 会被客户端吞掉 → 人实际没转 → 以为转了照样砍 →
+        # 背身。原来这里只是「松键后同拍立刻重按」，所以每次换向都白吃一次
+        # 「转身被吞」（grace 0.40 < swing 0.63，时序上必撞）。2026-12-12 用户
+        # 拍板：松键后把 `attack_cd_until` 压到「这一刀播完 + turn_wait」，下一拍
+        # 由 `_t_attack` 开头的冷却门挡住，cd 到期再从起手分支发 face —— 一次
+        # 干净必中的转身，比「先被吞 → 过 grace → 再重转」更快也更省额度。
+        #
+        # `hold_swing_sec = 0`（关掉等待）时 `wait` 为 0，退回老行为。
         if self._atk_down and self._atk_dir != want:
+            wait = self._swing_left(now)
+            _from = self._atk_dir
             self._release_attack("换向")
             self._atk_breaks += 1
+            if wait > 0.0:
+                self.log("[出手] 换向 %s→%s，等 %.2fs（这一刀播完）后重转"
+                         % ("右" if _from == "right" else "左",
+                            "右" if want == "right" else "左", wait))
+                self.attack_cd_until = now + wait + self.turn_wait
+                self._report_hits(now)
+                return
         elif self._atk_down and self._turn_swallowed(ws, now, t):
             # ---- 转身被吞纠偏（2026-12-12 用户拍板）
             #
@@ -1982,9 +2044,9 @@ class CombatFSM:
             # 照样成功 → `_atk_dir` 记成新方向 → 之后每拍都认为「已经朝对了」，
             # 一直背身空挥到那只怪出盒。判据见 `_turn_swallowed()`。
             #
-            # 动作只有「主动松一次键」：`_release_attack()` 本来就会把 `_atk_dir`
-            # 清空，下一拍自然落回下面的起手分支重走 face → attack_down，
-            # 所以不需要为纠偏新写一套转身控制流。
+            # 动作仍是「主动松一次键」，但**不在同拍重按**（同上一条：0ms 后发
+            # 方向键还在硬直里）。松完压 `attack_cd_until`，下一拍照常走起手
+            # 分支重走 face → attack_down，不需要新的转身控制流。
             #
             # 日志的「视觉=」三态（2026-12-12 用户要求）：`facing_vis == 0` 表示
             # 视觉一次都没确认过，这一刀是**靠后盒几何**判出来的 —— 打成「左」会
@@ -1992,11 +2054,35 @@ class CombatFSM:
             _vis = int(getattr(ws, "facing_vis", 0) or 0)
             self._atk_turn_retry += 1
             self._atk_turn_fix += 1
-            self.log("[出手] 转身被吞（视觉=%s 指令=%s），重转 %d/%d"
+            wait = self._swing_left(now)
+            self.log("[出手] 转身被吞（视觉=%s 指令=%s），等 %.2fs 后重转 %d/%d"
                      % ("右" if _vis > 0 else ("左" if _vis < 0 else "未知/后盒"),
                         "右" if self._atk_dir == "right" else "左",
-                        self._atk_turn_retry, self.hold_turn_retry))
+                        wait, self._atk_turn_retry, self.hold_turn_retry))
             self._release_attack("转身被吞")
+            self.attack_cd_until = now + wait + self.turn_wait
+            self._report_hits(now)
+            return
+        elif self._atk_down and self._turn_wrong(ws, now, t):
+            # ---- 额度用尽还在背身：不再死磕（2026-12-12 用户要求）
+            #
+            # 走到这里 = 「怪还在盒里（`in_box_now` 并集，含回身盒）× 视觉/几何
+            # 证明朝向仍反 × 重转额度已用完」。原来这一路让 `_turn_swallowed()`
+            # 永久 False：既不重转也不退态，按住空挥到怪自己走出回身盒 —— 正是
+            # 用户看到的「前框没怪还一直空挥」。
+            # 现在松键退态，`enter()` 复位额度，下一拍 `_t_patrol` 重新进
+            # ATTACKING 再试一轮：把「永久空挥」换成「一轮一轮的重试」，而且
+            # 每一轮都看得见日志。同样要等这一刀播完，否则重进的起手 face 照样被吞。
+            wait = self._swing_left(now)
+            self._atk_abandon += 1
+            self.log("[出手] 背身放弃：重转额度 %d/%d 用尽，等 %.2fs 后松键退态（第 %d 次）"
+                     % (self._atk_turn_retry, self.hold_turn_retry, wait,
+                        self._atk_abandon))
+            self._release_attack("背身放弃")
+            self.attack_cd_until = now + wait + self.turn_wait
+            self._report_hits(now)
+            self.enter(BotState.PATROLLING)
+            return
         if not self._atk_down:
             # ---- 起手
             if not self.motion.face(want):
