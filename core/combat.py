@@ -345,6 +345,22 @@ class PlatformPatrolFSM:
         self.sweep_tol = float(pa.get("sweep_tol", 18.0))
         self.sweep_step = float(pa.get("sweep_step", 150.0))
         self.stops: List[int] = [int(v) for v in (pa.get("platforms") or [])]
+        # 起点对齐（2026-12-12 用户）：`full` 的站点按 (y, x_min) 排，y 越小越靠上，
+        # 所以 stops[0] 恒为**最顶层**。从底层启动时会先跨半张图奔顶层，而
+        # `_run_edge` 又刻意锁死不打断（防跨层抽搐），路上怪一只不打 —— 表现是
+        # 「启动后闷头跑图，脚下这层的怪全留着」。
+        # 改成：第一拍知道自己在哪块台之后，把站点环**旋转**到当前平台，先把脚下
+        # 这层清完再按原顺序往下走。只旋转不改顺序，闭环仍是一条完整环。
+        self._aligned = False
+        # DOWN_JUMP 遇绳改道（2026-12-10 为 P31/L8「绳顶贴着台面」地形加的保护）：
+        #   True  = 本台只要有穿下去的绳就改走绳（旧行为）
+        #   False = 只有**没有**明确下跳落点区间（tx is None）时才走绳
+        # 2026-12-12 用户按 full 实机选了 False：宽台之间能下跳的被强制绕去爬绳，
+        # 而爬绳本身还常失败（幅度 73/78 对不上 135~189），绕路比下跳更贵。
+        # **代价**：P16→P15、P15→P11 这两条边（绳顶 1888/2007，贴台面 +12/-4）
+        # 会从「走绳」变回「下跳」—— 正是旧注释警告的地形。实机若在这两处掉下去
+        # 或卡住，把 `patrol.down_rope_always` 设回 true 即可退回去。
+        self.down_rope_always = bool(pa.get("down_rope_always", False))
         # 01 §7.1 标准移速 v_max = 125px/s @100%。04 §5.1 的 A* 启发元也用同一个值。
         # 只用于给 walk_to_x 推 timeout（05 §4.1 只给了默认值，没给按距离的算法）。
         self.walk_speed = float(dict(c.get("pathfind") or {}).get("walk_speed", 70.0))
@@ -384,6 +400,7 @@ class PlatformPatrolFSM:
         self._sweep_leg = 0
         self._sweep_x = None
         self._sweep_dir = None
+        self._aligned = False
 
     @property
     def target_pid(self) -> Optional[int]:
@@ -412,11 +429,48 @@ class PlatformPatrolFSM:
         self.cur = pid
         if not self.stops:
             return PatrolPhase.OBSERVE
+        self._align_start(pid)
         if pid == self.target_pid:
             self.phase = PatrolPhase.ARRIVED
         else:
             self.phase = PatrolPhase.PLAN
         return self.phase
+
+    def _align_start(self, pid: int) -> None:
+        """启动第一拍把站点环旋转到当前平台（见 `__init__` 的 `_aligned`）。
+
+        只做一次：对齐之后 `idx` 从 0 起沿着**原顺序**往下走，闭环结构不变 ——
+        旋转一个环不改变环上的先后关系，只是在当前平台处剪开。
+        当前平台不在站点集合里（`pick` 模式勾了别处）时按 y 找最近的站，
+        拿不到节点就放弃对齐，退回原来的「直奔 stops[0]」。
+        """
+        if self._aligned or len(self.stops) < 2:
+            self._aligned = True
+            return
+        self._aligned = True
+        k = 0
+        if pid in self.stops:
+            k = self.stops.index(pid)
+        else:
+            node = self.owner.platform_node(pid)
+            if node is None:
+                return
+            best = None
+            for i, sid in enumerate(self.stops):
+                n = self.owner.platform_node(sid)
+                if n is None:
+                    continue
+                d = abs(float(n.y) - float(node.y))
+                if best is None or d < best[0]:
+                    best = (d, i)
+            if best is None:
+                return
+            k = best[1]
+        if k:
+            self.stops = self.stops[k:] + self.stops[:k]
+            self.idx = 0
+            self.log("[巡航] 起点对齐 P%d（原序第 %d 站），先清本层再往下走"
+                     % (int(pid), k + 1))
 
     def _plan(self, ws: WorldState) -> PatrolPhase:
         if self.topo is None or self.cur is None or self.target_pid is None:
@@ -704,9 +758,29 @@ class PlatformPatrolFSM:
         判死（陈旧）就该立刻扫屏/换台，不该继续站着等它。
         """
         fn = getattr(ws, "fresh_target", None)
-        if callable(fn):
-            return fn() is None
-        return getattr(ws, "target", None) is None
+        t = fn() if callable(fn) else getattr(ws, "target", None)
+        if t is None:
+            return True
+        # 能打（含只需转身）就是有活干。
+        try:
+            if ws.can_reach():
+                return False
+        except Exception:
+            pass
+        # 定位丢了不敢判空：宁可多站到 dwell_max，也不拿一次没坐标的拍去换台。
+        if ws.player_xy is None:
+            return False
+        # 同层 + 够不着（2026-12-12）：`pick_target` 的框外候补**只卡 dy<=60**，
+        # 不卡平台 x，于是隔壁不连通平台上的怪也会进 `fresh_target()` ——
+        # `_no_same_floor_target` 恒假、空台秒切永不触发，而 `_should_approach`
+        # 又被 `APPROACH_PLATFORM_MARGIN` 挡住不追，只能干站到 dwell_max 8s。
+        # 实机指纹：`[锁] 同层框外1 切5 → 选1(近815/814/814)` 三拍只动 1px。
+        # 判据复用 `_should_approach`（它已经含同平台 + 同层的完整口径），
+        # 不在这里另写一套 x 范围，免得两处漂移。
+        try:
+            return not self.owner._should_approach(ws)
+        except Exception:
+            return False
 
     def _view_empty_long(self, ws: WorldState) -> bool:
         """视野里是否已经连续 empty_sec 没有同层目标（与 _dwelling 的秒切同一套计时）。
@@ -859,7 +933,7 @@ class PlatformPatrolFSM:
             # 只看「y 变大 40px」，抓着绳往下滑也能凑够，日志会谎报成功。
             # 注意**不依赖 trigger_x**：P31→P1 这条 DOWN_JUMP 边的 trigger_x 是
             # None，按它找绳永远查不到，只能按平台找。
-            if e.target_y is not None:
+            if e.target_y is not None and (self.down_rope_always or tx is None):
                 rope = self._rope_under(e.from_id, m._safe_x(getx))
                 if rope is not None:
                     if not m.walk_to_x(rope.x, getx, tolerance=18,
@@ -886,6 +960,13 @@ class PlatformPatrolFSM:
                                stop_event=self.owner.stop_event):
                 if m.last_walk_priority_interrupted:
                     return False
+            # 不走绳了（down_rope_always=False 且有明确落点区间）：打一行便于核对
+            # 「这条边到底有没有被绕去爬绳」，否则只能看有没有 [换图] 判断。
+            _rg = e.trigger_x_range
+            self.log("[换图] DOWN_JUMP 直接下跳 x=%.0f（落点 %s）"
+                     % (float(tx),
+                        ("%.0f~%.0f" % (float(_rg[0]), float(_rg[1])))
+                        if _rg else "单点"))
             return m.down_jump(gety)
 
         if e.action in ("JUMP_LEFT", "JUMP_RIGHT"):

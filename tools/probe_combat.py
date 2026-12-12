@@ -25,7 +25,8 @@ from typing import Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.combat import BotState, CombatFSM, PatrolPhase, WorldState, to_rect  # noqa: E402
+from core.combat import (BotState, CombatFSM, PatrolPhase,  # noqa: E402
+                         PlatformPatrolFSM, WorldState, to_rect)
 from core.config import load  # noqa: E402
 from core.motion import MotionController  # noqa: E402
 from core.topology import PlatformEdge  # noqa: E402
@@ -2885,7 +2886,98 @@ def selftest() -> int:
     _test_patrol(ck)
     _test_sweep_dwell(ck)
     _test_potion(ck)
+    _test_patrol_align(ck)
+    _test_no_floor_target(ck)
     return ck.report()
+
+
+def _test_patrol_align(ck: Check) -> None:
+    """起点对齐（2026-12-12）：full 模式 stops[0] 恒为最顶层，从底层启动会先
+    跨半张图奔顶层、路上不打怪。改成第一拍把环旋转到当前平台。"""
+    print("\n§4.2 巡逻起点对齐 + DOWN_JUMP 改道开关")
+    logs: List[str] = []
+
+    class _Ov:
+        def __init__(self, ys):
+            self.ys = ys
+
+        def platform_node(self, pid):
+            y = self.ys.get(int(pid))
+            return None if y is None else SimpleNamespace(y=float(y))
+
+        def _should_approach(self, ws):
+            return False
+
+    ys = {1: 100.0, 2: 200.0, 3: 300.0, 4: 400.0, 5: 310.0}
+    f = PlatformPatrolFSM(_Ov(ys), None, {"patrol": {"platforms": [1, 2, 3, 4]}},
+                          log=logs.append)
+    ck(f.stops == [1, 2, 3, 4], "初始站点保持原序（按 y 从上到下）", f.stops)
+    ck(f.down_rope_always is False, "DOWN_JUMP 默认不再「有绳就改走绳」")
+    f._align_start(3)
+    ck(f.stops == [3, 4, 1, 2], "第一拍对齐到 P3：环旋转、先后关系不变", f.stops)
+    ck(any("起点对齐 P3" in s for s in logs), "对齐打一行日志", logs)
+    f._align_start(1)
+    ck(f.stops == [3, 4, 1, 2], "只对齐一次，之后再调用不改序", f.stops)
+
+    f2 = PlatformPatrolFSM(_Ov(ys), None,
+                           {"patrol": {"platforms": [1, 2, 3, 4],
+                                       "down_rope_always": True}},
+                           log=logs.append)
+    ck(f2.down_rope_always is True, "down_rope_always=true 能退回旧的「见绳就绕」")
+
+    f3 = PlatformPatrolFSM(_Ov(ys), None, {"patrol": {"platforms": [1, 2, 3, 4]}},
+                           log=logs.append)
+    f3._align_start(9)
+    ck(f3.stops == [1, 2, 3, 4], "当前平台查不到节点 → 不对齐（退回直奔 stops[0]）",
+       f3.stops)
+
+    f4 = PlatformPatrolFSM(_Ov(ys), None, {"patrol": {"platforms": [1, 2, 3, 4]}},
+                           log=logs.append)
+    f4._align_start(5)
+    ck(f4.stops == [3, 4, 1, 2], "当前平台不在站点里 → 按 y 找最近的站（P3）", f4.stops)
+
+
+def _test_no_floor_target(ck: Check) -> None:
+    """空台判定（2026-12-12）：`pick_target` 的框外候补只卡 dy<=60 不卡平台 x，
+    隔壁不连通平台的怪会进 `fresh_target()`，让空台秒切永不触发。"""
+    print("\n§2.2 空台判定：邻台怪不再拖满 dwell_max")
+
+    class _Ov:
+        def __init__(self, approach):
+            self.approach = approach
+
+        def platform_node(self, pid):
+            return None
+
+        def _should_approach(self, ws):
+            return self.approach
+
+    class _WS:
+        player_xy = (100.0, 400.0)
+
+        def __init__(self, t, reach, blind=False):
+            self._t, self._reach = t, reach
+            if blind:
+                self.player_xy = None
+
+        def fresh_target(self):
+            return self._t
+
+        def can_reach(self):
+            return self._reach
+
+    nop = lambda m: None                                    # noqa: E731
+    f = PlatformPatrolFSM(_Ov(False), None, {"patrol": {"platforms": [1]}}, log=nop)
+    ck(f._no_same_floor_target(_WS(None, False)), "视野里没目标 → 判空")
+    ck(not f._no_same_floor_target(_WS(object(), True)), "盒内能打 → 不判空")
+    ck(not f._no_same_floor_target(_WS(object(), False, blind=True)),
+       "定位丢失 → 不判空（宁可多站到 dwell_max）")
+    ck(f._no_same_floor_target(_WS(object(), False)),
+       "同层但够不着（邻台怪）→ 判空，不再干等 8s")
+
+    f2 = PlatformPatrolFSM(_Ov(True), None, {"patrol": {"platforms": [1]}}, log=nop)
+    ck(not f2._no_same_floor_target(_WS(object(), False)),
+       "该追的目标 → 不判空（追怪途中不切台）")
 
 
 def _test_potion(ck) -> None:

@@ -97,8 +97,12 @@ class MotionController:
                         "top_hold_sec": 0.45,
                         # 松手后等落定再读 y 的时长
                         "top_land_sec": 0.45,
-                        # 验收容差：脚底离台面超过它就算没上去（原来不验收，谎报成功）
-                        "top_land_tol": 12.0,
+                        # 验收容差：脚底离台面超过它就算没上去（原来不验收，谎报成功）。
+                        # 12 → 18（2026-12-12 实机）：小地图 1 格 ≈ 16px，12 < 16
+                        # 意味着**一格量化误差必然判失败**，构造性误报。实测
+                        # `翻越后差 +15 判失败` 但人已经站上去了。放到 18（≈1.1 格），
+                        # 2 格（32px）才是真挂绳上，仍拦得住。
+                        "top_land_tol": 18.0,
                         # 到顶/脱绳判定：原来 0.8s（实测爬到绳顶后 y 只是不再变小，
                         # 0.8s 里有一半是白等）。0.45s 仍能区分「到顶」和「半路卡住」。
                         "stall_sec": 0.45,
@@ -1038,7 +1042,7 @@ class MotionController:
           黄点高出脚底的世界像素（WorldCoord.bias_world）。`target_y` 是平台面
           （脚底口径，来自 PlatformEdge.target_y），而 `get_player_y` 是黄点口径
           （脚底 - bias）。**不传就差一个 bias**：遗迹之墓4 实测 bias=51，下绳
-          验收 `diff = y_after - target_y` 恒为 -51 < -top_land_tol(12) ——
+          验收 `diff = y_after - target_y` 恒为 -51 < -top_land_tol(18) ——
           **每次必判「没下到台面」**；up 分支的 `翻越后 diff > tol` 反过来因为
           负偏侥幸通过，那条验收从来没真正干过活（2026-12-10 核对）。
 
@@ -1235,7 +1239,7 @@ class MotionController:
                 _th = _now()
                 self._wait_on_floor(get_player_y, ty,
                                     float(c.get("top_hold_sec", 0.45)),
-                                    float(c.get("top_land_tol", 12.0)))
+                                    float(c.get("top_land_tol", 18.0)))
                 hold_used = _now() - _th
             self._up(key)
 
@@ -1253,7 +1257,7 @@ class MotionController:
                 y_after = self._safe_y(get_player_y)
                 if y_after is not None and ty is not None:
                     diff = float(y_after) - float(ty)
-                    tol = float(c.get("top_land_tol", 12.0))
+                    tol = float(c.get("top_land_tol", 18.0))
                     self.log("[动作] 下绳后 y=%.0f（台面 %.0f，黄点口径 %.0f，差 %+.0f）"
                              "落定%.2fs"
                              % (float(y_after), float(target_y), float(ty), diff,
@@ -1267,12 +1271,12 @@ class MotionController:
                 _tl = _now()
                 self._wait_on_floor(get_player_y, ty,
                                     float(c.get("top_land_sec", 0.45)),
-                                    float(c.get("top_land_tol", 12.0)))
+                                    float(c.get("top_land_tol", 18.0)))
                 land_used = _now() - _tl
                 y_after = self._safe_y(get_player_y)
                 if y_after is not None and ty is not None:
                     diff = float(y_after) - float(ty)
-                    tol = float(c.get("top_land_tol", 12.0))
+                    tol = float(c.get("top_land_tol", 18.0))
                     self.log("[动作] 翻越后 y=%.0f（台面 %.0f，黄点口径 %.0f，差 %+.0f）"
                              " 保持%.2fs 落定%.2fs"
                              % (float(y_after), float(target_y), float(ty), diff,
