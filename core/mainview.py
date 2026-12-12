@@ -537,9 +537,17 @@ class FacingEngine:
         松键（0）**不改朝向** —— 人物停下时朝向保持，这是游戏里的真实行为。
         2026-12-12 档 1/2：只写 `cmd_facing` + 开守卫窗（走位发键是 100% 真值，
         但它是「我们发了什么键」，不是「人在朝哪边」）。`current_facing` 不动。
+        2026-12-12 档 3（用户拍板）：**同方向去重**。
+        链路是 `walk_to_x` 的点按占空比 → `_set_dir(key, intent)`；`_set_dir` 在
+        方向没变时**不重发串口**，但仍然会 `_notify_dir(intent)`（因为点按占空比里
+        「键抬起但人还在走」也要喂运动学模型）→ 于是这里每 10ms 被调一次，
+        `_cmd_ts` 每 10ms 刷新一次 → `visual_guard_sec=0.15` 的守卫窗在**整个走路
+        过程**里永远过不去，视觉批次再好也改不了信念，攻击框自然不翻。
+        实测（1.2s、每 10ms 同向重下、每 70ms 一批 left）：改前 **改判 0 次**。
+        所以只在**真正换向**时才刷新窗口、重置视觉连击；松键（0）不碰。
         """
         d = "right" if intent > 0 else ("left" if intent < 0 else None)
-        if d is None:
+        if d is None or d == self.cmd_facing:
             return
         t = time.perf_counter()
         self.cmd_facing = d

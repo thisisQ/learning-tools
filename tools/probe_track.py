@@ -547,6 +547,29 @@ def selftest() -> int:
        "hold 每拍续锁不再把视觉挡在门外（_cmd_ts 只由真发键刷新）",
        (fe.current_facing, fe.vis_flip))
 
+    # 档 3 修的同款 bug（2026-12-12，第二个入口）：`walk_to_x` 的点按占空比每 10ms
+    # 重下一次同方向键，`_set_dir` 不重发串口但仍 `_notify_dir` → `note_dir` 每 10ms
+    # 刷 `_cmd_ts` → 守卫窗在整个走路过程里永远过不去。实测改前 1.2s 内 18 批视觉
+    # 报同向、改判 0 次。这三条是那个修复的守门人。
+    fe = FacingEngine({})
+    fe.cmd_facing = "left"
+    fe.note_dir(1)                                # 真换向（左→右）：必须开窗
+    ts0 = fe._cmd_ts
+    fe._vs_dir, fe._vs_n = "left", 1              # 假装视觉已连了 1 批
+    fe.note_dir(1)                                # 同向重下（走路点按占空比）
+    fe.note_dir(1)
+    ck(fe._cmd_ts == ts0, "同方向重下不刷新发键守卫窗（走路时视觉不许被永久挡住）",
+       (round(ts0, 3), round(fe._cmd_ts, 3)))
+    ck(fe._vs_dir == "left" and fe._vs_n == 1,
+       "同方向重下不清视觉连击计数（否则永远凑不满 visual_stable 批）",
+       (fe._vs_dir, fe._vs_n))
+    fe.note_dir(0)                                # 松键
+    ck(fe._cmd_ts == ts0 and fe.cmd_facing == "right",
+       "松键（0）不刷窗、也不把 cmd_facing 改成 0", (fe._cmd_ts == ts0, fe.cmd_facing))
+    fe.note_dir(-1)                               # 真换向（右→左）
+    ck(fe._cmd_ts > ts0 and fe._vs_n == 0,
+       "真换向仍刷新窗口并清视觉连击", (fe._cmd_ts > ts0, fe._vs_n))
+
     # 断检兜底**已删**（2026-12-12 档 1，用户拍板「纯视觉」）：YOLO 缺席时信念
     # 冻结在最后一个过线方向，不再回落到方向键。这条断言就是那个改动的守门人。
     fe = FacingEngine({})
