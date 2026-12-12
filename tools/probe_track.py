@@ -526,6 +526,48 @@ def selftest() -> int:
        "visual_enable=False 退回只统计（可一键关掉）", (fe.current_facing, vs["n"]))
     ck(fe.visual_stats()["n"] == 0, "visual_stats 默认清零（60s 一次一行）", "未清零")
 
+    # ----------------------------------------- [13] 朝向与位置同源（2026-12-12）
+    # 串台事故：位置按连续性挑了 A，方向却取整帧最高分框 B。这里用「路人分数
+    # 更高、位置更远」的构造复现，验证方向跟着 _yp 走、不跟着最高分走。
+    print("\n[13] 朝向与位置同源：路人分数更高时不许取到路人的方向")
+    from core.mainview import MainViewDetector, _DIR_OF_NAME
+    from core.matcher import Detection
+
+    ck(_DIR_OF_NAME == {"主角色_左": "left", "主角色_右": "right", "主角色_中": "center"},
+       "类名后缀 → left/right/center 映射表", _DIR_OF_NAME)
+
+    def _mk_mv():
+        mv = object.__new__(MainViewDetector)   # 绕过 __init__：不加载任何模板
+        mv._yp = None
+        mv.yolo_max_age = 0.6
+        mv.yolo_jump_max = 180.0
+        return mv
+
+    me0 = Detection(mob_id=-1, name="主角色_左", box=(100, 200, 40, 55), score=0.70)
+    me1 = Detection(mob_id=-1, name="主角色_左", box=(108, 200, 40, 55), score=0.62)
+    wayfarer = Detection(mob_id=-1, name="主角色_右", box=(900, 300, 40, 55), score=0.97)
+
+    mv = _mk_mv()
+    mv.update_player_from_yolo([me0], 10.0)      # 首帧：只有自己
+    ck(mv.player_dir_from_yp(10.05) == ("left", 0.70),
+       "首帧方向与位置同源（left / 0.70）", mv.player_dir_from_yp(10.05))
+
+    mv.update_player_from_yolo([me1, wayfarer], 10.2)   # 路人分数 0.97 更高
+    d, s = mv.player_dir_from_yp(10.25)
+    ck(d == "left" and abs(s - 0.62) < 1e-6,
+       "路人 0.97 在旁边时，方向仍取自己那框（不是最高分框）", (d, s))
+
+    ck(mv.player_dir_from_yp(11.0) == (None, 0.0),
+       "超过 yolo_max_age 的旧框不给方向（宁可没有，不能给错）",
+       mv.player_dir_from_yp(11.0))
+
+    old_v7 = Detection(mob_id=-1, name="主角色", box=(100, 200, 40, 55), score=0.9)
+    mv2 = _mk_mv()
+    mv2.update_player_from_yolo([old_v7], 20.0)
+    ck(mv2.player_dir_from_yp(20.05) == (None, 0.0),
+       "旧 v7 单「主角色」类：有位置但不给方向", mv2.player_dir_from_yp(20.05))
+
+
     # ---------------------------------------------------------------- 汇总
     print("\n" + "=" * 62)
     total = ck.ok + len(ck.bad)

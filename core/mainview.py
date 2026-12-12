@@ -42,9 +42,19 @@ from . import playerstate, skills
 MODE_PLATE = "plate"      # 02 §3.1 模式 1：名牌/勋章长条
 MODE_FULL = "full"        # 02 §3.1 模式 2：帽子到名牌的全身竖框
 
-# 02 §4.2 的视觉门限已随视觉通道一起删除（2026-12-11）。保留一行说明位置：
-# 原来这里有 FACE_MIN_SCORE / FACE_MIN_MARGIN / FACE_TRAP_LOW 三个常量，
-# 现在朝向只认发键回执（note_dir / note_face），不再有模板分需要比。
+# 02 §4.2 的视觉门限已随模板视觉通道一起删除（2026-12-11）。保留一行说明位置：
+# 原来这里有 FACE_MIN_SCORE / FACE_MIN_MARGIN / FACE_TRAP_LOW 三个常量。
+# 2026-12-12 起朝向有第三个来源：合并 YOLO 的 `主角色_左/_右/_中` 类，只在
+# 「非攻击锁 + 距发键 > visual_guard_sec + 连续 N 批同向 + 分数过线」时纠偏。
+
+# 合并模型的人物类名后缀 → 引擎口径（left/right/center）。旧 v7 是单类
+# 「主角色」（无后缀），查不到 → None，表示「有位置但没有方向」，上层据此
+# **不**喂 note_visual（宁可没方向，也不能把别人的方向当成自己的）。
+_DIR_OF_NAME = {
+    "主角色_左": "left",
+    "主角色_右": "right",
+    "主角色_中": "center",
+}
 
 
 # --------------------------------------------------------------------------- 数据模型
@@ -1020,7 +1030,13 @@ class MainViewDetector:
         feet = int(round(by + bh))            # 实测框底就是脚底（p50 -0.3px）
         cx = int(round(bx + bw / 2.0))
         self._yp = {"cx": cx, "feet": feet, "box": (int(bx), int(by), int(bw), int(bh)),
-                    "ts": t, "score": float(best.score)}
+                    "ts": t, "score": float(best.score),
+                    # 朝向与位置**同源**：方向取自已选中的这个框的类名后缀。
+                    # 不能再用整帧最高分框的方向（DetectResult.player_dir）——
+                    # 同屏有路人/雪犬时两套规则各挑一个人，会出现「位置在自己身上、
+                    # 方向来自别人」（2026-12-12 修）。
+                    "dir": _DIR_OF_NAME.get(getattr(best, "name", ""), None),
+                    "dir_score": float(best.score)}
         # 一帧一批：给 HUD 旁路留一份（它拿不到这里的 DetectResult）
         try:
             pos, bbox, f2 = self._body_from_yolo(cx, feet)
@@ -1054,6 +1070,28 @@ class MainViewDetector:
             return {"pos": snap["pos"], "bbox": snap["bbox"], "feet": snap["feet_y"],
                     "score": snap.get("score", 0.0), "box": None}
         return None
+
+    def player_dir_from_yp(self, now: Optional[float] = None) -> Tuple[Optional[str], float]:
+        """取**位置选中的那个人**的朝向，与 `_yp` 同源。
+
+        返回值 `(dir, score)`；`dir is None` 有四种情况：没有 `_yp`、`_yp` 过期
+        （超过 `yolo_max_age`）、那个框是旧 v7 的无方向类、或模型没给方向。
+        上层拿到 None 就别调 `note_visual` —— 「没有方向」比「别人的方向」安全得多。
+
+        为什么不在 `detect()` 里就按框距匹配 `player_dets`：位置连续性判据
+        （`jump <= yolo_jump_max`，且带上一帧记忆）比一次性最近邻更稳，
+        重复实现一遍等于让两处判据漂移。记在 `_yp` 上只有一个真相。
+        """
+        yp = self._yp
+        if not yp:
+            return None, 0.0
+        t = time.perf_counter() if now is None else float(now)
+        if (t - float(yp.get("ts", 0.0))) > self.yolo_max_age:
+            return None, 0.0                    # 过期帧的方向不可信，宁可不给
+        d = yp.get("dir")
+        if not d:
+            return None, 0.0                    # 旧 v7 无方向类也走这条：没方向就没分数
+        return d, float(yp.get("dir_score", 0.0))
 
     # ---------------- 主入口
     def detect(self, frame: np.ndarray, now: Optional[float] = None) -> MainViewResult:

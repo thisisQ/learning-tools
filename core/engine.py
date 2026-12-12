@@ -745,11 +745,14 @@ class VisionEngine:
                     # 合并模型同批给出的人物朝向（2026-12-12 接管）：锁窗内不动，
                     # 锁外连续两批一致且分数够才改 current_facing。挂在这里天然按批
                     # 计数 —— 只有「有新批次且无错」才会走到，extrapolate 补帧不重复刷。
-                    pdir = getattr(dr, "player_dir", None)
+                    # 朝向必须与**位置选中的那个框**同源。dr.player_dir 是整帧
+                    # 最高分人物框的方向，同屏路人 / 雪犬贴身时会挑到别人身上
+                    # （位置在 update_player_from_yolo 里已按连续性核对过，
+                    #  方向直接复用它的结论 → 两处不可能再各挑一个人）。
+                    pdir, psc = self.mv.player_dir_from_yp(t)
                     if pdir:
                         try:
-                            self.mv.facing.note_visual(
-                                pdir, getattr(dr, "player_dir_score", 0.0))
+                            self.mv.facing.note_visual(pdir, psc)
                         except Exception as e:
                             self.log("[向] 视觉朝向异常: %s" % e)
                     if self.mapid is not None:
