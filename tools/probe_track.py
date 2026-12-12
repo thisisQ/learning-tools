@@ -429,65 +429,88 @@ def selftest() -> int:
        "前盒目标优先于后盒目标",
        "锁了 %s" % (str(p6.center) if p6 else "None"))
 
-    # ---------------------------------------------- [12] 第二路朝向的接线（2026-12-12）
-    # 只验「传得对、不会重复计数」，不验模型准不准（那要实机一局的一致率）。
-    print("\n[12] 第二路朝向（旁路）：roi_hint 传递 + note_visual 计数")
+    # ---------------------------------------------- [12] 合并模型的朝向接线（2026-12-12）
+    # 只验「映射对、传得对、仲裁规则对」，不验模型准不准（那要实机一局）。
+    print("\n[12] 合并模型：玩家类映射 + worker 透传 + 视觉仲裁")
     import numpy as np
 
     from core.detectworker import DetectWorker
     from core.mainview import FacingEngine
+    from core.yolo_matcher import player_class_map
+
+    cids, dirs = player_class_map(["斧木妖", "黑斧木妖",
+                                   "主角色_左", "主角色_右", "主角色_中"])
+    ck(cids == {2, 3, 4} and dirs == {2: "left", 3: "right", 4: "center"},
+       "合并模型：三个方向类都算人，方向按名字后缀映射", (cids, dirs))
+    c2, d2 = player_class_map(["蓝蜗牛", "木妖", "主角色"])
+    ck(c2 == {2} and d2 == {}, "老模型单「主角色」类：认人但不产方向", (c2, d2))
 
     class _FakeHit:
-        def __init__(self) -> None:
-            self.seen: List = []
-
-        def detect(self, frame, ts=None, mob_ids=None, roi_hint=None):
-            self.seen.append(roi_hint)
-            from core.matcher import DetectResult
-            return DetectResult(ts=ts or 0.0, player_dir="left",
-                                player_dir_score=0.9, player_dir_ms=10.0)
-
-        def close(self):
-            pass
-
-    fh = _FakeHit()
-    wk = DetectWorker(fh)
-    wk.submit(np.zeros((16, 16, 3), np.uint8), 1.0, mob_ids=set(), roi_hint=(700, 430))
-    r1 = wk.wait(2.0)
-    wk.close()
-    ck(fh.seen == [(700, 430)], "roi_hint 原样送进 detect（第二路才有锚点）", fh.seen)
-    ck(r1 is not None and r1.player_dir == "left",
-       "DetectResult.player_dir 透传给上层", getattr(r1, "player_dir", None))
-
-    class _FakeNoHint:
         def __init__(self) -> None:
             self.n = 0
 
         def detect(self, frame, ts=None, mob_ids=None):
             self.n += 1
             from core.matcher import DetectResult
-            return DetectResult(ts=ts or 0.0)
+            return DetectResult(ts=ts or 0.0, player_dir="left", player_dir_score=0.9)
 
         def close(self):
             pass
 
-    fh2 = _FakeNoHint()
-    wk2 = DetectWorker(fh2)
-    wk2.submit(np.zeros((16, 16, 3), np.uint8), 1.0, mob_ids=set(), roi_hint=(1, 2))
-    wk2.wait(2.0)
-    wk2.close()
-    ck(fh2.n == 1, "后端不认 roi_hint 时不传（模板后端不炸）", fh2.n)
+    fh = _FakeHit()
+    wk = DetectWorker(fh)
+    wk.submit(np.zeros((16, 16, 3), np.uint8), 1.0, mob_ids=set())
+    r1 = wk.wait(2.0)
+    wk.close()
+    ck(fh.n == 1 and r1 is not None and getattr(r1, "player_dir", None) == "left",
+       "单模型同批产出的 player_dir 经 worker 透传到上层",
+       (fh.n, getattr(r1, "player_dir", None)))
 
     fe = FacingEngine({})
     fe.current_facing = "right"
-    for d in ("right", "right", "left", "center"):
-        fe.note_visual(d, 0.9, 10.0)
-    vs = fe.visual_stats()
-    ck(vs["n"] == 4 and vs["agree"] == 2 and vs["cmp"] == 3,
-       "note_visual 计数：4 批 / 一致 2 / 可对照 3（center 不进分母）", vs)
-    ck(fe.current_facing == "right",
-       "旁路**不改** current_facing（接管是下一步，且要单独改 arbitrate）",
+    fe.note_visual("left", 0.9, now=100.0)
+    ck(fe.current_facing == "right", "单批不一致不改判（visual_stable=2）", fe.current_facing)
+    fe.note_visual("left", 0.9, now=100.1)
+    ck(fe.current_facing == "left" and fe.vis_flip == 1,
+       "连续两批同向 → 改判并计数", (fe.current_facing, fe.vis_flip))
+
+    fe = FacingEngine({})                       # 新引擎：连击计数必须是干净的
+    fe.current_facing = "right"
+    fe.note_visual("left", 0.9, now=200.0)      # 连击 1
+    fe.note_visual("left", 0.10, now=200.1)     # 分数不够 → 连击清零
+    fe.note_visual("left", 0.9, now=200.2)      # 重新从 1 开始（还没到 stable）
+    ck(fe.current_facing == "right", "低分批打断连击（不拿靠不住的分改判）",
        fe.current_facing)
+
+    fe.current_facing = "right"
+    fe.vis_flip = 0
+    fe.lock("right", 10.0, now=300.0)
+    for i in range(4):
+        fe.note_visual("left", 0.9, now=300.1 + i * 0.1)
+    ck(fe.current_facing == "right" and fe.vis_flip == 0,
+       "攻击锁窗内视觉一律不改（锁优先级最高）", fe.current_facing)
+
+    fe = FacingEngine({})
+    fe.current_facing = "right"
+    fe.note_dir(1)                              # 刚发键 → 保护窗
+    for i in range(4):
+        fe.note_visual("left", 0.9)
+    ck(fe.current_facing == "right", "发键后保护窗内不改（检测批次滞后 1~3 帧）",
+       fe.current_facing)
+
+    fe = FacingEngine({})
+    fe.current_facing = "right"
+    for i in range(4):
+        fe.note_visual("center", 0.95, now=500.0 + i * 0.1)
+    ck(fe.current_facing == "right", "背面视角（中）只冻结不改", fe.current_facing)
+
+    fe = FacingEngine({"visual_enable": False})
+    fe.current_facing = "right"
+    for i in range(4):
+        fe.note_visual("left", 0.9, now=700.0 + i * 0.1)
+    vs = fe.visual_stats()
+    ck(fe.current_facing == "right" and vs["n"] == 4,
+       "visual_enable=False 退回只统计（可一键关掉）", (fe.current_facing, vs["n"]))
     ck(fe.visual_stats()["n"] == 0, "visual_stats 默认清零（60s 一次一行）", "未清零")
 
     # ---------------------------------------------------------------- 汇总

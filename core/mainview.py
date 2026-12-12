@@ -401,11 +401,15 @@ class NametagModel:
 class FacingEngine:
     """02 §4：朝向状态 + §5 攻击动作锁。
 
-    2026-12-11 定稿：朝向**只有一个来源 —— 真正发出去的方向键**。
-      · 走位：`MotionController._set_dir` → `dir_hook` → `note_dir(intent)`
-      · 转身：`MotionController.face` → `face_hook` → `note_face(key)`
-      · 攻击：`CombatFSM._strike` 每刀 `lock(want, lock_sec)` 保护这一刀
-    视觉模板与运动学 `vx` 已删除，`arbitrate()` 只保留「锁中不动 + 人手按键」两条。
+    朝向来源与优先级（2026-12-12 定稿）：
+      ① **攻击锁**（最高）：`CombatFSM._strike` 每刀 `face(want)` → `lock(want, 0.45s)`，
+         锁窗内任何来源都不许改 —— 一刀挥出去必须是朝怪那一侧。
+      ② **发键回执**：`note_dir` / `note_face`。程序刚发过方向键，它就是最新真值。
+      ③ **视觉**（最低）：合并 YOLO 每批给的 `主角色_左/_右/_中`。只在「非锁期 +
+         距上次发键 > `visual_guard_sec`」时生效，且要连续 `visual_stable` 批一致、
+         分数 ≥ `visual_min_score` 才改判；`_中`（背面视角）一律冻结不改。
+         它补的正是 ② 的自证缺陷：人被怪击退、或人手按了键而程序没发键时，
+         ② 会一直是旧值。
     """
 
     def __init__(self, fcfg: Optional[dict] = None, tpl_dir: str = "") -> None:
@@ -417,17 +421,23 @@ class FacingEngine:
         self.current_facing = "right"
         self.confidence = 0.0
         self.lock_until = 0.0
+        self._cmd_ts = 0.0                  # 最近一次「发键回执」的时刻
 
-        # ---- 视觉旁路（2026-12-12）：只统计，不接管 current_facing ----------
-        # 第二路 YOLO（player_dir_v1）判出的主角色朝向，与「发键回执」对照打分。
-        # 一致率 ≥85% 才谈接管；接管要动 arbitrate()，那一步单独做。
+        # ---- 视觉朝向（2026-12-12 起参与仲裁，优先级最低）----------------
+        self.visual_enable = bool(c.get("visual_enable", True))
+        self.visual_stable = max(1, int(c.get("visual_stable", 2)))
+        self.visual_min_score = float(c.get("visual_min_score", 0.45))
+        self.visual_guard_sec = float(c.get("visual_guard_sec", 0.30))
+        self._vs_dir: Optional[str] = None   # 连击中的方向
+        self._vs_n = 0                       # 连了几批
         self.vis_n = 0
-        self.vis_agree = 0
+        self.vis_agree = 0                   # 批到手时与当时朝向相同（诊断口径）
+        self.vis_flip = 0                    # 视觉真的改判了几次
         self.vis_cnt = {"left": 0, "right": 0, "center": 0}
         self.vis_ms_sum = 0.0
         self.vis_ms_n = 0
 
-        # `tpl_dir` 只为不破坏构造函数签名而保留：视觉朝向已删除（2026-12-11）。
+        # `tpl_dir` 只为不破坏构造函数签名而保留：模板视觉已删除（2026-12-11）。
         _ = tpl_dir
 
     # ---------------- §5.2 攻击动作锁
@@ -443,6 +453,7 @@ class FacingEngine:
         dur = self.lock_sec if duration_sec is None else max(0.0, float(duration_sec))
         if facing in ("left", "right"):
             self.current_facing = facing
+            self._cmd_ts = t
         self.lock_until = max(self.lock_until, t + dur)
 
     def is_locked(self, now: Optional[float] = None) -> bool:
@@ -454,12 +465,11 @@ class FacingEngine:
                   ) -> Tuple[str, float, bool]:
         """返回 (facing, confidence, locked)。
 
-        2026-12-11 起朝向**只有一个来源**：真正发出去的方向键。
-          · 攻击：`CombatFSM._strike` 每刀 `face(want)` → `note_face()` 写值
-          · 走位：`MotionController._set_dir` → `dir_hook` → `note_dir()` 写值
-        两条都不经过画面、不经过系统键盘状态，因此不受采样频率影响。
+        朝向来源（2026-12-12 更新）：`note_dir` / `note_face` 的发键回执仍是主动来源，
+        `note_visual` 的 YOLO 方向在锁窗外做兜底改判（见 `note_visual` 的规则）。
+        这里只负责「锁中不动 + 人手按键立刻翻」。
 
-        删掉的两条旧通道及理由：
+        已删除的两条旧通道及理由：
           · 视觉模板：冒险岛角色左右贴图互为镜像，翻转匹配实测 0.68~0.80，
             已越过 min_score 0.60 —— 「错的那一侧」天然过线；ROI 又窄得没有
             位移搜索空间，分数退化成内容相似度。
@@ -487,8 +497,10 @@ class FacingEngine:
         """
         if intent > 0:
             self.current_facing, self.confidence = "right", 1.0
+            self._cmd_ts, self._vs_dir, self._vs_n = time.perf_counter(), None, 0
         elif intent < 0:
             self.current_facing, self.confidence = "left", 1.0
+            self._cmd_ts, self._vs_dir, self._vs_n = time.perf_counter(), None, 0
 
     def note_face(self, key: str, hold_sec: float = 0.03) -> None:
         """转身 tap 已经真发出去 → 朝向立刻等于该方向，并锁住 tap 生效窗口。
@@ -499,42 +511,70 @@ class FacingEngine:
         if key in ("left", "right"):
             self.lock(key, float(hold_sec) + 0.05)
 
-    # ---------------- 视觉旁路（2026-12-12）：只统计，不接管
+    # ---------------- 视觉朝向（2026-12-12 起参与仲裁，优先级最低）
     def note_visual(self, d: Optional[str], score: float = 0.0,
-                    ms: float = 0.0) -> None:
-        """第二路 YOLO 判出的主角色朝向：**只累计，不改 `current_facing`**。
+                    now: Optional[float] = None) -> None:
+        """合并 YOLO 判出的主角色朝向（`left/right/center`），每批一次。
 
-        为什么先只统计：模型左右有没有反还没被验证过（合成集里 `左` 与 `镜像(右)`
-        的 NCC 是 0.853，说明左右本就是镜像对，标签翻错一次就是全错）。先跑一局拿
-        一致率，≥85% 再谈接管 —— 接管要动 `arbitrate()`，风险完全不同。
+        仲裁规则（优先级从高到低）：
+          1. `t < lock_until`（攻击锁）→ 不动，连击清零；
+          2. 距上次发键 < `visual_guard_sec` → 不动（检测批次慢 1~3 帧，这窗口里
+             报的必然是转身前的旧朝向）；
+          3. `center`（背面视角）→ 冻结不改，只压低置信度；
+          4. 分数 < `visual_min_score` → 不动；
+          5. `left/right` 连续 `visual_stable` 批同向 → 改判 `current_facing`。
 
-        对照口径：检测批次比主循环慢 `dr.lag` 帧，刚转身那一两帧出现不一致是正常的
-        时间差，不是模型错；大面积左右颠倒才是。
-        `center`（背面视角）无法对照左右，只计入分布、不进一致率分母。
+        之所以需要它：发键回执是自证口径 —— 人被怪击退、或人手按了键而程序没发
+        键时，回执会一直停在旧值。视觉是唯一能看到「真实转身」的来源。
         """
         if d not in ("left", "right", "center"):
             return
+        t = time.perf_counter() if now is None else float(now)
         self.vis_n += 1
         self.vis_cnt[d] = self.vis_cnt.get(d, 0) + 1
-        if ms > 0:
-            self.vis_ms_sum += float(ms)
-            self.vis_ms_n += 1
-        if d == "center":
-            return
-        if d == self.current_facing:
+        if d != "center" and d == self.current_facing:
             self.vis_agree += 1
 
+        if not self.visual_enable:
+            return                                   # 退回 2026-12-11 口径：只统计
+        if t < self.lock_until:
+            self._vs_dir, self._vs_n = None, 0
+            return
+        if t - self._cmd_ts < self.visual_guard_sec:
+            self._vs_dir, self._vs_n = None, 0
+            return
+        if d == "center":
+            self._vs_dir, self._vs_n = None, 0
+            if score >= self.visual_min_score:       # 背面视角：冻结但不给高置信
+                self.confidence = min(self.confidence, 0.5)
+            return
+        if score < self.visual_min_score:
+            self._vs_dir, self._vs_n = None, 0
+            return
+        if d == self._vs_dir:
+            self._vs_n += 1
+        else:
+            self._vs_dir, self._vs_n = d, 1
+        if self._vs_n < self.visual_stable:
+            return
+        if d != self.current_facing:
+            self.vis_flip += 1
+            self.current_facing = d
+        self.confidence = max(self.confidence * 0.5, min(1.0, score))
+
     def visual_stats(self, reset: bool = True) -> dict:
-        """取走旁路统计（默认清零，供 60s 汇总一次一行）。"""
+        """取走视觉朝向统计（默认清零，供 60s 汇总一行）。"""
         n, ag = self.vis_n, self.vis_agree
         ctr = self.vis_cnt.get("center", 0)
         out = {"n": n, "agree": ag, "cnt": dict(self.vis_cnt),
                "cmp": max(0, n - ctr),        # 可对照的批数（去掉 center）
-               "center": ctr,
+               "center": ctr, "flip": self.vis_flip,
+               "enable": self.visual_enable,
                "ms": (self.vis_ms_sum / self.vis_ms_n) if self.vis_ms_n else 0.0}
         if reset:
             self.vis_n = 0
             self.vis_agree = 0
+            self.vis_flip = 0
             self.vis_cnt = {"left": 0, "right": 0, "center": 0}
             self.vis_ms_sum = 0.0
             self.vis_ms_n = 0

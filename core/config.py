@@ -247,8 +247,8 @@ DEFAULTS: dict = {
         # 否则按全身竖框，脚底=底边向上 45px。
         "nametag_template": "assets/templates/player_nametag.png",
         # 2026-12-11：朝向模板（facing_templates）与视觉门限（min_score / min_margin /
-        # trap_low / roi_pad / key_bonus）全部删除 —— 视觉通道已移除。
-        # 朝向只认发键回执：走位 note_dir / 转身 note_face。
+        # trap_low / roi_pad / key_bonus）全部删除 —— 模板视觉通道已移除。
+        # 朝向来源：发键回执（走位 note_dir / 转身 note_face）+ 合并 YOLO 方向兜底。
         "facing": {
             # §4.3 手动按键旁路：人手按了方向键就直接翻。仅对人手有效，
             # 板子发的 30ms tap 是否进系统键盘队列未实测，程序自身发键走发键回执。
@@ -256,6 +256,13 @@ DEFAULTS: dict = {
             # §4.3 只在游戏窗口前台时才采信方向键（2026-12-10 补上，原来注释承诺
             # 了 key_focus_only 但代码直接 GetAsyncKeyState，别处按一下就把朝向带偏）
             "key_focus_only": True,
+            # ---- YOLO 方向兜底（2026-12-12 接管，优先级在攻击锁之下）----------
+            # 模型每批给一个 左/右/中；连续 visual_stable 批同向、分数过线、
+            # 且不在攻击锁窗与发键后的保护窗内，才改 current_facing。
+            "visual_enable": True,
+            "visual_stable": 2,        # 连续几批一致才改判（1 = 单批即改，别用）
+            "visual_min_score": 0.45,  # 单批置信下限
+            "visual_guard_sec": 0.30,  # 刚发过方向键的保护窗（检测批次慢 1~3 帧）
         },
         "attack_lock_sec": 0.45,     # §5.2 挥刀/施法期间锁朝向
         "color_fp": {"hue_tol": 18, "sat_min": 25, "sat_drop": 75,
@@ -385,10 +392,13 @@ DEFAULTS: dict = {
     # 训练：  tools/train_yolo.py（--data 指向套件产出的 data.yaml，训完自动拷 .pt + classes.json）
     # 对拍：  tools/probe_yolo.py（同一批帧跑前后端，比命中数/框 IoU/单批耗时）
     "yolo": {
-        "weights": os.path.join(ROOT, "models", "mob_wz_v7.pt"),
+        # 2026-12-12 起只有一个模型：怪 + 主角色三方向合并（5 类）。
+        # 训练集只覆盖东部岩山Ⅴ(101030404)：斧木妖 1130100 / 黑斧木妖 2130100。
+        # 换图要重新训（mob_wz_v7 那 9 类已退役，不再加载）。
+        "weights": os.path.join(ROOT, "models", "player_dir_v2.pt"),
         # class_id → mob_id 的唯一真值，跟权重一起由 train_yolo.py 复制。
         # 不为 None 时优先读它，否则用 <权重同名>.classes.json
-        "classes": os.path.join(ROOT, "models", "mob_wz_v7.classes.json"),
+        "classes": os.path.join(ROOT, "models", "player_dir_v2.classes.json"),
         # 960 而不是 640：本图怪 34~64px，1366 宽缩到 640 后只剩 16~30px，
         # 小目标会漏。960 时 24~45px。实测速度见 probe_yolo 报告。
         "imgsz": 960,
@@ -398,19 +408,6 @@ DEFAULTS: dict = {
         # auto / cpu / dml / cuda。auto 会在 DML→CUDA→CPU 里挑第一个可用的。
         # 本机当前 onnxruntime 只有 CPU EP，auto 会落到 CPU（实测见 report）。
         "provider": "auto",
-        # ---- 第二路：主角色三方向（2026-12-12 方案 A，**旁路只读**）----------
-        # 独立权重、独立类别表，跟上面 10 类 mob_wz_v7 **毫无关系**：
-        # player_dir_v1 是 5 类（斧木妖/黑斧木妖/主角色_左/_右/_中），类号 2/3/4
-        # 才是方向。yolo_matcher 按名字认类，不硬编码类号。
-        # 当前阶段只把结果喂给 FacingEngine.note_visual() 记一致率，**不改朝向**；
-        # 一致率 ≥85% 再谈接管 arbitrate()（那一步单独改，风险不同）。
-        # 关掉（False）= 连这个模型都不加载，行为与改造前完全一致。
-        "player_dir_enable": False,
-        "player_dir_weights": os.path.join(ROOT, "models", "player_dir_v1.pt"),
-        # ROI 边长：实测 256/320/480 都是 ~10.4ms（固定调度开销），取中间值；
-        # 再大只会多算背景，因为主角色本体名义尺寸 27×39。
-        "player_dir_imgsz": 320,
-        "player_dir_conf": 0.25,
     },
 
     # ---------------- L3 MOT（03 §5~§7） ----------------

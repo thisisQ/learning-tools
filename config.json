@@ -63,8 +63,8 @@
     "active": "melee"
   },
   "yolo": {
-    "weights": "E:/wbspace/newtools/models/mob_wz_v7.pt",
-    "classes": "E:/wbspace/newtools/models/mob_wz_v7.classes.json",
+    "weights": "E:/wbspace/newtools/models/player_dir_v2.pt",
+    "classes": "E:/wbspace/newtools/models/player_dir_v2.classes.json",
     "imgsz": 960,
     "conf": 0.25,
     "iou": 0.45,

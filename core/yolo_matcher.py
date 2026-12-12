@@ -33,7 +33,7 @@ import json
 import os
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 
@@ -46,6 +46,34 @@ class _Tpl:
     """占位模板：`engine.py` 只用 mob_id 和 name，不碰 frames。"""
     mob_id: int
     name: str
+
+
+_DIR_TAILS = (("left", ("_左", "_left", "左")),
+              ("right", ("_右", "_right", "右")),
+              ("center", ("_中", "_center", "中")))
+
+
+def player_class_map(names) -> Tuple[set, Dict[int, str]]:
+    """从类别名里认出「哪些类是人」和「哪个类是什么方向」。
+
+    2026-12-12 起模型是合并的：0/1 是怪，2/3/4 是 主角色_左/_右/_中。
+    类号一律按**名字**认，不硬编码 —— 换数据集顺序变了也不会静默认错人。
+    单独抽出来是为了自测能在不加载权重的前提下验这套映射。
+
+    返回 (玩家类号集合, {类号: left/right/center})。老模型只有一个「主角色」
+    类（无方向）时，第二个返回空 dict —— 那时 `player_dir` 恒为 None。
+    """
+    cids = set()
+    dirs: Dict[int, str] = {}
+    for i, nm in enumerate(names or ()):
+        s = str(nm)
+        if s in ("主角色", "player") or s.startswith("主角色"):
+            cids.add(i)
+            for k, tails in _DIR_TAILS:
+                if s.endswith(tails):
+                    dirs[i] = k
+                    break
+    return cids, dirs
 
 
 def _resolve_weights(yc: dict, model_path: Optional[str]) -> str:
@@ -99,12 +127,9 @@ class YoloMatcher:
             self.names = list(d.get("names") or [])
         if not self.mob_ids:
             raise RuntimeError("缺 class 映射：%s（tools/train_yolo.py 会一起导出）" % cpath)
-        # 「主角色」类号跟着 label 名走，不硬编码 7 —— 类顺序变了也不会静默认错人
-        self.player_cid = -1
-        for i, nm in enumerate(self.names):
-            if nm in ("主角色", "player"):
-                self.player_cid = i
-                break
+        # 玩家类号跟 label 名字走，不硬编码 —— 类顺序变了也不会静默认错人。
+        # 2026-12-12 起模型是合并的：0/1 是怪，2/3/4 是 主角色_左/_右/_中（三个都是人）。
+        self.player_cids, self.dir_of_cid = player_class_map(self.names)
         self.templates = [_Tpl(mid, nm) for mid, nm in
                           zip(self.mob_ids, self.names + [""] * len(self.mob_ids))]
 
@@ -134,18 +159,6 @@ class YoloMatcher:
         # 预热：第一次前向要做 CUDA context / kernel 编译，不能让实机第一帧背这个开销
         self._warm()
 
-        # ---- 第二路：主角色三方向（旁路，2026-12-12 用户拍板方案 A）--------
-        # **只统计，不参与决策**：结果写进 `DetectResult.player_dir`，由上层喂给
-        # `FacingEngine.note_visual()` 记一致率。开关默认关，关着连模型都不加载。
-        self.dir_model = None
-        self.dir_cids: Dict[str, int] = {}
-        self.dir_enable = bool(yc.get("player_dir_enable", False))
-        self.dir_imgsz = int(yc.get("player_dir_imgsz", 320))
-        self.dir_conf = float(yc.get("player_dir_conf", 0.25))
-        self.dir_fail = 0
-        if self.dir_enable:
-            self._load_dir_model(yc)
-
     # ---------------------------------------------------------------- 内部
 
     def _predict_raw(self, img: np.ndarray):
@@ -167,96 +180,6 @@ class YoloMatcher:
         except Exception as e:
             self._warned.append("warmup: %r" % e)
 
-    # ------------------------------------------------- 第二路：主角色朝向（旁路）
-    def _load_dir_model(self, yc: dict) -> None:
-        """加载主角色三方向权重。**类别表必须读它自己的 classes.json**。
-
-        `player_dir_v1` 的 0/1 是斧木妖/黑斧木妖，2/3/4 才是 主角色_左/_右/_中，
-        与 `mob_wz_v7` 的 9 类顺序毫无关系 —— 混用会把「蓝蜗牛」当成「主角色_左」。
-        所以类号按**名字**认，且只认这个文件自己的表；读不到三方向就整体关掉，
-        不退回 v7 的类号（宁可没数据，也不要错数据）。
-        """
-        w = str(yc.get("player_dir_weights") or "")
-        if not w or not os.path.isfile(w):
-            self._warned.append("player_dir 权重不存在：%r → 旁路关闭" % w)
-            self.dir_enable = False
-            return
-        cp = os.path.splitext(w)[0] + ".classes.json"
-        names: List[str] = []
-        if os.path.isfile(cp):
-            try:
-                with open(cp, encoding="utf-8") as f:
-                    names = list(json.load(f).get("names") or [])
-            except Exception as e:
-                self._warned.append("player_dir classes.json 读失败：%r" % e)
-        want = {"left": ("_左", "_left", "左"),
-                "right": ("_右", "_right", "右"),
-                "center": ("_中", "_center", "中")}
-        for i, nm in enumerate(names):
-            for k, tails in want.items():
-                if k not in self.dir_cids and str(nm).endswith(tails):
-                    self.dir_cids[k] = i
-        if len(self.dir_cids) < 3:
-            self._warned.append("player_dir 只认出 %d/3 个方向类（%s）→ 旁路关闭"
-                                % (len(self.dir_cids), cp))
-            self.dir_enable = False
-            self.dir_cids = {}
-            return
-        try:
-            from ultralytics import YOLO
-            self.dir_model = YOLO(w)
-            dummy = np.zeros((self.dir_imgsz, self.dir_imgsz, 3), np.uint8)
-            self.dir_model.predict(dummy, imgsz=self.dir_imgsz, device=self.device,
-                                   verbose=False)
-        except Exception as e:
-            self._warned.append("player_dir 加载失败：%r → 旁路关闭" % e)
-            self.dir_model = None
-            self.dir_enable = False
-
-    def _predict_dir(self, frame: np.ndarray, det=None,
-                     hint: Optional[Tuple[int, int]] = None
-                     ) -> Tuple[Optional[str], float, float]:
-        """按锚点裁 `dir_imgsz` 见方跑第二路，返回 (方向, 分数, 耗时ms)。
-
-        锚点优先级：先主视口给的 `hint`（`MainViewResult.player_pos`，名字牌路径，
-        就是身体中心），没有才退回 v7 的主角色框 —— 实测 v7 的「主角色」类会整帧
-        漏（9:59 那帧 10 个框全是怪、人完全没框到），只靠它当锚，旁路会大段没数据。
-        """
-        if self.dir_model is None:
-            return None, 0.0, 0.0
-        H, W = frame.shape[:2]
-        if hint is not None:
-            cx, cy = int(hint[0]), int(hint[1])
-        elif det is not None:
-            bx, by, bw, bh = det.box
-            cx, cy = int(bx + bw / 2), int(by + bh / 2)
-        else:
-            return None, 0.0, 0.0
-        half = self.dir_imgsz // 2
-        x0 = max(0, min(W - 1, cx - half))
-        y0 = max(0, min(H - 1, cy - half))
-        x1 = min(W, x0 + self.dir_imgsz)
-        y1 = min(H, y0 + self.dir_imgsz)
-        roi = frame[y0:y1, x0:x1]
-        if roi.size == 0 or roi.shape[0] < 8 or roi.shape[1] < 8:
-            return None, 0.0, 0.0
-        t0 = time.perf_counter()
-        r = self.dir_model.predict(roi, imgsz=self.dir_imgsz, conf=self.dir_conf,
-                                   iou=self.iou, max_det=8, device=self.device,
-                                   verbose=False)[0]
-        ms = (time.perf_counter() - t0) * 1000.0
-        boxes = getattr(r, "boxes", None)
-        if boxes is None or len(boxes) == 0:
-            return None, 0.0, ms
-        cl = boxes.cls.detach().cpu().numpy().astype(np.int64)
-        cf = boxes.conf.detach().cpu().numpy().astype(np.float64)
-        for i in np.argsort(-cf):                     # 按分取第一个落在三方向类里的
-            cid = int(cl[i])
-            for k, kc in self.dir_cids.items():
-                if cid == kc:
-                    return k, float(cf[i]), ms
-        return None, 0.0, ms
-
     def _excluded(self, cx: float, cy: float, W: int, H: int) -> bool:
         if not self.exclude_ui:
             return False
@@ -269,8 +192,7 @@ class YoloMatcher:
     # ---------------------------------------------------------------- 主流程
 
     def detect(self, frame: np.ndarray, ts: Optional[float] = None,
-               mob_ids: Optional[set] = None,
-               roi_hint: Optional[Tuple[int, int]] = None) -> DetectResult:
+               mob_ids: Optional[set] = None) -> DetectResult:
         t0 = time.perf_counter()
         res = DetectResult(ts=time.perf_counter() if ts is None else float(ts))
         # ultralytics 对空数组 / 尺寸为 0 的帧会**抛 ValueError**（不是返回空结果），
@@ -286,13 +208,6 @@ class YoloMatcher:
         if n == 0:
             # conf 已在 ultralytics 内部过滤，拿不到「未过阈值的最高分」，
             # 诊断字段给 0（旧实现能读到，但只用于对照 gate，不影响逻辑）
-            if self.dir_model is not None and roi_hint is not None:
-                # 一帧都没框到时，靠主视口给的人物中心仍然可以判方向
-                try:
-                    d, sc, ms = self._predict_dir(frame, None, roi_hint)
-                    res.player_dir, res.player_dir_score, res.player_dir_ms = d, sc, ms
-                except Exception as e:
-                    self._warned.append("player_dir(hint): %r" % e)
             res.total_ms = (time.perf_counter() - t0) * 1000.0
             res.coarse_peak = 0.0
             self.last = res
@@ -309,6 +224,8 @@ class YoloMatcher:
 
         out: List[Detection] = []
         plist: List[Detection] = []
+        best_dir: Optional[str] = None          # 同一批里最高分人物框的方向
+        best_dir_score = 0.0
         want = mob_ids
         for i in order:
             cid = int(cl[i])
@@ -320,18 +237,22 @@ class YoloMatcher:
             w, h = bx2 - bx1, by2 - by1
             if w < 6 or h < 6:                       # 贴边被裁废的框
                 continue
-            # ---- 「主角色」单独分流（2026-12-11）
+            # ---- 主角色单独分流（2026-12-11 起；2026-12-12 变成三个方向类）
             # 三处必须绕开：① mob_ids 过滤（人不在刷怪名单）；② UI 屏蔽区
             # （人走到画面下沿 10% 时框心会落进去，丢一整帧就丢定位）；
             # ③ max_det 上限（怪多时不能把人物挤掉）。
-            if self.player_cid >= 0 and cid == self.player_cid:
+            if cid in self.player_cids:
                 nm = self.names[cid] if cid < len(self.names) else "主角色"
+                sc = float(cf[i])
                 plist.append(Detection(
                     mob_id=mid, name=nm,
                     box=(int(round(bx1)), int(round(by1)),
                          int(round(w)), int(round(h))),
-                    score=float(cf[i]), corr=float(cf[i]), anchor=(0, 0),
+                    score=sc, corr=sc, anchor=(0, 0),
                 ))
+                d = self.dir_of_cid.get(cid)
+                if d and sc > best_dir_score:
+                    best_dir, best_dir_score = d, sc
                 continue
             if len(out) >= self.max_det:
                 continue                             # 不 break：后面可能还有主角色
@@ -349,17 +270,9 @@ class YoloMatcher:
 
         plist.sort(key=lambda d: -d.score)
         res.player_dets = plist[:4]
-        # 旁路：有锚点才跑第二路（每批一次，耗时进 player_dir_ms）。
-        # 锚点优先用主视口给的人物中心，退回 v7 主角色框。
-        if self.dir_model is not None and (roi_hint is not None or plist):
-            try:
-                d, sc, ms = self._predict_dir(frame, plist[0] if plist else None,
-                                              roi_hint)
-                res.player_dir, res.player_dir_score, res.player_dir_ms = d, sc, ms
-            except Exception as e:
-                self.dir_fail += 1
-                self._warned.append("player_dir: %r → 旁路关闭" % e)
-                self.dir_model = None
+        # 朝向与怪来自**同一次前向**（2026-12-12 合并模型）：取本批分数最高的
+        # 人物框的类名后缀。不再有第二路 ROI 推理，也没有「v7 漏人就没方向」这个坑。
+        res.player_dir, res.player_dir_score = best_dir, best_dir_score
         res.detections = out
         res.verified = len(out)
         res.total_ms = (time.perf_counter() - t0) * 1000.0

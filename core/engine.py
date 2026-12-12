@@ -662,18 +662,19 @@ class VisionEngine:
                            prev_rescued)
                 self.log("[人] " + _miss_text("快照", frame_total, miss_total,
                                               miss_why, prev_rescued))
-                # 旁路：模型方向 vs 发键回执（2026-12-12 方案 A 第一阶段）。
-                # 一致率 = agree / cmp，cmp 已去掉 center（背面视角无法对照左右）。
+                # 朝向来源统计（2026-12-12 起模型方向已接管 current_facing）。
+                # 一致率 = agree / cmp 是「批到时模型与当时朝向相同」的比例，
+                # 接管后它会自然升高；改判次数才是这条路真正干活的量。
                 try:
                     vs = self.mv.facing.visual_stats()
                     if vs["n"]:
                         _c = vs["cnt"]
                         _pct = (100.0 * vs["agree"] / vs["cmp"]) if vs["cmp"] else 0.0
-                        self.log("[向] 模型方向 左%d 右%d 中%d | 与发键一致 %d/%d = %.0f%%"
-                                 " | %.1fms/批"
+                        self.log("[向] 模型方向 左%d 右%d 中%d | 批到时一致 %d/%d = %.0f%%"
+                                 " | 改判 %d 次"
                                  % (_c.get("left", 0), _c.get("right", 0),
                                     _c.get("center", 0), vs["agree"], vs["cmp"],
-                                    _pct, vs["ms"]))
+                                    _pct, vs.get("flip", 0)))
                 except Exception as e:
                     self.log("[向] 汇总异常: %s" % e)
             if getattr(self.mv, "last_reload", ""):
@@ -728,8 +729,7 @@ class VisionEngine:
                 # `CombatEngine.start()` 的 `wait_ready()` 会一直等第一帧 WorldState。
                 ids = self.map_mobs if self.mapid is not None else set()
                 self.active["ids"] = ids
-                self.worker.submit(frame, t, mob_ids=ids,
-                                   roi_hint=getattr(res, "player_pos", None))
+                self.worker.submit(frame, t, mob_ids=ids)
                 dr = self.worker.poll()
                 if dr is not None and not dr.error:
                     # YOLO 第 8 类「主角色」：每批交给 MainViewDetector 更新基准/兜底。
@@ -742,17 +742,16 @@ class VisionEngine:
                             self.mv.update_player_from_yolo(pdets, t)
                         except Exception as e:
                             self.log("[视] 主角色(YOLO)异常: %s" % e)
-                    # 旁路：第二路 YOLO 判的主角色朝向，**只统计不改 ws.facing**
-                    # （2026-12-12 方案 A 第一阶段）。挂在这里天然按批计数：
-                    # 只有「有新批次且无错」才会走到，extrapolate 补帧不会重复刷。
+                    # 合并模型同批给出的人物朝向（2026-12-12 接管）：锁窗内不动，
+                    # 锁外连续两批一致且分数够才改 current_facing。挂在这里天然按批
+                    # 计数 —— 只有「有新批次且无错」才会走到，extrapolate 补帧不重复刷。
                     pdir = getattr(dr, "player_dir", None)
                     if pdir:
                         try:
                             self.mv.facing.note_visual(
-                                pdir, getattr(dr, "player_dir_score", 0.0),
-                                getattr(dr, "player_dir_ms", 0.0))
+                                pdir, getattr(dr, "player_dir_score", 0.0))
                         except Exception as e:
-                            self.log("[向] 旁路统计异常: %s" % e)
+                            self.log("[向] 视觉朝向异常: %s" % e)
                     if self.mapid is not None:
                         # 先滤掉「玩家自己被检成怪」的框再用（2026-12-11）：
                         # 不滤的话它会成为最近目标，走位/出手全对着自己脚下。
