@@ -158,6 +158,11 @@ def make_cfg(**kw) -> dict:
     # 自测不能跟着用户当前选的模式走：config.json 里 patrol.mode 一旦是 hold，
     # 逼近/跨层这类平台模式的断言会连带变红（实测用户切定点后 3 条误报）。
     cfg.setdefault("patrol", {})["mode"] = "platform"
+    # 同理：`attack_mode` 实跑默认是 hold（2026-12-12 用户拍板），但 §5.2 那批
+    # 「转身 → 出刀」的断言写的是 tap 的按键序列（原子 PRESS）。这里钉死 tap 作
+    # 自测基线，hold 分支由 §5.3 显式传 `attack_mode="hold"` —— 两套语义分开验，
+    # 不要让默认值变化去污染另一套用例。
+    cfg.setdefault("combat", {})["attack_mode"] = "tap"
     for k, v in kw.items():
         if k == "patrol":
             cfg["patrol"].update(v or {})
@@ -1240,8 +1245,16 @@ def _test_states(ck: Check) -> None:
     #     按住 3s 数刀，离线无法断言（用户拍板：先验再切默认值）。
     print("\n§5.3 长按连击（attack_mode=hold）")
 
-    def _mk_hold():
-        f, b, d, _p = _mk_fsm(attack_mode="hold")
+    def _mk_hold(protect: float = 0.12, miss: int = 3):
+        """hold 用例的公共壳。
+
+        `protect` / `miss` 显式传值（不是实跑默认）：§5.3 后面几条断言要验
+        「保护窗挡得住单帧抖动」「连续 3 拍才退」这两个**旧旋钮行为**，
+        而实跑默认已改成 `miss=1 / protect=0`（当拍立即松，2026-12-12 用户要求）。
+        默认值本身由末尾那组独立断言钉住，不靠这里。
+        """
+        f, b, d, _p = _mk_fsm(attack_mode="hold",
+                              hold_protect_sec=protect, hold_miss_frames=miss)
         f.log = lambda s: None
         f.lock_facing = lambda want, sec: None
         f.state = BotState.ATTACKING
@@ -1336,10 +1349,101 @@ def _test_states(ck: Check) -> None:
                           relative_direction="left"), facing=1)
     dZ.clear()
     fsmZ.tick()
-    ck(fsmZ.attack_mode == "tap", "默认 attack_mode 仍是 tap（安全侧）", fsmZ.attack_mode)
+    # 实跑默认必须是 hold（2026-12-12 用户拍板：拟人优先，真人打怪就是按住不放）。
+    # 注意这断言读 **DEFAULTS**，不经过 make_cfg（后者为自测基线钉死 tap）。
+    from core import config as _C
+    ck(_C.DEFAULTS["combat"]["attack_mode"] == "hold",
+       "配置默认 attack_mode = hold（拟人优先）",
+       _C.DEFAULTS["combat"]["attack_mode"])
+    ck(fsmZ.attack_mode == "tap", "自测基线仍是 tap（两套用例分开验）", fsmZ.attack_mode)
     ck(("tap", "ctrl") in dZ.seq() and ("down", "ctrl") not in dZ.seq()
        and fsmZ._atk_down is False,
        "tap 模式照旧走原子 PRESS，不留下按住状态", dZ.seq())
+
+    # ---- hold 的实跑默认值（2026-12-12 用户要求「怪死/盒内无怪立即松」）----
+    fsmV, _bV, _dV, _pV = _mk_fsm(attack_mode="hold")
+    ck(fsmV.hold_miss_n == 1, "默认 hold_miss_frames=1（当拍就松，不拖）",
+       fsmV.hold_miss_n)
+    ck(fsmV.hold_protect == 0.0, "默认 hold_protect_sec=0（不保护，与立即松一致）",
+       fsmV.hold_protect)
+    ck(abs(fsmV.hold_refresh - 0.45) < 1e-9, "默认 hold_refresh_sec=0.45（< 固件 2.0s 看门狗）",
+       fsmV.hold_refresh)
+    # 打出默认值 ← 出盒当拍就退态并放键（不靠 _mk_hold 的 miss=3 那套旧旋钮）
+    fsmV.log = lambda s: None
+    fsmV.lock_facing = lambda w, s: None
+    fsmV.state = BotState.ATTACKING
+    fsmV.attack_cd_until = 0.0
+    fsmV._atk_down = True
+    fsmV._atk_dir = "right"
+    fsmV._atk_t0 = time.perf_counter() - 1.0
+    boxV = {}
+    fsmV._read = lambda: WorldState(
+        now=time.perf_counter(), player_xy=(100.0, 398.0), world_pos=(0.0, 400.0),
+        facing=1, attack_rect=(60.0, 350.0, 400.0, 460.0),
+        rear_rect=(60.0, 350.0, 400.0, 460.0),
+        target=_tgt(anchor=(2000, 440), distance=120, relative_direction="right"),
+        player_found=True)
+    _dV.clear()
+    fsmV.tick()
+    ck(fsmV.state is not BotState.ATTACKING and fsmV._atk_down is False
+       and ("up", "ctrl") in _dV.seq(),
+       "hold_miss_frames=1：盒内无怪当拍就退态并松键", (fsmV.state, _dV.seq()[-3:]))
+
+    # ---- 位置安全门（2026-12-12 用户要求：别当木桩）---------------------
+    # 定点：偏离 > break(120) 松手；回到 ≤ resume(60) 才解除。中间那 60px 是滞回带。
+    fsmG, _bG, dG, _pG = _mk_fsm(attack_mode="hold", hold_protect_sec=0.0,
+                                 hold_miss_frames=1)
+    fsmG.log = lambda s: None
+    fsmG.mode = "hold"
+    fsmG.anchor = {"x": 0.0, "y": 0.0, "pid": None}
+    fsmG._atk_down = True
+    fsmG._atk_dir = "right"
+    fsmG._atk_t0 = time.perf_counter()
+
+    def _wg(x: float, pid=None):
+        return WorldState(now=time.perf_counter(), world_pos=(float(x), 0.0),
+                          player_xy=(160.0, 398.0), platform_id=pid,
+                          player_found=True)
+
+    dG.clear()
+    ck(fsmG._pos_blocked(_wg(150.0)) is True,
+       "定点偏离 150px > break 120 → 守卫触发", fsmG._pos_guard)
+    ck(("up", "ctrl") in dG.seq() and fsmG._atk_down is False,
+       "越界立刻松攻击键（不是只记个标志）", dG.seq())
+    ck(fsmG._rel_cnt.get("out_of_anchor") == 1,
+       "放键原因 out_of_anchor 进统计", dict(fsmG._rel_cnt))
+    ck(fsmG._pos_blocked(_wg(80.0)) is True,
+       "回到 80px（在 break 与 resume 之间）仍算不安全 → 继续撤退（滞回）",
+       fsmG._pos_guard)
+    ck(fsmG._pos_blocked(_wg(50.0)) is False,
+       "回到 50px ≤ resume 60 → 解除守卫，允许重新开打", fsmG._pos_guard)
+
+    # 平台：距边 < 25 松手；回到 ≥ 55 才解除
+    fsmP, _bP, dP, _pP = _mk_fsm(attack_mode="hold")
+    fsmP.log = lambda s: None
+    fsmP.mode = "platform"
+    fsmP.anchor = None
+    fsmP.topo = SimpleNamespace(_by_id={5: SimpleNamespace(x_min=0.0, x_max=400.0)})
+    fsmP._atk_down = True
+    fsmP._atk_t0 = time.perf_counter()
+    dP.clear()
+    ck(fsmP._pos_blocked(_wg(10.0, pid=5)) is True,
+       "距平台左边 10px < break 25 → 松手（防被顶下平台）", fsmP._pos_guard)
+    ck(fsmP._rel_cnt.get("plat_edge") == 1, "放键原因 plat_edge 进统计",
+       dict(fsmP._rel_cnt))
+    ck(fsmP._pos_blocked(_wg(30.0, pid=5)) is True,
+       "回到 30px（< resume 55）仍不安全", fsmP._pos_guard)
+    ck(fsmP._pos_blocked(_wg(60.0, pid=5)) is False,
+       "回到 60px ≥ resume 55 → 解除", fsmP._pos_guard)
+
+    # 配置写反（resume ≥ break）不许变成单阈值 —— 自动折半/加倍，保证一定有余量
+    fsmQ, _bQ, _dQ, _pQ = _mk_fsm(attack_mode="hold", hold_drift_break=100.0,
+                                  hold_drift_resume=100.0, hold_edge_break=25.0,
+                                  hold_edge_resume=25.0)
+    ck(abs(fsmQ.drift_resume - 50.0) < 0.01,
+       "drift_resume ≥ break 时自动折半（否则边界线鬼畜）", fsmQ.drift_resume)
+    ck(abs(fsmQ.edge_resume - 50.0) < 0.01,
+       "edge_resume ≤ break 时自动 2×（保证留出滞回带）", fsmQ.edge_resume)
 
 
 def _test_hold(ck: Check) -> None:

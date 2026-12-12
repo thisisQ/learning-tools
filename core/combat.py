@@ -59,32 +59,33 @@ _FACE_FACT_TTL = 1.5
 
 # ---- 长按连击（2026-12-12，文档外补丁，用户拍板 4）-----------------------
 # 05 §5.2 只写了「瞬时 tap 攻击」。hold 是新增路径，由 `combat.attack_mode`
-# 开关选择，默认 **tap**（用户 2026-12-12 拍板 1：默认不动，等实机验完长按
-# 真能连击再由用户拍板切 hold）。
+# 开关选择，**默认 hold**（2026-12-12 用户拍板：拟人优先 —— 真人打怪就是按住不放）。
 #
 # 为什么值得做：tap 模式下 `attack_delay` 是我们**猜**的技能后摇（0.35），
-# 若客户端真实连击间隔更长，这一刀按下去时客户端还在播上一刀的动作 → 按键被吞。
-# 表现就是「一顿一顿」——一顿 = 一次被吞的键 + 白等一个 cd。hold 把节奏交还
-# 客户端，脚本侧 0ms 干预，不再抢跑吃吞键。
+# 换武器/攻速变化就失效，而且每 0.35s 敲一下键本身就不像人。hold 把节奏交还
+# 客户端，脚本侧 0ms 干预，也不再需要知道任何攻速参数。
 #
-# **未验证的前提**：冒险岛客户端「按住攻击键是否自动连续出手」。这条只能实机看
-# （按住 3s 数刀数）。在验证通过前不许把默认值改成 hold —— 万一不连击，
-# 那是最糟的失效方式（站着按住键一动不动，日志还全是正常起手）。
+# **前提已实机验证**（2026-12-12 探针，`tools/probe_hold_attack.py`）：
+#   按住 1.9s、只发 1 条 KD → 挥 3 刀（0.63s/刀）
+#   按住 3.0s、发 7 条 KD   → 挥 4 刀（0.75s/刀）
+# 补键数量几乎不影响节奏 → 客户端确实认「按住」会自己连击，前提成立。
+# 已知代价：0.63~0.75s/刀 比 tap 的 0.36~0.44s 慢 40~70%，用户明确接受。
 
-# 续命周期。固件 `code.py:WATCHDOG = 2.0`，超过 2s 没收到任何命令就对所有按下的
-# 键 `release_all()`。**必须与 core/motion.py 的 `_REFRESH_SEC` 保持一致**（那里
-# 走位/爬绳/滑绳三处都用它续命），否则同一个固件两套节奏，改一处忘另一处最难查。
+# 续命周期**默认值**（配置项 `combat.hold_refresh_sec`）。固件 `code.py:WATCHDOG = 2.0`，
+# 超过 2s 没收到任何命令就对所有按下的键 `release_all()`。**必须与 core/motion.py 的
+# `_REFRESH_SEC` 保持一致**（那里走位/爬绳/滑绳三处都用它续命），否则同一个固件两套
+# 节奏，改一处忘另一处最难查。
 _ATK_REFRESH_SEC = 0.45
 
-# 长按模式下「连续多少拍不在盒里」才允许退态（40Hz → 3 拍 ≈ 75ms）。
-# 视觉 30fps、`in_box_now` 用当拍锚点现算，锚点漂 1px 就能让判定翻脸；单拍翻脸就
-# 断按的代价是 KU + 30ms face + 70ms turn_wait + KD ≈ 100ms 断档，比 tap 一次断态
-# 更贵而且会反复。用户 2026-12-12 拍板 2：先按 3 跑，看 60s 日志的「缺帧退态」数微调。
-_ATK_MISS_N = 3
+# 长按模式下「连续多少拍不在盒里」才允许退态**默认值**（配置项 `combat.hold_miss_frames`）。
+# 40Hz → 1 拍 = 25ms。**默认 1 = 当拍就松**（2026-12-12 用户要求：怪死 / 盒内无怪立即松开）。
+# 若实机出现目标框单帧抖动导致反复断按，把这个数调到 2~3（50~75ms）即可抗抖。
+_ATK_MISS_N = 1
 
-# 起手后这么久之内绝不因「出盒」退态（第二道保险，与 `_ATK_MISS_N` 重叠但更直观：
-# 起手那一瞬锚点最可能抖，而这一刀还没打完）。
-_ATK_PROTECT_SEC = 0.12
+# 起手保护窗**默认值**（配置项 `combat.hold_protect_sec`）。0 = 不做保护，与
+# `_ATK_MISS_N = 1` 的「立即松」一致；只有把 miss 调大、又想额外防起手首帧锚点
+# 微抖时才设 0.10~0.12。
+_ATK_PROTECT_SEC = 0.0
 
 # 「值不值得走过去」的平台边界余量（04 §8 同层才追）。
 #
@@ -1004,11 +1005,46 @@ class CombatFSM:
         self._turn_skips = 0            # 自上次汇总以来「省掉转身」的刀数（观测判据用）
         # ---- 长按连击状态（2026-12-12）。全部只在 `attack_mode == "hold"` 下有意义，
         # tap 模式下恒为「未按 / 0」，但放键出口 `_release_attack()` 两模式共用。
-        self.attack_mode = str(cb.get("attack_mode", "tap") or "tap").strip().lower()
+        self.attack_mode = str(cb.get("attack_mode", "hold") or "hold").strip().lower()
         if self.attack_mode not in ("tap", "hold"):
-            # 配置写错不许静默降级成某个行为：这里回落 tap（安全侧），并留一行日志。
-            self.attack_mode = "tap"
-            self.log("[出手] combat.attack_mode 不是 tap/hold，按 tap 处理")
+            # 配置写错不许静默降级成某个行为：这里回落 hold（= 配置默认值），并留一行日志。
+            self.attack_mode = "hold"
+            self.log("[出手] combat.attack_mode 不是 tap/hold，按 hold 处理")
+        # 三个 hold 旋钮（默认值见模块常量，两处数字必须同源）：
+        #   · hold_refresh_sec  —— 看门狗续命周期
+        #   · hold_miss_frames  —— 连续几拍盒内无怪才松（1 = 当拍就松）
+        #   · hold_protect_sec  —— 起手保护窗（0 = 不保护）
+        self.hold_refresh = float(cb.get("hold_refresh_sec", _ATK_REFRESH_SEC))
+        if not (0.05 <= self.hold_refresh < 2.0):
+            # 固件 2.0s 看门狗：>= 2.0 等于不续命，<= 0.05 等于刷串口。只告警不改值 ——
+            # 这是用户手里的旋钮，救急时可能真要用一个"不合理"的数。
+            self.log("[出手] hold_refresh_sec=%.2f 不在 0.05~2.0 之间（看门狗 2.0s）"
+                     % self.hold_refresh)
+        try:
+            self.hold_miss_n = max(1, int(cb.get("hold_miss_frames", _ATK_MISS_N)))
+        except (TypeError, ValueError):
+            self.hold_miss_n = _ATK_MISS_N
+            self.log("[出手] hold_miss_frames 不是整数，按 %d 处理" % _ATK_MISS_N)
+        try:
+            self.hold_protect = max(0.0, float(cb.get("hold_protect_sec",
+                                                       _ATK_PROTECT_SEC)))
+        except (TypeError, ValueError):
+            self.hold_protect = _ATK_PROTECT_SEC
+        # 位置安全门（2026-12-12 用户要求）：越界先松手走位，别当木桩。
+        # 成对阈值 = 滞回，单阈值会在边界线上「松手→走回 1px→又按住」鬼畜。
+        self.drift_break = float(cb.get("hold_drift_break", 120.0))
+        self.drift_resume = float(cb.get("hold_drift_resume", 60.0))
+        self.edge_break = float(cb.get("hold_edge_break", 25.0))
+        self.edge_resume = float(cb.get("hold_edge_resume", 55.0))
+        if self.drift_resume >= self.drift_break:
+            self.drift_resume = self.drift_break * 0.5
+            self.log("[位置] hold_drift_resume(%.0f) ≥ break(%.0f)，无滞回，按 ½ 处理"
+                     % (float(cb.get("hold_drift_resume", 60.0)), self.drift_break))
+        if self.edge_resume <= self.edge_break:
+            self.edge_resume = self.edge_break * 2.0
+            self.log("[位置] hold_edge_resume(%.0f) ≤ break(%.0f)，无滞回，按 2× 处理"
+                     % (float(cb.get("hold_edge_resume", 55.0)), self.edge_break))
+        self._pos_guard = False         # 位置安全门：True = 正在撤退，禁止再进攻击态
         self._atk_down = False          # hold：攻击键是否正按着（软件侧相信的事实）
         self._atk_dir = ""              # hold：按住时的朝向
         self._atk_kd_t = 0.0            # hold：上次发 KD 的时刻（续命计时）
@@ -1018,6 +1054,9 @@ class CombatFSM:
         self._atk_breaks = 0            # hold：换向断按次数
         self._atk_miss_exit = 0         # hold：缺帧退态次数（判 _ATK_MISS_N 够不够）
         self._atk_held_sum = 0.0        # hold：累计按住时长（秒）
+        # 放键原因计数（2026-12-12 用户要求「区分 box_empty / out_of_anchor / plat_edge」）。
+        # 统一在 `_release_attack(reason)` 里累加，不散在各出口 —— 否则迟早漏一处。
+        self._rel_cnt: dict = {}
         # 出手日志（2026-12-11 用户要求精简）：正常刀**不逐刀打**，只累计，
         # 每 60s 汇总一条。原来每刀一行（一局 4802 条，占 run.log 第二大头），
         # 而 99% 的刀几何完全正常，逐条打等于把真正异常（转身键发失败）埋掉。
@@ -1097,6 +1136,9 @@ class CombatFSM:
         self.patrol.reset(stops if stops is not None else self.patrol.stops)
         self._stuck_ref = None
         self._escape_stage = 0
+        # 换计划/换模式后位置判据变了（桩位可能换了）：守卫状态必须清，
+        # 否则上一轮留下的「撤退中」会一直挡住新的攻击入口（2026-12-12）。
+        self._pos_guard = False
         # 定点守桩不依赖拓扑：没有 topo 也要进 PATROLLING，否则 tick 落到
         # ATTACK_ONLY_WAIT、_t_hold 永远不会被调用（守桩就退化成原地炮台）。
         self.enter(BotState.PATROLLING
@@ -1190,6 +1232,10 @@ class CombatFSM:
         """
         if self._atk_down and self._atk_t0 > 0.0:
             self._atk_held_sum += max(0.0, time.perf_counter() - self._atk_t0)
+        if reason:
+            # 原因计数（2026-12-12 用户要求）：跑一轮就能看出角色是因为怪死光了
+            # 松手，还是被撞到边界才优先走位。
+            self._rel_cnt[reason] = self._rel_cnt.get(reason, 0) + 1
         try:
             self.motion.release_attack()
         except Exception:
@@ -1279,6 +1325,8 @@ class CombatFSM:
     # ---------------------------------------------------------------- §5 状态分发
     def _t_patrol(self, ws: WorldState) -> None:
         if ws.can_reach():
+            if self.attack_mode == "hold" and self._pos_blocked(ws):
+                return          # 位置不安全（临边/偏桩）→ 先走位，不进攻击态
             self.counters["attacks"] += 1
             self.enter(BotState.ATTACKING)
             return
@@ -1712,12 +1760,22 @@ class CombatFSM:
             if self._atk_down:
                 # 正在按着：窗口从这里重新起算，否则下一窗口会把同一段重复累加。
                 self._atk_t0 = now
-            self.log("[出手] 60s hold 起手%d 断按%d 缺帧退态%d 按住%.1fs 均距%d | 最近 %s"
+            # 「按住占比」是 hold 的命脉：它接近 100% 说明一直按着让客户端连砍；
+            # 掉到 50% 以下说明一直在断按（锚点抖 / 位置守卫在反复触发）。
+            # 放键原因单列（2026-12-12 用户要求）：`怪已死` 高 = 正常打完了；
+            # `out_of_anchor` / `plat_edge` 高 = 一直被撞出安全区，攻击时间被走位吃掉。
+            _rel = " ".join("%s%d" % (k, v)
+                            for k, v in sorted(self._rel_cnt.items(), key=lambda x: -x[1])
+                            if v)
+            self.log("[出手] 60s hold 起手%d 断按%d 缺帧退态%d 按住%.1fs 均距%d"
+                     " | 松手 %s | 最近 %s"
                      % (self._atk_starts, self._atk_breaks, self._atk_miss_exit, held,
-                        int(self._hit_dsum / max(1, self._hit_n)), self._hit_last))
+                        int(self._hit_dsum / max(1, self._hit_n)), _rel or "-",
+                        self._hit_last))
             self._atk_starts = 0
             self._atk_breaks = 0
             self._atk_miss_exit = 0
+            self._rel_cnt = {}
         else:
             # 「同向」计数是 2026-12-12 这套改动的**判据体检**。读数要按 TTL 折算：
             # TTL 1.5s ÷ 单刀 ~0.4s ≈ 每 4 刀强制真转身一次，所以同向率的**理论上限
@@ -1739,7 +1797,8 @@ class CombatFSM:
 
         与 `_strike` 的分工：`_strike` 是「按一下就走」，这里是「按住，让客户端
         自己连砍」。所以这里**没有 `attack_delay` 的等待** —— 脚本侧 0ms，节奏
-        全归客户端；唯一的周期性动作是每 `_ATK_REFRESH_SEC` 补一枪 `KD` 压看门狗。
+        全归客户端；唯一的周期性动作是每 `hold_refresh`（默认 0.45s）补一枪 `KD`
+        压看门狗。
         """
         now = time.perf_counter()
         # ---- 换向：必须先松 → 再转 → 再按
@@ -1783,14 +1842,14 @@ class CombatFSM:
             self._hit_n += 1
             self._hit_dsum += _dist
             self._hit_side[0 if want == "right" else 1] += 1
-        elif now - self._atk_kd_t >= _ATK_REFRESH_SEC:
+        elif now - self._atk_kd_t >= self.hold_refresh:
             # ---- 续命：固件 2.0s 收不到任何命令就对按下的键 `release_all()`。
             # `KD` 幂等，重发只是刷新固件的 last_cmd，不会造成重复按键或抖动。
             self.motion.attack_down()
             self._atk_kd_t = time.perf_counter()
         # ---- 每拍刷锁，**不是只在续命时刷**
         #
-        # `lock_sec`(0.30) < `_ATK_REFRESH_SEC`(0.45)：只在续命时刷会留 0.15s 真空期，
+        # `lock_sec`(0.30) < `hold_refresh`(0.45)：只在续命时刷会留 0.15s 真空期，
         # 那段 `ws.facing` 交给视觉（毒模板恒 left）→ `in_box_now()` 用错朝向算前盒/
         # 回身盒 → 判成「怪出盒」→ 白断一次按。每拍刷的成本只是两句内存赋值。
         if self.lock_facing is not None:
@@ -1799,6 +1858,56 @@ class CombatFSM:
             except Exception:
                 pass
         self._report_hits(now)
+
+    def _pos_blocked(self, ws: WorldState) -> bool:
+        """位置安全门（hold 专用）：人被顶出安全区就先松手走位，别当木桩。
+
+        2026-12-12 用户提出：一直按住攻击键时，被怪撞出定点范围、或被顶到平台
+        边缘掉下去，脚本还站在原地挥刀 —— 那就成木桩了。优先级**高于「盒里有怪」**：
+        打得着也得先站对地方。
+
+        成对阈值（`*_break` 触发 / `*_resume` 解除）不是冗余：单阈值会在边界线上
+        鬼畜（被顶出 1px → 松手 → 走回 1px → 又按住）。回位途中必须走到 `resume`
+        内圈才允许重新开打。
+
+        **只用世界坐标**：`anchor.x` 与平台 `x_min/x_max` 都是世界口径，拿画面 x
+        去比会差一整个相机偏移（`_escape_micro` 收过这个教训）。没有世界坐标就
+        不判 —— 与 `_t_hold`「世界坐标没解出就先不动」同口径，宁可维持现状。
+
+        只在**跳变那一刻**松键并记日志；已经是 guard 状态时不再重复刷屏。
+        """
+        if self.attack_mode != "hold":
+            self._pos_guard = False
+            return False
+        if ws.world_pos is None:
+            return self._pos_guard
+        px = float(ws.world_pos[0])
+        a = self.anchor
+        if a is not None and a.get("x") is not None:
+            d = abs(px - float(a["x"]))
+            out, back = d > self.drift_break, d <= self.drift_resume
+            reason, detail = "out_of_anchor", "偏离桩位 %.0fpx" % d
+            brk, rsm = self.drift_break, self.drift_resume
+        elif self.mode == "platform":
+            node = self.platform_node(self.platform_of(ws))
+            if node is None:
+                return self._pos_guard
+            margin = min(px - float(node.x_min), float(node.x_max) - px)
+            out, back = margin < self.edge_break, margin >= self.edge_resume
+            reason, detail = "plat_edge", "距平台边 %.0fpx" % margin
+            brk, rsm = self.edge_break, self.edge_resume
+        else:
+            return False
+        if self._pos_guard:
+            if back:
+                self._pos_guard = False
+                self.log("[位置] 回到安全区（%s），可以重新开打" % detail)
+        elif out:
+            self._pos_guard = True
+            self._release_attack(reason)      # 唯一放键出口，同时累加原因计数
+            self.log("[位置] %s：%s（break %.0f / resume %.0f）→ 先松手走位"
+                     % (reason, detail, brk, rsm))
+        return self._pos_guard
 
     def _t_attack(self, ws: WorldState) -> None:
         now = time.perf_counter()
@@ -1811,6 +1920,13 @@ class CombatFSM:
         # 都要重新转身挥一刀，空挥就是这么滚出来的。
         # 冷却期只等，不改状态、不发键、不写日志；后摇一过再判。
         if now < self.attack_cd_until:
+            return
+        # 0.2) **位置安全门**（2026-12-12 用户要求，hold 专用）：人被顶出安全区
+        #      （定点偏离超阈值 / 平台临边）就先松手退回走位状态。优先级高于
+        #      「盒里有怪」—— 一直按住键原地挥刀 = 木桩，而且可能被顶下平台。
+        #      滞回在 `_pos_blocked` 里：撤回到内圈之前 `_t_approach` 也不许重进攻击态。
+        if self.attack_mode == "hold" and self._pos_blocked(ws):
+            self.enter(BotState.PATROLLING)
             return
         # 0.5) **玩家没定位就不做决策**（2026-12-11）：没有玩家坐标就没有攻击盒，
         #      `in_box_now()` 会直接否掉，但这里要**主动**说话 —— 否则日志上只看到
@@ -1839,18 +1955,24 @@ class CombatFSM:
         #    驻留补刀已删（2026-12-11）：它只占 3% 的刀，却在「怪已死、锚点
         #    外推贴边」时把刀补在空气上。
         #
-        #    hold 模式下**先忍 `_ATK_MISS_N` 拍**（2026-12-12）：tap 断一次只损失
-        #    一个 cd，hold 断一次要 KU + face(30ms) + turn_wait(70ms) + KD，而且
-        #    锚点抖动会让它反复断 —— 断得比 tap 还碎。所以单拍/双拍出盒一律不退。
+        #    hold 模式下按 `hold_miss_frames` 决定几拍才退（默认 **1 = 当拍就退**，
+        #    2026-12-12 用户要求「怪死 / 盒内无怪立即松开」）。调大它是抗抖旋钮：
+        #    hold 断一次要 KU + face(30ms) + turn_wait(70ms) + KD，锚点单帧抖动
+        #    就会反复断 —— 实机遇到「怪没死就断按」把它改成 2~3（50~75ms）。
         if self.attack_mode == "hold":
             self._atk_miss += 1
-            if self._atk_miss < _ATK_MISS_N:
+            if self._atk_miss < self.hold_miss_n:
                 return
-            # 起手后这一小段绝不退：这一刀还没打完，锚点抖是常态
-            if self._atk_down and now - self._atk_t0 < _ATK_PROTECT_SEC:
+            # 起手保护窗（默认 0 = 不保护，与「立即松」一致）
+            if (self.hold_protect > 0.0 and self._atk_down
+                    and now - self._atk_t0 < self.hold_protect):
                 return
             if self._atk_down:
                 self._atk_miss_exit += 1
+                # **先松键再退态**（2026-12-12）：`enter()` 里也会松，但那是通用出口，
+                # 而这里要的是「怪死的那一刻就松」，不能等 enter() 前面那堆日志/统计
+                # 走完，更不能因为某个分支提前 return 就把键留在按下状态。
+                self._release_attack("出盒" if t is not None else "怪已死")
         if t is None:
             self.enter(BotState.PATROLLING)
             return
@@ -1864,6 +1986,10 @@ class CombatFSM:
             self.enter(BotState.PATROLLING)
             return
         if ws.can_reach():
+            # 位置不安全时不进攻击态（2026-12-12 用户要求）：`_t_attack` 会把人
+            # 踢回 PATROLLING，这里再放进来就是「进 → 踢 → 进」死循环。
+            if self.attack_mode == "hold" and self._pos_blocked(ws):
+                return
             self.counters["attacks"] += 1
             self.enter(BotState.ATTACKING)
             return

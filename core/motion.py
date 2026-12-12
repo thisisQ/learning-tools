@@ -60,7 +60,8 @@ class MotionController:
         self.attack_key = str(cb.get("attack_key", "ctrl"))
         self.pickup_key = str(cb.get("pickup_key", "z"))
         self.turn_tap = float(cb.get("facing_turn_tap", 0.03))
-        self.attack_delay = float(cb.get("attack_delay", 0.35))
+        # `attack_delay` 不在这里读：节奏归 `CombatFSM`（tap 的冷却 / hold 的 0ms 干预），
+        # 这一层只负责发键。原来这里有一个 `self.attack_delay`，全库没人用（2026-12-12 删）。
 
         self.c_walk = {"tolerance": 18, "timeout": 3.5, "safe_margin": 25,
                        "duty_scale": 0.4, "period": 0.01,
