@@ -1273,7 +1273,7 @@ class TemplatePanel(QWidget):
 # 主页「自动动作」区。**目前只做界面，不接任何逻辑**：勾选、改数值、换键都不会发按键，
 # 也不写配置。等逻辑层（回血/回蓝/BUFF/连发）做出来再把这些控件接上去。
 _KEY_LABEL = {
-    "ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "space": "Space",
+    "ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "ralt": "RAlt", "space": "Space",
     "enter": "Enter", "esc": "Esc", "tab": "Tab", "backspace": "Backspace",
     "delete": "Delete", "insert": "Insert", "home": "Home", "end": "End",
     "pageup": "PageUp", "pagedown": "PageDown", "capslock": "CapsLock",
@@ -1282,23 +1282,23 @@ _KEY_LABEL = {
     "backslash": "\\", "semicolon": ";", "quote": "'", "comma": ",",
     "period": ".", "slash": "/", "grave": "`",
 }
-# 游戏内**已绑定功能**的键（用户 2026-11-30 提供的按键设置截图，粉红键帽那些），
-# 按键盘物理顺序排。全键盘 84 键里没绑功能的键（6~0、T、U、A、D、F、J、V、N、
-# 方向键…）按下去游戏没反应，列出来只会让人选错，所以下拉只给这些。
-# (HID 键名, 截图上的功能名)。功能名超过 3 字会被下拉框截断（宽度只有 96）。
+# 游戏内**已绑定功能**的键（用户 2026-12-12 换客户端后重拍的按键设置截图，
+# 玫红键帽那 33 个），按键盘物理顺序排。没绑功能的键（6~0、T、U、D、F、J、V、
+# N、方向键、左右 Shift/Ctrl…）按下去游戏没反应，列出来只会让人选错，所以下拉只给这些。
+# (HID 键名, 截图上的功能名)。功能名超 3 字会被下拉框裁掉，完整名字看 tooltip。
 _GAME_KEYS = (
     ("esc", "目录"),
     ("grave", "商城"),
-    ("1", "对听有人"), ("2", "对组员"), ("3", "对好友"),
-    ("4", "对家族"), ("5", "联盟说"),
+    ("1", "对所有人"), ("2", "对组员"), ("3", "对好友"),
+    ("4", "对家族"), ("5", "对联盟"),
     ("tab", "菜单"),
     ("q", "任务"), ("w", "大地图"), ("e", "装备窗"), ("r", "好友"),
     ("y", "组队对话"), ("i", "道具"), ("o", "找组队"), ("p", "组队"),
     ("leftbracket", "界面"), ("rightbracket", "快捷键"), ("backslash", "键盘设定"),
-    ("s", "能力值"), ("g", "家族"), ("h", "悄悄话"), ("k", "技能"),
+    ("a", "攻击"), ("s", "能力值"), ("g", "家族"), ("h", "悄悄话"), ("k", "技能"),
     ("l", "讯息"), ("semicolon", "勋章"), ("quote", "对话框"),
-    ("z", "撷取"), ("x", "坐下"), ("c", "聊天"), ("b", "怪物手册"), ("m", "小地图"),
-    ("shift", "道具"), ("ctrl", "攻击"), ("alt", "跳跃"),
+    ("z", "拣取"), ("x", "坐下"), ("c", "聊天"), ("b", "怪物手册"), ("m", "小地图"),
+    ("shift", "道具"), ("ctrl", "攻击"), ("alt", "跳跃（左）"), ("ralt", "跳跃（右）"),
 )
 
 
@@ -1397,8 +1397,8 @@ def make_key_combo(default: str = "") -> QComboBox:
             continue
         cb.addItem(_key_label(k), k)            # 只写键名，功能名不放列表里
         cb.setItemData(cb.count() - 1, "游戏内：%s" % fn, Qt.ToolTipRole)
-    cb.setToolTip("候选＝游戏内已绑定功能的键（Esc ` 1~5 Tab QWERTYIOP[]\\ SGHKL;' ZXCBM "
-                  "Ctrl Alt Shift），也可以直接打字输入其它键")
+    cb.setToolTip("候选＝游戏内已绑定功能的键（Esc ` 1~5 Tab QWERTYIOP[]\\ ASGHKL;' ZXCBM "
+                  "Shift Ctrl Alt RAlt），也可以直接打字输入其它键")
     # 预选和 config 载入走同一份实现（见 apply_key）：默认值不在列表里也能显示，
     # 没给默认就留「选键」占位，不预选第一项免得看着像已配好。
     apply_key(cb, default)
