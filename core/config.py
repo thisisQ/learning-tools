@@ -250,24 +250,21 @@ DEFAULTS: dict = {
         # trap_low / roi_pad / key_bonus）全部删除 —— 模板视觉通道已移除。
         # 朝向来源：发键回执（走位 note_dir / 转身 note_face）+ 合并 YOLO 方向兜底。
         "facing": {
-            # §4.3 手动按键旁路：人手按了方向键就直接翻。仅对人手有效，
-            # 板子发的 30ms tap 是否进系统键盘队列未实测，程序自身发键走发键回执。
-            "key_immediate": True,
-            # §4.3 只在游戏窗口前台时才采信方向键（2026-12-10 补上，原来注释承诺
-            # 了 key_focus_only 但代码直接 GetAsyncKeyState，别处按一下就把朝向带偏）
+            # ---- 2026-12-12 档 1（用户拍板「纯视觉」，02 §4.3 冲突已确认放行）----
+            # `key_immediate`（§4.3 人手方向键旁路）与 `visual_fallback_sec`
+            # （断检时发键回执接管信念）两个字段**已删**，FacingEngine 不再读。
+            # 删的理由：`read_arrow_keys` 是 `GetAsyncKeyState`（全系统，不看窗口），
+            # 板子发的方向键一旦进系统键盘队列就会被读回来 —— 那是自证回路；
+            # 而断检兜底让信念在 YOLO 缺席时回落到方向键，就不再是「纯视觉」。
+            # 要紧急退回「发键为主」的旧口径：代码回滚到 eb83f48，光改配置不够。
+            # `key_focus_only` 保留：`foreground_ok()` 仍被自测/探针直接调用。
             "key_focus_only": True,
-            # ---- YOLO 方向兜底（2026-12-12 接管，优先级在攻击锁之下）----------
+            # ---- YOLO 方向（2026-12-12 档 1：`current_facing` 的唯一来源）----
             # 模型每批给一个 左/右/中；连续 visual_stable 批同向、分数过线、
             # 且不在攻击锁窗与发键后的保护窗内，才改 current_facing。
-            # 2026-12-12 二次改动（用户拍板）：`visual_primary=True` 起视觉成为
-            # **朝向信念（current_facing）的主力**，发键回执降级为「视觉断检时兜底」；
-            # 攻击盒改吃独立的 `cmd_facing`（见 FacingEngine.box_facing），
-            # 所以视觉翻面**不再影响能不能打到**，只影响 ws.facing / HUD / 选怪偏好。
+            # 方向键（走位/转身/人手）一律只写 `cmd_facing`（攻击盒口径），
+            # 所以视觉翻面**不影响能不能打到**，只影响 ws.facing / HUD / 选怪偏好。
             "visual_primary": True,
-            # 超过这么久没收到「过线」的视觉方向（含 center）才算断检，
-            # 之后发键回执重新接管 current_facing。0.60 与 `mainview.yolo_max_age`
-            # 同量级：YOLO 一批 66ms，0.6s = 连丢 9 批才认作断检。
-            "visual_fallback_sec": 0.60,
             "visual_enable": True,
             # 2026-12-12 二次实测后回到 2：300 帧实机复算，stable=3 与 stable=2
             # 改判次数完全相同（都是 7 次），第 3 批是纯等待、零收益。

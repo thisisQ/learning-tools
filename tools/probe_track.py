@@ -521,11 +521,9 @@ def selftest() -> int:
        "退回档（visual_primary=False）：攻击锁窗内视觉一律不改", fe.current_facing)
 
     # 视觉主力档：发键只写 cmd_facing、不抢信念；攻击盒另有口径
+    # 2026-12-12 档 1：`_vis_ts` / `visual_alive()` 已随断检兜底一起删除。
     fe = FacingEngine({})
-    ck(not fe.visual_alive(now=0.0),
-       "视觉主力档：开局视觉未活（_vis_ts 初值不许假装活着）", fe._vis_ts)
     fe.current_facing = "left"
-    fe._vis_ts = time.perf_counter()             # 模拟刚收到过线方向
     fe.note_dir(1)                               # 走位发右（真实时钟）
     ck(fe.current_facing == "left" and fe.cmd_facing == "right",
        "视觉主力档：发键只写 cmd_facing，不顶掉视觉信念（滞后帧不许回流）",
@@ -537,14 +535,15 @@ def selftest() -> int:
        "视觉主力档：发键超 1.5s 且无锁 → 攻击盒回落信念",
        fe.box_facing(now=fe._cmd_ts + 2.0))
 
-    # 断检兜底：超过 visual_fallback_sec 没有过线方向 → 发键重新接管信念
+    # 断检兜底**已删**（2026-12-12 档 1，用户拍板「纯视觉」）：YOLO 缺席时信念
+    # 冻结在最后一个过线方向，不再回落到方向键。这条断言就是那个改动的守门人。
     fe = FacingEngine({})
     fe.current_facing = "left"
-    fe._vis_ts = time.perf_counter() - 10.0      # 10s 前 → 早断检了
     fe.note_dir(1)
-    ck(fe.current_facing == "right" and fe.confidence >= 1.0,
-       "断检后发键回执重新接管信念（视觉的兜底通道）",
-       (fe.current_facing, fe.confidence))
+    ck(fe.current_facing == "left" and fe.cmd_facing == "right"
+       and fe.confidence < 1.0,
+       "断检兜底已删：发键只改 cmd_facing，信念冻结等视觉（置信也不许刷成 1.0）",
+       (fe.current_facing, fe.cmd_facing, fe.confidence))
 
     fe = FacingEngine({})
     fe.current_facing = "right"

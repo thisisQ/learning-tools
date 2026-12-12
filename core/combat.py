@@ -44,9 +44,11 @@ _FLEE_MIN_DX = 8.0
 
 # 「同向连击」的朝向事实最多信多久（2026-12-12）。
 #
-# 判据不是读 `ws.facing` —— 那个值在 `facing_lock_sec` 内就是**我们刚发的键**的回显
-# （`lock_facing()` 直接改写 `current_facing`），锁外才交给视觉（毒模板恒 left）。
-# 用它判同向是自证循环，正是 2026-12-11 拍板 1 否掉的那条路径。
+# 判据不是读 `ws.facing` —— 那个值在 2026-12-12 档 1 之前，于 `facing_lock_sec` 内
+# 就是**我们刚发的键**的回显（`lock_facing()` 直接改写 `current_facing`），锁外才
+# 交给视觉（毒模板恒 left）。用它判同向是自证循环，正是 2026-12-11 拍板 1 否掉的
+# 那条路径。（档 1 已经把回显这条删干净了：lock 只写 `cmd_facing`。但下面的结论
+# 不依赖它 —— 因果链自记与视觉读数无关，两条路都不碰 `ws.facing`。）
 #
 # 实际用的是因果链自记：上一刀 `face(want)` **返回 True** + 此后**没出过 ATTACKING**
 # （走位/跳/爬只发生在 APPROACHING/PATROLLING，`enter()` 里清标记）→ 人物必然朝 want。
@@ -1691,8 +1693,9 @@ class CombatFSM:
           ① 上一刀还在僵直/冷却时进来，先发了 `face(want)` —— 游戏正在播攻击
              动作，这次转身键被吞掉，人物实际没转；
           ② 紧跟着的 `lock_facing(want)` 把视觉朝向**直接改写**成 want
-             （mainview.FacingEngine.lock → `current_facing = facing`，
-             且锁定期内 `arbitrate()` 一律返回它、`visual_used=False`）；
+             （当时的 mainview.FacingEngine.lock → `current_facing = facing`，
+             且锁定期内 `arbitrate()` 一律返回它），
+             ——这条回显 2026-12-12 档 1 已删：`lock()` 现在只写 `cmd_facing`；
           ③ 下一拍 `ws.facing` 报的就是 want → 判定「已经在正确方向」→ 跳过
              `face()` 直接 `attack()`，人其实还朝旧方向 → 背对着怪挥空气。
 
@@ -1710,10 +1713,11 @@ class CombatFSM:
         # **同向连击跳过转身**（2026-12-12 用户拍板 A）。
         #
         # 被否掉的旧写法是 `have = "right" if ws.facing >= 0 else "left"; if want != have: face()`：
-        # 它把「朝向对不对」押在 `ws.facing` 读数上，而那个值在 `facing_lock_sec` 内
+        # 它把「朝向对不对」押在 `ws.facing` 读数上，而那个值在当年 `facing_lock_sec` 内
         # 就是**我们刚发的键的回显**（`lock_facing()` 直接改写 `current_facing`，
-        # 锁期 `arbitrate()` 一律返回锁值）；视觉判反 / 毒模板恒 left 时，一路判成
-        # 「已经在正确方向」→ 一个键不发 → 背身挥空。这是自证循环，必须拆掉。
+        # 锁期 `arbitrate()` 一律返回锁值；该回显 2026-12-12 档 1 已删）；视觉判反 /
+        # 毒模板恒 left 时，一路判成「已经在正确方向」→ 一个键不发 → 背身挥空。
+        # 这是自证循环，必须拆掉。
         #
         # 现在的判据是**因果链自记**：上一刀 `face(want)` 返回 True（键真发出去了）
         # + 此后没离开 ATTACKING（`enter()` 清标记；走位/跳/爬只发生在别的状态）

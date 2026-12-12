@@ -448,37 +448,42 @@ def selftest() -> int:
     ck(r2.player_pos is None and r2.facing_direction == keep,
        "§7.3 丢人时 player_pos=None 且朝向沿用上一帧", r2.facing_direction)
 
-    # 5) §4.2 朝向仲裁 —— 2026-12-11 起朝向只认**发键回执**。
-    #    视觉模板（左右互为镜像，翻转匹配 0.68~0.80 越过 0.60 门限）与运动学 vx
-    #    （被怪撞退时位移方向与朝向相反）两条通道已全部删除。
+    # 5) §4.2 朝向信念 —— 2026-12-12 档 1（用户拍板「纯视觉」）：
+    #    `current_facing` **只由 note_visual() 改**。走位 note_dir / 转身 note_face /
+    #    攻击 lock / 人手方向键四条一律只写 `cmd_facing`（攻击盒口径），不碰信念。
+    #    （视觉模板与运动学 vx 两条旧通道 2026-12-11 已删。）
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    f, _c, locked = fe.arbitrate(None, 0.0)
+    f, _c, locked = fe.arbitrate(now=0.0)
     ck(f == "right" and not locked, "无发键、无锁 → 保持默认朝向", f)
 
     fe.note_dir(1)
-    ck(fe.arbitrate(None, 0.0)[0] == "right" and fe.confidence >= 1.0,
-       "走位发 right → note_dir(1) 写 right", fe.current_facing)
+    ck(fe.current_facing == "right" and fe.cmd_facing == "right",
+       "走位发 right → 只写 cmd_facing，信念不动",
+       (fe.current_facing, fe.cmd_facing))
     fe.note_dir(-1)
-    ck(fe.arbitrate(None, 0.0)[0] == "left",
-       "走位换 left → note_dir(-1) 写 left", fe.current_facing)
+    ck(fe.current_facing == "right" and fe.cmd_facing == "left",
+       "走位换 left → 信念仍不动（纯视觉：方向键不改朝向）",
+       (fe.current_facing, fe.cmd_facing))
     fe.note_dir(0)
-    ck(fe.current_facing == "left", "松键（intent=0）不改朝向", fe.current_facing)
+    ck(fe.cmd_facing == "left", "松键（intent=0）不改任何朝向", fe.cmd_facing)
 
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
     fe.note_face("left", 0.03)
-    f, _c, locked = fe.arbitrate("right", 0.01)
-    ck(locked and f == "left", "转身 tap 回执后锁住窗口，人手反向键也不翻", (f, locked))
-    f, _c, _l = fe.arbitrate(None, 0.5)
-    ck(f == "left", "tap 窗口过期后保持 note_face 写下的方向", f)
+    f, _c, locked = fe.arbitrate(now=0.01)
+    ck(locked and f == "right" and fe.cmd_facing == "left",
+       "转身 tap 回执 → 只写 cmd_facing + 开锁窗，信念不动",
+       (f, locked, fe.cmd_facing))
 
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
     fe.lock("right", 0.45, now=0.0)
-    f, _c, locked = fe.arbitrate("left", 0.10)
-    ck(locked and f == "right", "§5.2 攻击锁期间不翻（人手按键也不生效）", (f, locked))
+    f, _c, locked = fe.arbitrate(now=0.10)
+    ck(locked and f == "right", "§5.2 攻击锁期间不翻", (f, locked))
 
+    # §4.3 人手方向键旁路**已按用户拍板删除**：`key_dir` 只为签名兼容保留，
+    # 传什么都不许改信念（`GetAsyncKeyState` 是全系统的，板子发的键会被读回来）。
     fe = FacingEngine(dict(cfg["mainview"]["facing"]))
-    ck(fe.arbitrate("left", 0.0)[0] == "left", "§4.3 人手按键旁路立刻翻")
-    ck(fe.arbitrate(None, 0.0)[0] == "left", "松手后保持（不再有 vx 兜底乱翻）")
+    ck(fe.arbitrate("left", 0.0)[0] == "right",
+       "§4.3 已删：人手方向键不再改信念", fe.current_facing)
 
     # 5.4) 方向键前台过滤：hwnd 为空不拦（自测/探针），给了窗口就要求它在前后台
     ck(foreground_ok(None) and foreground_ok(0), "hwnd 为空 → 不校验（不拦离线自测）")
