@@ -15,7 +15,7 @@
 4. **朝向信念只认 YOLO**（2026-12-12 档 1，用户拍板「纯视觉」）。`current_facing`
    只由 `note_visual()` 改（YOLO 每批的 `主角色_左/_右/_中`，连 `visual_stable` 批
    同向 + 分数过线 + 非锁期 + 过发键守卫窗）；方向键（`note_dir`/`note_face`/
-   `lock`/人手）一律只写 `cmd_facing`，那是攻击盒的独立口径。
+   `lock`/人手）一律只写 `cmd_facing`；攻击盒在档 2 里直接吃信念（= `current_facing`）。
    已删除的旧通道：视觉模板（左右贴图互为镜像、翻转匹配 0.68~0.80 天然击穿门限）；
    运动学 `vx`（被怪撞退时位移方向与朝向相反）；断检兜底（`visual_fallback_sec`）；
    §4.3 人手方向键旁路（`GetAsyncKeyState` 是全系统的，板子发的键会被读回来）。
@@ -59,11 +59,10 @@ _DIR_OF_NAME = {
     "主角色_中": "center",
 }
 
-# 视觉主力档下，攻击盒「还信指令方向」的时长。取值与 05 层 combat 的
-# `_FACE_FACT_TTL = 1.5` 对齐：那边认为「1.5s 内刚发过转身键，就按指令算」，
-# 这边盒子用不同数字会互相矛盾。超过这个窗（既没锁、也没发键）说明人在静止，
-# 盒子跟视觉信念走即可。
-_BOX_CMD_FAITH_SEC = 1.5
+# 2026-12-12 档 2（彻底版，用户拍板）：攻击盒**直接吃视觉信念**，不再有
+# 「近期发过键就信指令」这条口径，所以原来那个 `_BOX_CMD_FAITH_SEC = 1.5`
+# 常量已删（它当年与 combat `_FACE_FACT_TTL` 对齐，一并作废）。
+
 
 
 # --------------------------------------------------------------------------- 数据模型
@@ -420,19 +419,21 @@ class NametagModel:
 class FacingEngine:
     """02 §4：朝向状态 + §5 攻击动作锁。
 
-    2026-12-12 档 1（用户拍板「纯视觉」，文档冲突已确认放行）——**两个口径分开**：
+    2026-12-12 档 2（彻底版，用户拍板）——**全听 YOLO，攻击盒与信念完全对齐**：
 
-      · `current_facing`（信念，`ws.facing` / HUD / 选怪偏好）：
-        **只由 `note_visual()` 改**，也就是只认 YOLO 每批给的
-        `主角色_左/_右/_中`（连续 `visual_stable` 批同向、分数 ≥
+      · `current_facing`（信念）：**只由 `note_visual()` 改**，也就是只认 YOLO
+        每批给的 `主角色_左/_右/_中`（连续 `visual_stable` 批同向、分数 ≥
         `visual_min_score`、非锁期、过发键守卫窗）。方向键一个字都不碰它。
-      · `cmd_facing`（指令，仅供 `attack_boxes()` 半平面盒）：
-        由 `lock()` / `note_dir()` / `note_face()` 写，= 我们最后真发出去的方向键。
-        `box_facing()` 在锁期与发键后 `_BOX_CMD_FAITH_SEC` 内取它，其余时间回落信念。
+      · `box_facing()`：直接返回信念。删掉了档 1 的「锁期/发键后 1.5s 信
+        `cmd_facing`」口径 —— 键发得再早也不许抢先翻框。
+      · `cmd_facing`：仍是「最后真发出去的方向键」，但**已无消费者**，只留作
+        观测 / 回滚锚点（要退回档 1，把 `box_facing()` 恢复成读它即可）。
 
-    为什么盒子不能跟信念：盒子半平面（实测 `reach_x=95 / behind_x=0`），判反一次
-    就是整个盒子镜像到身后 = 长按连击直接断。视觉有约 3% 时间会翻错（特效糊脸
-    时的短闪），所以盒子押在「我们真按下的键」上，不押视觉。
+    为什么盒子跟信念不会打空：`WorldState.in_box_now()` 是**前盒 ∪ 回身盒**的
+    并集，`behind_x=0` 时回身盒正是另一侧的前盒 —— 朝向判反只把怪从「前盒」挪到
+    「回身盒」，不会判成出框（不会触发 `hold_miss_frames` 松键）；出手方向来自
+    `_dir_of()`（怪锚 vs 人物 x 的几何量），转身判据是 `_faced` 因果链，都不读朝向。
+    代价只是判反时怪被标 `needs_turn` → 每刀多付一次 `face()`（30ms tap + 70ms 等）。
 
     `ws.facing` 现在不参与打怪：转身走 `_faced` 因果链 + `_FACE_FACT_TTL`，
     脱困走 `_flee_dir()`，两个都不读它。它只影响 HUD / `[打击] 出框` 日志 /
@@ -445,9 +446,9 @@ class FacingEngine:
         self.warn_msgs: List[str] = []      # 待外部打印（检测器每帧 pop 走；当前已无来源）
 
         self.current_facing = "right"
-        # `cmd_facing` 是「我们最后真发出去的方向键」，只由 lock / note_dir 写。
-        # 2026-12-12 起它和 current_facing **解耦**：攻击盒吃 cmd_facing（半平面盒子
-        # 绝不能跟视觉抖动镜像），而 ws.facing / HUD / 选怪偏好吃 current_facing（信念）。
+        # `cmd_facing` 是「我们最后真发出去的方向键」，只由 lock / note_dir / note_face 写。
+        # 2026-12-12 档 2 起它**没有消费者**了（攻击盒改成直接吃信念），只留作
+        # 观测与回滚锚点：要退回「盒子不信视觉」的档 1，把 box_facing() 恢复成读它即可。
         self.cmd_facing = "right"
         self.confidence = 0.0
         self.lock_until = 0.0
@@ -455,9 +456,9 @@ class FacingEngine:
 
         # ---- 视觉朝向（2026-12-12 档 1：唯一能写信念的来源）---------------
         self.visual_enable = bool(c.get("visual_enable", True))
-        # 2026-12-12 档 1（用户拍板「纯视觉」）：`current_facing` 100% 只由
-        # `note_visual()` 改。`lock()` / `note_dir()` / `note_face()` / 人手方向键
-        # 四条**一律只写 `cmd_facing`**，一个字节都不再碰信念。
+        # 2026-12-12 档 1/2（用户拍板「纯视觉」→「彻底版」）：`current_facing`
+        # 100% 只由 `note_visual()` 改。`lock()` / `note_dir()` / `note_face()` /
+        # 人手方向键四条**一律只写 `cmd_facing`**，一个字节都不再碰信念。
         # 断检兜底（`visual_fallback_sec`）随之下线：断检时信念就冻结在最后一个
         # 过线方向，等下一批过线方向来翻，不再回落到方向键。
         # `visual_primary` 仍是总闸，但语义变了：True = 视觉不受攻击锁约束
@@ -488,12 +489,18 @@ class FacingEngine:
         `current_facing`（信念）100% 由 `note_visual()` 决定，攻击锁不再改它。
         原来那句「视觉断检时才跟写」的兜底已随 `visual_fallback_sec` 一起删除 ——
         断检时信念冻结，等下一批过线方向来翻，不回落方向键。
+
+        2026-12-12 档 2 修正：**这里不再刷 `_cmd_ts`**。`_hold_tick` 每拍都调
+        `lock()` 续锁，原来每次都把 `_cmd_ts` 刷成当前时间 → `note_visual()` 的
+        `visual_guard_sec=0.15` 守卫窗在长按期间**永远过不去** → 打怪全程视觉被
+        挡在门外（实测：每 25ms 续锁一次 + YOLO 连续 30 批报同向，改判 0 次）。
+        守卫窗的语义是「刚真发出去方向键」，只有 `note_dir()` / `note_face()`
+        才配开它；续锁只是状态标记，不该有副作用。
         """
         t = time.perf_counter() if now is None else float(now)
         dur = self.lock_sec if duration_sec is None else max(0.0, float(duration_sec))
         if facing in ("left", "right"):
             self.cmd_facing = facing
-            self._cmd_ts = t
         self.lock_until = max(self.lock_until, t + dur)
 
     def is_locked(self, now: Optional[float] = None) -> bool:
@@ -505,10 +512,9 @@ class FacingEngine:
                   ) -> Tuple[str, float, bool]:
         """返回 (facing, confidence, locked) —— 信念的只读出口。
 
-        2026-12-12 档 1：**这里没有仲裁了**。三个来源（攻击锁 / 发键回执 /
-        视觉）现在只分两路写：前两条写 `cmd_facing`（攻击盒口径，见
-        `box_facing`），视觉写 `current_facing`（信念）。所以读取路径只剩
-        「锁标志 + 信念 + 置信度」三件事，不存在谁覆盖谁。
+        2026-12-12 档 1/2：**这里没有仲裁了**。信念只由视觉写（`note_visual`），
+        发键回执只写 `cmd_facing`（档 2 起连消费者都没有了，是纯观测字段）。
+        所以读取路径只剩「锁标志 + 信念 + 置信度」三件事，不存在谁覆盖谁。
 
         `key_dir` 参数只为不破坏调用签名而保留：§4.3 人手按键旁路已按用户
         拍板删除 —— `read_arrow_keys` 是 `GetAsyncKeyState`（**全系统**，不是
@@ -519,13 +525,13 @@ class FacingEngine:
         _ = key_dir
         return self.current_facing, self.confidence, t < self.lock_until
 
-    # ---------------- 发键回执：只写 cmd_facing（攻击盒口径）
+    # ---------------- 发键回执：只写 cmd_facing（档 2 起已无消费者）
     def note_dir(self, intent: int) -> None:
         """走位方向意图：+1 右 / -1 左 / 0 松键。
 
         松键（0）**不改朝向** —— 人物停下时朝向保持，这是游戏里的真实行为。
-        2026-12-12 档 1：只写 `cmd_facing`（走位发键是 100% 真值，但它是
-        「我们发了什么键」，不是「人在朝哪边」）。`current_facing` 一个字都不动。
+        2026-12-12 档 1/2：只写 `cmd_facing` + 开守卫窗（走位发键是 100% 真值，
+        但它是「我们发了什么键」，不是「人在朝哪边」）。`current_facing` 不动。
         """
         d = "right" if intent > 0 else ("left" if intent < 0 else None)
         if d is None:
@@ -541,24 +547,33 @@ class FacingEngine:
         交给下一次发键回执。
         2026-12-12 档 1：只写 `cmd_facing`，**信念不动** —— 转身后真正的朝向由
         客户端播完动作后的 YOLO 批次来报。
+        2026-12-12 档 2：`lock()` 不再刷 `_cmd_ts`，所以**必须在这里自己刷** ——
+        转身 tap 是真发键，它后面那 1~3 批滞后旧帧正是守卫窗要拦的东西。
         """
         if key in ("left", "right"):
+            self._cmd_ts = time.perf_counter()
+            self._vs_dir, self._vs_n = None, 0
             self.lock(key, float(hold_sec) + 0.05)
 
-    # ---------------- 攻击盒朝向（2026-12-12 与信念解耦）
+    # ---------------- 攻击盒朝向（2026-12-12 档 2：与信念完全对齐）
     def box_facing(self, now: Optional[float] = None) -> str:
-        """攻击盒用哪个朝向：**近期发过键就信指令**，否则跟视觉信念。
+        """攻击盒朝向 = 视觉信念，**恒等**于 `current_facing`。
 
-        为什么必须单独一个口径：`attack_boxes()` 是半平面（实测 reach_x=95 /
-        behind_x=0），朝向判反 = 盒子整体镜像 = 怪在真实侧却落在盒外。
-        视觉有约 3% 时间会翻错（特效糊脸时的短闪），把盒子押在它上面等于
-        让长按连击随机打空。所以锁期间与发键后 `_BOX_CMD_FAITH_SEC` 内一律用
-        `cmd_facing`（我们真按下去的键），只有长时间没发键（静止站着）才回落信念。
+        2026-12-12 档 2（彻底版，用户拍板）：删掉「锁期/发键后信 `cmd_facing`」
+        那条口径，盒子 100% 跟画面里人物的实际朝向，键发得再早也不许抢先翻框。
+
+        为什么现在敢这么改（半平面炸盒的风险已经不在盒子上了）：
+          · `WorldState.in_box_now()` 是**前盒 ∪ 回身盒**的并集（`behind_x=0` 时
+            回身盒正是另一侧的前盒）。朝向判反只让怪从「前盒」挪到「回身盒」，
+            不会判成出框 → 不触发 `hold_miss_frames` 松键。
+          · 出手方向来自 `_dir_of()`（怪锚 vs 人物 x，纯几何），不读朝向；
+            转身判据是 `_faced` 因果链，也不读朝向。
+        代价：朝向判反时怪被标成 `needs_turn` → 每刀多付一次 `face()` 转身
+        （`turn_tap` 30ms + `turn_wait` 70ms），不是打空。
+
+        `now` 只为签名兼容保留。
         """
-        t = time.perf_counter() if now is None else float(now)
-        if self.visual_primary and (t < self.lock_until
-                                    or (t - self._cmd_ts) < _BOX_CMD_FAITH_SEC):
-            return self.cmd_facing
+        _ = now
         return self.current_facing
 
     # ---------------- 视觉朝向（2026-12-12 起参与仲裁，优先级最低）
@@ -571,7 +586,7 @@ class FacingEngine:
         仲裁规则（优先级从高到低）：
           0. 视觉总闸（`visual_primary`）：**跳过下面的 1（攻击锁）** —— hold 长按
              每拍 `lock()` 续锁，锁一旦拦视觉就变成「视觉永久插不上手」，那是
-             「朝向只认发键」的根因。盒子已经改吃 `cmd_facing`，所以这里放开安全。
+             「朝向只认发键」的根因。档 2 起盒子完全跟信念，放开更没有副作用。
              但**守卫窗 2 保留**：它是发键后的一次性 150ms，跳过只会让滞后 1~3 批的
              旧帧把刚发出去的朝向打回来，纯属自找来回翻。
           1. `t < lock_until`（攻击锁）→ 不动，连击清零；
@@ -1248,11 +1263,12 @@ class MainViewDetector:
         下游（tracker / WorldCoord / FSM）不需要知道是谁给的。
         """
         facing, conf, locked = self.facing.arbitrate(now=t)
-        # 攻击盒**不吃** facing（信念），吃 box_facing（近期真发出去的键）：
-        # 半平面盒子（behind_x=0）判反就是镜像打空，不能押在会抖的视觉上。
+        # 2026-12-12 档 2：攻击盒与信念**完全对齐**，`box_facing()` 已是恒等函数。
+        # 仍绕一层调用而不是直接传 facing，是为了把「盒子口径」这个决定留在
+        # FacingEngine 里 —— 要退回档 1（盒子吃 cmd_facing）只改那一处就够。
         box_face = self.facing.box_facing(t)
         if box_face != facing:
-            self.facing.vis_split += 1     # 诊断：信念与盒子的分歧帧数
+            self.facing.vis_split += 1     # 档 2 下恒为 0，留着当不变量哨兵
         boxes = self.attack_boxes(pos, box_face, feet_y=feet)
 
         res.player_found = True
@@ -1294,8 +1310,8 @@ class MainViewDetector:
 
     def info(self) -> str:
         f = self.facing
-        # 2026-12-12 档 1：信念只认 YOLO；发键回执降级为攻击盒专用口径。
-        fl = "YOLO 模型方向（信念）| 攻击盒吃发键 cmd_facing"
+        # 2026-12-12 档 2：信念只认 YOLO，攻击盒与信念完全对齐。
+        fl = "YOLO 模型方向（信念 = 攻击盒口径）"
         _ = f
         return "%s | 朝向 %s | 粗搜 %.2fx 门限 %.2f 票≥%d 单块≥%.2f 局部优先 ±%d" % (
             self.nametag.info(), fl, self.coarse_scale, self.part_gate,

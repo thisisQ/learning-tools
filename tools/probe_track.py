@@ -507,8 +507,8 @@ def selftest() -> int:
     ck(fe.current_facing == "left" and fe.vis_flip == 1,
        "视觉主力档：攻击锁窗内视觉能改信念（不然永远插不上手）",
        (fe.current_facing, fe.vis_flip))
-    ck(fe.box_facing(now=300.6) == "right",
-       "视觉主力档：锁窗内攻击盒仍跟 cmd_facing（盒子不许镜像）",
+    ck(fe.box_facing(now=300.6) == "left",
+       "档 2：锁窗内攻击盒跟**信念**（已删「信 cmd_facing」那条口径）",
        fe.box_facing(now=300.6))
 
     fe = FacingEngine({"visual_primary": False})
@@ -528,12 +528,24 @@ def selftest() -> int:
     ck(fe.current_facing == "left" and fe.cmd_facing == "right",
        "视觉主力档：发键只写 cmd_facing，不顶掉视觉信念（滞后帧不许回流）",
        (fe.current_facing, fe.cmd_facing))
-    ck(fe.box_facing(now=fe._cmd_ts + 0.2) == "right",
-       "视觉主力档：发键后攻击盒立刻跟 cmd_facing",
-       fe.box_facing(now=fe._cmd_ts + 0.2))
-    ck(fe.box_facing(now=fe._cmd_ts + 2.0) == "left",
-       "视觉主力档：发键超 1.5s 且无锁 → 攻击盒回落信念",
-       fe.box_facing(now=fe._cmd_ts + 2.0))
+    ck(fe.box_facing(now=fe._cmd_ts + 0.2) == "left"
+       and fe.box_facing(now=fe._cmd_ts + 2.0) == "left",
+       "档 2：发键后 0.2s / 2s 攻击盒都还是信念（不再有 1.5s 指令窗）",
+       (fe.box_facing(now=fe._cmd_ts + 0.2), fe.box_facing(now=fe._cmd_ts + 2.0)))
+
+    # 档 2 修的真 bug：`_hold_tick` 每拍调 `lock()` 续锁，原来每次都刷 `_cmd_ts`
+    # → 守卫窗 0.15s 在长按期间永远过不去 → 打怪全程视觉被挡在门外。
+    # 这条断言就是那个回归的守门人：每 25ms 续一次锁，YOLO 每 50ms 报一次 left。
+    fe = FacingEngine({})
+    fe.current_facing = "right"
+    for i in range(40):
+        now_i = 500.0 + i * 0.025
+        fe.lock("right", 0.30, now=now_i)          # 与 combat._hold_tick 同频
+        if i % 2 == 0:
+            fe.note_visual("left", 0.9, now=now_i)
+    ck(fe.current_facing == "left" and fe.vis_flip >= 1,
+       "hold 每拍续锁不再把视觉挡在门外（_cmd_ts 只由真发键刷新）",
+       (fe.current_facing, fe.vis_flip))
 
     # 断检兜底**已删**（2026-12-12 档 1，用户拍板「纯视觉」）：YOLO 缺席时信念
     # 冻结在最后一个过线方向，不再回落到方向键。这条断言就是那个改动的守门人。

@@ -259,11 +259,12 @@ DEFAULTS: dict = {
             # 要紧急退回「发键为主」的旧口径：代码回滚到 eb83f48，光改配置不够。
             # `key_focus_only` 保留：`foreground_ok()` 仍被自测/探针直接调用。
             "key_focus_only": True,
-            # ---- YOLO 方向（2026-12-12 档 1：`current_facing` 的唯一来源）----
+            # ---- YOLO 方向（2026-12-12 档 1/2：`current_facing` 的唯一来源）----
             # 模型每批给一个 左/右/中；连续 visual_stable 批同向、分数过线、
             # 且不在攻击锁窗与发键后的保护窗内，才改 current_facing。
-            # 方向键（走位/转身/人手）一律只写 `cmd_facing`（攻击盒口径），
-            # 所以视觉翻面**不影响能不能打到**，只影响 ws.facing / HUD / 选怪偏好。
+            # 档 2 起**攻击盒也直接吃这个信念**（box_facing 恒等 current_facing），
+            # 方向键（走位/转身/人手）只写已无消费者的 `cmd_facing`。
+            # 所以视觉翻面同时决定「盒子在哪一侧」和 ws.facing / HUD / 选怪偏好。
             "visual_primary": True,
             "visual_enable": True,
             # 2026-12-12 二次实测后回到 2：300 帧实机复算，stable=3 与 stable=2
