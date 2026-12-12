@@ -299,6 +299,50 @@ def main() -> int:
         ck(s_retry > wcv.verify_min and wcv._verified is True,
            "超过 1 秒重新校验，画面正常就恢复可信", (round(s_retry, 3), wcv._verified))
 
+    print("\n--- 5. 越界守卫 + 跳变诊断（2026-12-12 实机逼出来的）---")
+    # 101030404 实测 `[位置] 疑似掉层 P2→P11 y 1267→2095`，而 world_h=1738、
+    # center_y≈869 —— y=2095 对应的 norm_y≈1.70，黄点已经跑到内框外 70%，
+    # 是彻底失配帧。这种帧必须整帧作废，不许喂给 snap→platform_id→层过滤。
+    img5 = read_bgr(os.path.join(FIX, "mm_104040000_a.png"))
+    h5, w5 = img5.shape[:2]
+    wcg = worldcoord.WorldCoord(md, cfg)
+    glog: List[str] = []
+    wcg.log = glog.append
+
+    bad = TrackerResult(is_detected=True, norm_pos=(0.65, 1.70),
+                        inner_box=(0, 0, w5, h5), timestamp=1.0)
+    ck(wcg.solve(bad, frame=img5, now=1.0) is None, "norm_y=1.70 的越界帧整帧作废")
+    ck(wcg.bad_norm == 1, "越界计数 +1", wcg.bad_norm)
+    ck(any("越界帧丢弃" in s for s in glog), "越界时打一行现场", glog)
+
+    bad2 = TrackerResult(is_detected=True, norm_pos=(-0.10, 0.50),
+                         inner_box=(0, 0, w5, h5), timestamp=1.1)
+    ck(wcg.solve(bad2, frame=img5, now=1.1) is None, "norm_x=-0.10 同样作废")
+
+    # 贴边不误杀：norm=0.0 是合法位置（人站在地图最左端），只 clamp 不丢弃
+    edge = TrackerResult(is_detected=True, norm_pos=(0.0, 0.0),
+                         inner_box=(0, 0, w5, h5), timestamp=1.2)
+    wp_e = wcg.solve(edge, frame=img5, now=1.2)
+    ck(wp_e is not None, "贴边 norm=0.0 仍然出坐标（clamp 不丢弃）",
+       None if wp_e is None else (round(wp_e.x, 1), round(wp_e.y, 1)))
+
+    # 跳变诊断：相邻帧 raw 差 30px 世界坐标 → 必须留一行带 box/dot/norm
+    wcj = worldcoord.WorldCoord(md, cfg)
+    jlog: List[str] = []
+    wcj.log = jlog.append
+    a = TrackerResult(is_detected=True, norm_pos=(0.50, 0.50),
+                      inner_box=(0, 0, w5, h5), timestamp=10.0,
+                      subpixel_pos=(70.0, 60.0))
+    b = TrackerResult(is_detected=True, norm_pos=(0.52, 0.50),
+                      inner_box=(0, 0, w5, h5), timestamp=11.2,
+                      subpixel_pos=(72.0, 60.0))
+    wcj.solve(a, frame=img5, now=10.0)
+    ck(not any("跳变" in s for s in jlog), "首帧没有前一帧，不打跳变", jlog)
+    wcj.solve(b, frame=img5, now=11.2)
+    ck(any("跳变" in s for s in jlog), "相邻帧跳 2 个 norm 像素 → 打跳变（附 box/dot）",
+       jlog)
+    ck(any("dot=" in s for s in jlog), "跳变行里带黄点坐标（分清 box 漂还是 dot 漂）", jlog)
+
     print("\n" + "=" * 60)
     print("世界坐标自测 %d/%d 通过" % (ck.ok, ck.ok + len(ck.bad)))
     if ck.bad:

@@ -1787,11 +1787,21 @@ def _test_states(ck: Check) -> None:
     fsmF._watch_floor(_PF(400.0, 5))
     fsmF._watch_floor(_PF(410.0, 5))
     ck(not _flogs, "同平台小位移不记掉层", _flogs)
+    # 2026-12-12：门限 16 → 55。101030404 相邻台层距就是 32px，20px 的落差是
+    # 正常下台，记下来就是构造性误报（实机 7 条里 6 条是假的，真掉层被噪声埋掉）。
     fsmF._watch_floor(_PF(430.0, 6))
-    ck(any("疑似掉层" in s for s in _flogs), "P5→P6 且 y 下沉 20px → 记一行", _flogs)
+    ck(not _flogs, "P5→P6 只下沉 20px（< drop_log_dy）→ 不记", _flogs)
+    fsmF._watch_floor(_PF(520.0, 7))
+    ck(any("疑似掉层" in s for s in _flogs), "P6→P7 且 y 下沉 90px → 记一行", _flogs)
+    # 主动走位/换层时落差是计划内的，全图模式每跳一次台都会跨层
+    _n1 = len(_flogs)
+    fsmF.state = BotState.PATROLLING
+    fsmF._watch_floor(_PF(640.0, 8))
+    ck(len(_flogs) == _n1, "巡逻走位中跨台不记掉层", _flogs[_n1:])
+    fsmF.state = BotState.IDLE
     _n0 = len(_flogs)
-    fsmF._watch_floor(_PF(430.0, None))
-    fsmF._watch_floor(_PF(435.0, 6))
+    fsmF._watch_floor(_PF(640.0, None))
+    fsmF._watch_floor(_PF(645.0, 8))
     ck(len(_flogs) == _n0, "爬绳/跳跃那几帧 platform_id 置空不算掉层", _flogs[_n0:])
 
     # 配置写反（resume ≥ break）不许变成单阈值 —— 自动折半/加倍，保证一定有余量
@@ -2874,7 +2884,77 @@ def selftest() -> int:
     _test_penalty(ck)
     _test_patrol(ck)
     _test_sweep_dwell(ck)
+    _test_potion(ck)
     return ck.report()
+
+
+def _test_potion(ck) -> None:
+    """自动回血/回蓝（2026-12-12）。重点是**抖动不许把失败计数清零**。
+
+    实机证据（101030404，18:01~18:05）：4 次喝药日志全是「本轮第 1 次」，
+    而 `[药] 回血 30% < 30%` 说明按 `%.0f` 打出来的两边相等 —— 真实值是
+    29.6 < 30.0，血条读数在阈值上本来就会抖。旧代码 `pct >= th` 就清
+    `_pot_fail`，一抖上去就清零，于是 `potion_max_fail=8` 那条
+    「连喝 8 次不涨 → 停手」的兜底**永远不会触发**（会一直按 pageup）。
+    """
+    print("\n§4.1 自动回血：阈值抖动不许清零失败计数")
+
+    def _mk():
+        fsm, box, d, _p = _mk_fsm()
+        fsm._cfg["action"] = {"hp": {"on": True, "value": 30.0, "key": "pageup"},
+                              "mp": {"on": False, "value": 20.0, "key": ""}}
+        logs: List[str] = []
+        fsm.log = logs.append
+        return fsm, box, d, logs
+
+    def _ws(pct):
+        return WorldState(now=time.perf_counter(), hp_pct=pct, player_found=True)
+
+    # 1) 正常触发 + 日志精度
+    fsm, _box, d, logs = _mk()
+    fsm._maybe_potion(_ws(0.296), 100.0)
+    ck(any("tap" == e[1] and e[2] == "pageup" for e in d.events),
+       "血量低于阈值 → 按一次回血键", d.events)
+    ck(any("29.6% < 30.0%" in s for s in logs),
+       "日志打到 1 位小数（不再出现 30% < 30%）", logs)
+
+    # 2) 抖到阈值上方一点（还没到 +5% 安全区）→ 不许清零
+    fsm._maybe_potion(_ws(0.304), 100.9)
+    fsm._maybe_potion(_ws(0.296), 101.8)
+    ck(any("第 2 次" in s for s in logs),
+       "读数在阈值上抖一下不清零（第 2 次仍然累加）", logs)
+
+    # 3) 真回到安全区才复位
+    fsm._maybe_potion(_ws(0.40), 102.7)
+    fsm._maybe_potion(_ws(0.296), 103.6)
+    ck(any("第 1 次" in s for s in logs[logs.index(
+        [x for x in logs if "第 2 次" in x][0]):]),
+       "真回到 40%（> 阈值+5%）→ 计数复位成第 1 次", logs)
+
+    # 4) 连喝不涨 → 到 8 次必须停手，之后一拍都不许再按
+    fsm2, _b2, d2, logs2 = _mk()
+    t = 200.0
+    for _ in range(10):
+        fsm2._maybe_potion(_ws(0.25), t)
+        t += 1.0
+    ck(fsm2._pot_stop.get("hp") is True, "连喝到上限 → 置停手（不再硬按）",
+       fsm2._pot_stop)
+    ck(any("停手" in s for s in logs2), "停手时打一行日志", logs2)
+    n_tap = sum(1 for e in d2.events if e[1] == "tap")
+    ck(n_tap == fsm2.potion_max_fail, "一共只按了 max_fail 次（不多按）",
+       (n_tap, fsm2.potion_max_fail))
+
+    # 5) 读不到（None）绝不喝 —— None 与 0.0 严格区分
+    fsm3, _b3, d3, _l3 = _mk()
+    fsm3._maybe_potion(WorldState(now=time.perf_counter(), hp_pct=None), 300.0)
+    ck(not d3.events, "hp_pct=None（死亡/黑屏/闪白）→ 一次都不按", d3.events)
+
+    # 6) 修饰键不接（端侧 PRESS 会覆盖 modifier 位图，把按着的攻击键冲掉）
+    fsm4, _b4, d4, logs4 = _mk()
+    fsm4._cfg["action"]["hp"]["key"] = "ctrl"
+    fsm4._maybe_potion(_ws(0.20), 400.0)
+    ck(not d4.events, "回血键设成修饰键 → 不按", d4.events)
+    ck(any("修饰键" in s for s in logs4), "并且打一行说明", logs4)
 
 
 # --------------------------------------------------------------------------- 日志

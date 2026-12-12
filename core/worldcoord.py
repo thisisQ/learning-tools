@@ -148,6 +148,15 @@ class WorldCoord:
         self._verify_score = 1.0
         self._verify_t = 0.0
         self.log = None                    # 可选：引擎注入，只在偏移兜底时打一行
+        # ---- 失配帧守卫 / 跳变诊断（2026-12-12 实机逼出来的）----
+        # 101030404 实测 `[位置] 疑似掉层 P2→P11 y 1267→2095`，而这张图 world_h=1738、
+        # center_y≈869 —— y=2095 要求 norm_y≈1.7，黄点已经跑到内框外 70%，是彻底的
+        # 失配帧。它一路喂给 snap→platform_id→层过滤，表现为「掉层」+ 同层怪整批被
+        # 切掉（`[锁]` 的 切0 与 切8 在相邻两拍互翻，空台秒切跟着误判）。
+        self.bad_norm = 0                  # 累计丢弃的越界帧（run.log 只打限流摘要）
+        self._bad_log = -99.0               # 上次打越界日志的时间戳
+        self._jit = None                    # 上一帧 raw 世界坐标（跳变诊断用）
+        self._jit_t = -99.0                 # 上次打跳变日志的时间戳
 
         # ---- 「最近 0.8 秒真的没动」判据（2026-12-10 第二轮重写）----
         # 只在明确站定时才允许改 bias。原因：bias 是常量（黄点相对脚底的偏移），
@@ -319,6 +328,9 @@ class WorldCoord:
         # 走的是 reset()，不清就会带着上一张图的结论把兜底永久关死。
         self._bias_ok = False
         self._miss_t0 = None
+        # 换图后 raw 是另一套坐标系，旧的上一帧留着必然报一次假跳变
+        self._jit = None
+        self._jit_t = -99.0
         if self.motion is not None:
             self.motion.reset()
 
@@ -561,9 +573,51 @@ class WorldCoord:
             return None
 
         nx, ny = res.norm_pos
+        # ---- 越界守卫（2026-12-12）----
+        # 只在 **norm** 上拦，拦掉就整帧作废，**不做 clamp**：
+        # clamp 会把失配帧伪装成「贴边站立」——坐标看着合法、其实错了一整屏，
+        # 比丢一帧更坏（上一版就是因为没有这条守卫，y=2095 被当真事记进了掉层日志）。
+        # 容差 2%：贴边站立时 norm 会擦到 0/1，留一点余量免得把正常帧也拒了。
+        if not (-0.02 <= nx <= 1.02 and -0.02 <= ny <= 1.02):
+            self.bad_norm += 1
+            t_bad = float(getattr(res, "timestamp", 0.0) or 0.0)
+            if self.log is not None and t_bad - self._bad_log >= 2.0:
+                self._bad_log = t_bad
+                self.log("[坐标] 越界帧丢弃 norm=(%.2f,%.2f) box=%s dot=%s（累计 %d）"
+                         % (nx, ny, res.inner_box, res.subpixel_pos, self.bad_norm))
+            return None
+        nx = 0.0 if nx < 0.0 else (1.0 if nx > 1.0 else nx)
+        ny = 0.0 if ny < 0.0 else (1.0 if ny > 1.0 else ny)
         # 数据不可信时不许吸附：错的 foothold 比不吸附更坑。canvas 校验保留，
         # 它在这里的职责只是「这张 canvas 和当前画面是不是同一张图」。
         sc = self._canvas_verified(res, frame)
-        return (nx * md.world_w - md.center_x,
-                ny * md.world_h - md.center_y,
-                "direct", sc >= self.verify_min, None, sc)
+        wx = nx * md.world_w - md.center_x
+        wy = ny * md.world_h - md.center_y
+        self._note_jitter(wx, wy, res)
+        return (wx, wy, "direct", sc >= self.verify_min, None, sc)
+
+    def _note_jitter(self, wx: float, wy: float, res) -> None:
+        """raw 坐标跳变诊断（2026-12-12，只读）。
+
+        为什么要有：同一轮里 `[动作]` 原地起跳横移恒为 **-31px**（= 2 × 16.09 一格），
+        而 `[锁]` 的 dy 在相邻两拍从 24 跳到 122 —— 三处症状同源，但光看结果分不清
+        是 **内框（inner_box）漂了 2px** 还是 **黄点质心被黄地形线拽了 2px**。
+        这两个修法完全不同，所以先把两个候选连同 norm 一起打出来。
+
+        24px ≈ 1.5 格：人走路最快 70px/s、15Hz 下一帧 4.7px，追不上这个门限；
+        跳跃/掉落/失配才会撞上，正是要抓的场景。1s 限流，正常挂机不吵。
+        """
+        prev = self._jit
+        self._jit = (wx, wy)
+        if prev is None or self.log is None:
+            return
+        dx, dy = wx - prev[0], wy - prev[1]
+        if abs(dx) < 24.0 and abs(dy) < 24.0:
+            return
+        t = float(getattr(res, "timestamp", 0.0) or 0.0)
+        if t - self._jit_t < 1.0:
+            return
+        self._jit_t = t
+        self.log("[坐标] 跳变 Δ(%.0f,%.0f) → (%.0f,%.0f) box=%s dot=%s norm=(%.3f,%.3f)"
+                 % (dx, dy, wx, wy, res.inner_box, res.subpixel_pos,
+                    float(res.norm_pos[0]), float(res.norm_pos[1])))

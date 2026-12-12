@@ -330,7 +330,11 @@ class PlatformPatrolFSM:
         #     空台照样罚站，全图清台效率被拖死）；
         #   · 超时兜底：看得见怪 / 判据没稳时最多等到 dwell_max，防一只卡角怪
         #     把整轮巡逻拖住。
-        self.empty_sec = float(pa.get("empty_sec", 0.35))
+        # 0.35 → 0.9（2026-12-12 实机）：0.35s 只有 5 拍，坐标/层判定抖一两拍
+        # 把同层怪整批切掉（`[锁]` 里 切0 与 切8 相邻两拍互翻）就够判「本台已空」，
+        # 表现是「刚上去打两只又跑了」。全图 24 个台每台多等 0.55s ≈ 一轮 13s，
+        # 这个代价换「不误判空台」是值的；真空台仍由 dwell_max 兜底。
+        self.empty_sec = float(pa.get("empty_sec", 0.9))
         self.dwell_max = float(pa.get("dwell_max", 8.0))
         # 扫屏：宽台刚上去只看得见半边。先走向「离自己远的那一端」把整条台过一遍，
         # 再回中心驻留（05 §2.2 要求的「中部驻留点」这段实现原来是空的）。
@@ -1089,12 +1093,24 @@ class CombatFSM:
         self.retreat_pad = 32.0
         self.retreat_tol = 12.0
         self._floor_last = None         # 掉层观测：(platform_id, y) 上一拍
+        # 掉层日志的落差门限（2026-12-12）：原来是 16px（一格），可 101030404 这张图
+        # **相邻台层距就是 32px**（实测 P1→P2 34、P2→P3 35、P5→P6 32）—— 也就是每次
+        # 正常往下走一台都会被记成「疑似掉层」，这是构造性误报，跟坐标飘没飘无关。
+        # 55 明显大于单级台阶，又不至于漏掉真掉层（真掉层至少跨两层）。
+        self.drop_log_dy = 55.0
         # ---- 自动回血/回蓝（2026-12-12 新增，见 `_maybe_potion`）
         # 参数不放进 config 的 `action` 段：那一段由 HUD 整段 read-modify-write 落盘，
         # 写进去的字段下次点一下界面就被抹掉了。代码常量更可靠。
         self.potion_cd = 0.8            # 两次喝药的最小间隔（秒）
         self.potion_max_fail = 8        # 连喝这么多次血还不涨 → 判「没药了」停手
         self.potion_none_limit = 60     # 连续这么多拍读不到血条 → 判 ROI 失配停手
+        # 失败计数的复位迟滞（2026-12-12 实机逼出来的）：原来 `pct >= th` 就清零
+        # `_pot_fail`，而血条读数在阈值上本来就会抖（实测 29.6 ↔ 30.4，`%.0f` 全显示
+        # 成 30%）—— 一抖上去就清零，于是 4 次喝药全打「本轮第 1 次」，
+        # `potion_max_fail=8` 那条「连喝不涨就停手」的兜底**永远不会触发**。
+        # 现在必须真回到「阈值 + 5%」才算回来；阈值~阈值+5% 之间是死区：
+        # 不喝、也不清零，让失败次数老实累加。
+        self.potion_reset_margin = 0.05
         self._pot_ts = {}               # name → 上次喝的时刻
         self._pot_last = {}             # name → 上次喝时的血量（判「这口有没有效」）
         self._pot_fail = {}             # name → 连喝未生效次数
@@ -1449,9 +1465,11 @@ class CombatFSM:
                              % (label, name.upper(), n))
                 continue
             self._pot_none[name] = 0
-            if pct >= th:
-                self._pot_fail[name] = 0        # 血回来了 → 失败计数复位
+            if pct >= th + self.potion_reset_margin:
+                self._pot_fail[name] = 0        # 真回到安全区（阈值 + 5%）才复位
                 continue
+            if pct >= th:
+                continue                        # 死区：没安全到能复位，也没低到该喝
             if now - self._pot_ts.get(name, 0.0) < self.potion_cd:
                 continue
 
@@ -1478,7 +1496,7 @@ class CombatFSM:
             self._pot_fail[name] = fail + 1
             self._pot_ts[name] = now
             self._pot_last[name] = pct
-            self.log("[药] %s %.0f%% < %.0f%% → 按 %s（本轮第 %d 次）"
+            self.log("[药] %s %.1f%% < %.1f%% → 按 %s（本轮第 %d 次）"
                      % (label, pct * 100.0, th * 100.0, key, fail + 1))
             try:
                 self.driver.tap(key)
@@ -1490,9 +1508,15 @@ class CombatFSM:
         """掉层观测（2026-12-12）：用户亲眼看到人被顶下平台，但日志里一点痕迹都没有。
 
         只**记录**，不反应（反应是 `_pos_blocked` + `_retreat_from_edge` 的事）：
-        `platform_id` 换了且 y 比上一拍下沉超过一格(16px=1 格) 就写一行，带前后
+        `platform_id` 换了且 y 比上一拍下沉超过 `drop_log_dy` 就写一行，带前后
         平台 id 与落差。爬绳/跳跃那几帧 `platform_id` 本来就是空的，置空不算掉层
         （只在「上一拍和新拍都有值」时比较）。
+
+        **两个收紧（2026-12-12 第二轮，实机日志逼出来的）**：
+          1. 门限 16px → 55px。这张图相邻台只差 32px，16 的门限等于「正常下台必误报」，
+             7 条里 6 条是假的，真掉层反而被噪声埋掉。
+          2. 主动走位/换层时根本不记：`PATROLLING` 里 A* 就是要带人跨台，落差是计划内的。
+             不排除的话全图模式每跳一次台就多一条假掉层。
         """
         pid = ws.platform_id
         y = float(ws.world_pos[1]) if ws.world_pos is not None else None
@@ -1502,10 +1526,15 @@ class CombatFSM:
         self._floor_last = (int(pid), y)
         if last is None:
             return
+        if self.state in (BotState.PATROLLING, BotState.APPROACHING, BotState.UNSTUCK):
+            return                              # 主动走位，落差是计划内的
         lpid, ly = last
-        if int(pid) != lpid and (y - ly) > 16.0:
-            self.log("[位置] 疑似掉层：P%d → P%d，y %.0f → %.0f（下沉 %.0fpx）"
-                     % (lpid, int(pid), ly, y, y - ly))
+        if int(pid) != lpid and (y - ly) > self.drop_log_dy:
+            # 同一对平台 5s 内只记一次：坐标在两层之间来回抖时，
+            # 原来会把「P5→P6」刷成几十行，看着像掉了十几次。
+            self._hold_log("floor_%d_%d" % (lpid, int(pid)),
+                           "[位置] 疑似掉层：P%d → P%d，y %.0f → %.0f（下沉 %.0fpx）"
+                           % (lpid, int(pid), ly, y, y - ly), every=5.0)
 
     def _read(self) -> Optional[WorldState]:
         if self.snapshot is None:
