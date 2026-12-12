@@ -467,9 +467,9 @@ def selftest() -> int:
        (fh.n, getattr(r1, "player_dir", None)))
 
     fe = FacingEngine({})                       # 走默认配置：验的就是实机生效的那套
-    step, thr = fe.visual_stable, fe.visual_min_score
-    ck(step == 3 and abs(thr - 0.60) < 1e-6,
-       "默认门槛已收紧（stable=3 / min_score=0.60）", (step, thr))
+    step, thr, guard = fe.visual_stable, fe.visual_min_score, fe.visual_guard_sec
+    ck(step == 2 and abs(thr - 0.60) < 1e-6 and abs(guard - 0.15) < 1e-6,
+       "默认门槛（stable=2 / min_score=0.60 / guard=0.15）", (step, thr, guard))
     fe.current_facing = "right"
     for i in range(step - 1):                   # 差一批到 stable → 不许改
         fe.note_visual("left", 0.9, now=100.0 + i * 0.1)
@@ -505,11 +505,19 @@ def selftest() -> int:
 
     fe = FacingEngine({})
     fe.current_facing = "right"
-    fe.note_dir(1)                              # 刚发键 → 保护窗
+    # 显式给 `_cmd_ts`：不靠 note_dir 的真实时钟，避免「4 次调用耗时 > guard」让断言
+    # 随机器快慢抖动。4 批共 0.09s，仍落在 guard 0.15s 内。
+    fe._cmd_ts = 1000.0
     for i in range(4):
-        fe.note_visual("left", 0.9)
-    ck(fe.current_facing == "right", "发键后保护窗内不改（检测批次滞后 1~3 帧）",
+        fe.note_visual("left", 0.9, now=1000.0 + i * 0.03)
+    ck(fe.current_facing == "right",
+       "发键后保护窗内不改（guard=%.2fs，4 批共 0.09s）" % fe.visual_guard_sec,
        fe.current_facing)
+    # 过窗之后必须能接管：guard 收得太狠就变成永久屏蔽，这条防的就是那个
+    fe.note_visual("left", 0.9, now=1000.0 + fe.visual_guard_sec + 0.01)
+    fe.note_visual("left", 0.9, now=1000.0 + fe.visual_guard_sec + 0.08)
+    ck(fe.current_facing == "left" and fe.vis_flip == 1,
+       "guard 过期后视觉能接管（不是永久屏蔽）", (fe.current_facing, fe.vis_flip))
 
     fe = FacingEngine({})
     fe.current_facing = "right"
