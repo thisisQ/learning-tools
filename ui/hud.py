@@ -105,6 +105,13 @@ WHITE = (240, 240, 240)
 GRAY = (150, 150, 150)
 CYAN = (240, 220, 60)
 
+# 攻击盒单独一套色/线宽（BGR）。不直接用上面的 RED：
+#   ① RED=(90,90,235) 偏粉，跟 AMBER 怪框缩图后容易糊在一起；
+#   ② 预览是 1707→约 1000 等比缩（0.586），1px 会被抗锯齿淡掉。
+# 纯红 + 3px，缩完约 1.8px，在满屏特效里也能一眼找到。
+ATTACK_RED = (0, 0, 255)
+ATTACK_THICK = 3
+
 
 def _rect_of(box: Optional[Tuple[int, int, int, int]]) -> Optional[Tuple[int, int, int, int]]:
     """05 的 attack_box 是 xywh，画框要四角。混用不会报错，只会画到画面外。"""
@@ -121,7 +128,7 @@ def annotate_frame(frame, res, tracks, mmres, wpos):
     img = frame.copy()
     ab = _rect_of(getattr(res, "attack_box", None))
     if ab is not None:
-        cv2.rectangle(img, (ab[0], ab[1]), (ab[2], ab[3]), RED, 1)
+        cv2.rectangle(img, (ab[0], ab[1]), (ab[2], ab[3]), ATTACK_RED, ATTACK_THICK)
     bb = getattr(res, "player_bbox", None)
     if bb:
         x, y, w, h = [int(v) for v in bb]
