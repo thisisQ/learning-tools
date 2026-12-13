@@ -118,9 +118,10 @@ _APPROACH_POLL_SEC = 0.08
 # `起手16 / 出盒16` = 100%，`[打击] 出框 溢出 x=0~8`、`[走位] 距怪 p50=94px`、
 # 让行中断 125/126 = 99.2% 累计 74.2s。怪往外挪 1~8px 就出框，退出重进循环。
 #
-# 内缩 18px 让打断点落到 ≈76px（仍在盒内、留 19px 余量），怪晃两下也不会立刻出框。
-# **只缩 X，不缩 Y**：纵向容差本来就小，缩 Y 会让"贴着怪脸走过去"变成常态。
-_APPROACH_INSET = 18.0
+# 内缩 9px 让打断点落到 ≈86px（仍留 9px 余量），人离怪再远一点，接触伤害会降。
+# 代价要说清：余量从 19px 缩到 9px，怪稍微后撤/晃动就更容易出框，`[打击] 出框`
+# 这条数**可能会回升** —— 那是几何必然，不是内缩失效。
+_APPROACH_INSET = 9.0
 
 # 扫屏途中「因远目标打断」的冷却（2026-12-13）。
 #
@@ -235,6 +236,19 @@ class PatrolPhase(Enum):
     DWELLING = "驻留"
 
 
+# 换层（跨平台移动）相关阶段：这些阶段里**不允许被同层远怪拉走**（2026-12-13）。
+#
+# 实机证据：抓绳失败退回 `RECOVER → PLAN` 后，下一拍 `_t_patrol` 的
+# `_should_approach` 不限距离（用户 2026-12-03 定的「远的同平台怪也要追」），
+# 直接把正在换层的人拉去追同层远怪，换层就此搁置；`_execute` 被让行打断后
+# （日志 `重试本段 N/2`）phase 停在 `EXECUTE`，同样被截胡。
+#
+# **不含 POSITIONING / DWELLING / ARRIVED / OBSERVE**：扫屏和驻留阶段
+# 「同层有怪就回头」是 2026-12-03 的明确诉求，必须原样保留。
+_TRANSIT_PHASES = (PatrolPhase.PLAN, PatrolPhase.EXECUTE,
+                   PatrolPhase.VERIFY, PatrolPhase.RECOVER)
+
+
 @dataclass
 class WorldState:
     """一帧的世界快照。字段全部来自视觉层，状态机只读。"""
@@ -319,11 +333,15 @@ class WorldState:
         `attack_rect` / `rear_rect` 都没给时（离线自测的老用例）退回 bool 字段，
         语义不变。`t` 不传就取 `fresh_target()`。
 
-        `inset`（2026-12-13）：把盒子**只在 X 方向**往里收，用于逼近走位的让行
-        闸门（见 `_approach_interrupt`）。**Y 方向一概不收** —— 收 Y 等于把盒子
-        上下各削 `inset`，很多技能本来就只有 40~60px 的纵向容差，怪一跳一漂就
-        判成"盒里没怪"，人会贴着怪脸一路走过去。窄盒（回身盒）还要防收成空盒：
-        单侧最多吃到自身宽度的 35%，两侧合起来 70%，永远留 30% 的可用宽度。
+        `inset`（2026-12-13）：把盒子**只在 X 方向、只从远离玩家中心的那一侧**往里收，
+        用于逼近走位的让行闸门（见 `_approach_interrupt`）。**Y 方向一概不收**。
+
+        为什么不能两侧对称缩（原来那版就是错的）：前盒是 `[px, px+95]`，它的
+        `r[0]` 正好是玩家中心那一侧，两侧各缩 18 就变成 `[px+18, px+77]` ——
+        人脚下 `[px-18, px+18]` 这 36px 成了判 False 的盲区。`walk_to_x` 是阻塞的、
+        interrupt 每 10ms 才问一次，盲区里刹不住车就会直接顶到怪身上吃接触伤害。
+        现在按 `px` 判哪边是外沿：外沿才缩，靠 px 的那侧原样保留。
+        窄盒（回身盒）还要防缩成空盒：单侧最多吃自身宽度的 35%。
         """
         if self.player_xy is None:
             return False
@@ -335,11 +353,18 @@ class WorldState:
         if not rects:
             return bool(getattr(t, "is_in_attack_range", False)
                         or getattr(t, "needs_turn", False))
+        px = float(self.player_xy[0])
         ax, ay = anchor_of(t)
+        _ins = float(inset)
         for r in rects:
-            _ex = min(float(inset), max(0.0, (float(r[2]) - float(r[0])) * 0.35))
-            if (r[0] + _ex <= ax <= r[2] - _ex
-                    and r[1] <= ay <= r[3]):
+            x0, y0, x1, y1 = float(r[0]), float(r[1]), float(r[2]), float(r[3])
+            if _ins > 0.0:
+                _ex = min(_ins, max(0.0, (x1 - x0) * 0.35))
+                if x0 < px - 1.0:              # 左外沿（回身盒远端）才缩
+                    x0 = min(px, x0 + _ex)
+                if x1 > px + 1.0:              # 右外沿（前盒远端）才缩
+                    x1 = max(px, x1 - _ex)
+            if x0 <= ax <= x1 and y0 <= ay <= y1:
                 return True
         return False
 
@@ -1508,10 +1533,12 @@ class CombatFSM:
         # 直到 3s 超时。真正的停止条件是 `interrupt_check`（怪进攻击框就打断），
         # 这个容差只负责「别踩到怪身上」，12 ≈ 大半格，够容忍视觉量化台阶。
         self.approach_tol = int(cb.get("approach_tolerance", 12))
-        # 逼近时停在怪前方多少 px（2026-12-03）。真正的停止条件仍是 interrupt
-        # （怪进攻击盒就打断），这个数只负责「interrupt 晚一拍时别撞到怪身上」。
-        # 60 ≈ 半格多一点，远小于近战 reach_x=95，不影响正常打断距离。
-        self.approach_stop = float(cb.get("approach_stop", 60.0))
+        # 逼近时停在怪前方多少 px（2026-12-03；2026-12-13 提到 72）。
+        # **真正的停止条件仍是 interrupt**（`_approach_interrupt` 的内缩盒），
+        # 内缩 9px → 打断点 = reach-9 = 86px（近战 95）。86 > 72，所以这个数在
+        # 近战下**仍不会先触发**，它只是「interrupt 晚一拍时的安全目标点」。
+        # 提它是为了贴近实际停留距离，别再出现「参数写 60、人停 86」的错位感。
+        self.approach_stop = float(cb.get("approach_stop", 72.0))
         self.loot_enabled = bool(cb.get("loot_enabled", False))
 
         st = dict(cb.get("stuck") or {})
@@ -1932,7 +1959,10 @@ class CombatFSM:
             self.counters["attacks"] += 1
             self.enter(BotState.ATTACKING)
             return
-        if self._should_approach(ws):
+        # 换层阶段不许被同层远怪拉走（2026-12-13）：此时人在过边/重试/恢复，
+        # 半路切 APPROACHING 会把换层搁置。贴身怪仍由上面的 `can_reach` 接手。
+        if (self.patrol.phase not in _TRANSIT_PHASES
+                and self._should_approach(ws)):
             self.counters["approaches"] += 1
             self.enter(BotState.APPROACHING)
             return
@@ -2866,7 +2896,11 @@ class CombatFSM:
             self.enter(BotState.PATROLLING)
             return
         self._log_no_reach(ws, t)
-        self.enter(BotState.APPROACHING if self._should_approach(ws)
+        # 换层阶段不切追怪（2026-12-13）：清完绳底贴身怪 / 怪被击退出盒时，
+        # 原来会顺手进 APPROACHING 把人拉走，换层同样被搁置。
+        self.enter(BotState.APPROACHING
+                   if (self.patrol.phase not in _TRANSIT_PHASES
+                       and self._should_approach(ws))
                    else BotState.PATROLLING)
 
     def _walk_diag(self, why: str) -> str:
@@ -2909,14 +2943,19 @@ class CombatFSM:
         return ("  " + " ".join(parts)) if parts else ""
 
     def _approach_interrupt(self) -> bool:
-        """逼近走位的让行闸门：暂停/热重排 **或**「内缩 18px 后的盒」里有怪。
+        """逼近走位的让行闸门：暂停/热重排 **或**「只缩远端 9px 的盒」里有怪。
 
         为什么不直接用 `interrupt_check`：它内部的 `can_hit` 在距怪 ≈94px 就成立
-        （攻击盒外沿），于是人刚擦到边缘就被打断进 ATTACKING，`approach_stop=60`
+        （攻击盒外沿），于是人刚擦到边缘就被打断进 ATTACKING，`approach_stop`
         形同虚设 —— 实机 60s 统计「起手16 / 出盒16 = 100%」，出框时溢出 x 只有 0~8px。
-        内缩后打断点 ≈76px，怪晃一下仍在盒内，不会立刻退出攻击态。
+        内缩 9px（`_APPROACH_INSET`）后打断点 ≈86px，人离怪远一点，接触伤害会降；
+        **代价是距刀光只剩 9px 余量，出框数可能回升**（几何必然，不是内缩失效）。
 
-        **只在内缩后判别人物/锚点为空的情形照旧返回 False**：`in_box_now` 自己会在
+        `in_box_now(inset=...)` 只缩**远离玩家中心**的那一侧：前盒 `[px, px+95]`
+        的近端 `px` 保持不动，脚下不会出现「贴身却判盒外」的盲区（旧版两侧对称缩
+        留了 36px 盲区，走位阻塞期间会直接顶到怪身上）。
+
+        **人物/锚点为空的情形照旧返回 False**：`in_box_now` 自己会在
         `player_xy is None` / 没目标时返回 False，与原来行为一致（宁可多走一步，也不会
         因为定位丢了就停在半路）。暂停那一路必须自己判，`in_box_now` 不知道暂停。
         """

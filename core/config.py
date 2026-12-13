@@ -741,7 +741,11 @@ DEFAULTS: dict = {
         "approach_tolerance": 12,
         # 逼近时停在怪前方多少 px（2026-12-03）。停止仍靠 interrupt，这个数只防
         # 「检测晚一拍（~80ms）就撞到怪身上」。60 远小于 reach_x=130，不影响打断。
-        "approach_stop": 60.0,
+        # 逼近时停在怪前方多少 px（2026-12-03；2026-12-13 60 → 72）。
+        # 注意：**它不是停步距离的决定者** —— 真正的打断点是 `_approach_interrupt`
+        # 的内缩盒（reach - _APPROACH_INSET）。近战 reach=95、inset=9 → 86px，
+        # 86 > 72，所以近战下 interrupt 仍先触发，这个值只是「晚一拍时的安全目标点」。
+        "approach_stop": 72.0,
         "stuck": {"dx": 12, "dy": 12, "sec": 3.5, "climb_sec": 2.0, "edge_fail": 2},
         "walk": {"tolerance": 18, "timeout": 3.5, "safe_margin": 25, "duty_scale": 0.4,
                  "period": 0.01},

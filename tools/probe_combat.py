@@ -451,7 +451,10 @@ def _test_climb(ck: Check) -> None:
                            "jump_tap": 0.01, "confirm_sec": 0.02, "grab_retry": 0,
                            "check_sec": 0.005, "climb_timeout": 3.0, "top_hold_sec": 0.02,
                            "top_land_sec": 0.02, "stall_sec": 0.04, "stuck_retry": 1,
-                           "stuck_relead": 0.02},
+                           "stuck_relead": 0.02,
+                           # 这一条只验「爬行半路停滞」，抓绳顺序无关 → 关掉横扫，
+                           # 否则新代码会先跑一次真横扫，把按键序列污染掉
+                           "diag_grab": False},
                     walk={"tolerance": 18, "timeout": 3.0, "safe_margin": 25,
                           "duty_scale": 0.4, "period": 0.005})
     dS = FakeDriver()
@@ -2270,7 +2273,7 @@ def _test_walk_speed(ck: Check) -> None:
     ck(went == [12], "层不对 → 先去 P12 换层", went)
     ck(not calls, "换层失败 → 本拍不横走（否则死循环：走到假桩位→又换层）", calls)
 
-    # ---- 抓绳：顺序是「先对齐原地跳，全没中才横扫兜底」（2026-12-10 反转）
+    # ---- 抓绳：向上**先横扫、没中才原地对齐跳**（2026-12-13 反转，推翻 12-10）
     d2 = FakeDriver()
     m2 = MotionController(d2, cfg)
     recs = []
@@ -2283,15 +2286,15 @@ def _test_walk_speed(ck: Check) -> None:
     m2.climb_ladder(1000.0, 0.0, get_player_x=lambda: 700.0,
                     get_player_y=lambda: 400.0)
     _lead = float(m2.c_climb["diag_lead"])
-    # get_player_y 恒定 400 → 原地跳永远判不出「抓住」，所以整条链一定走到兜底斜跳
-    ck(len(recs) >= 2 and abs(recs[-1][3] - (1000.0 - _lead)) < 1e-6
-       and recs[-1][4] is True,
-       "原地跳全没中 → 最后才横扫兜底：起跳线设在绳前 %.0fpx，过线不松方向键" % _lead,
-       recs[-1:])
-    ck(len(recs) >= 2 and recs[-1][2] in (None, 1.0),
-       "横扫兜底全程全速（不点按）", recs[-1:])
-    ck(len(recs) >= 2 and abs(float(recs[0][0]) - 1000.0) < 1e-6,
-       "横扫之前先试过原地对齐（第一段走位目标是绳 x，不是起跳线）", recs[:1])
+    # get_player_y 恒定 400 → 横扫也判不出「抓住」，所以整条链一定走完横扫再回垂直
+    ck(len(recs) >= 2 and abs(recs[0][3] - (1000.0 - _lead)) < 1e-6
+       and recs[0][4] is True,
+       "向上第一段就是横扫：起跳线设在绳前 %.0fpx，过线不松方向键" % _lead,
+       recs[:1])
+    ck(len(recs) >= 2 and recs[0][2] in (None, 1.0),
+       "横扫全程全速（不点按）", recs[:1])
+    ck(any(abs(float(r[0]) - 1000.0) < 1e-6 for r in recs[1:]),
+       "横扫没中才回到原地对齐（后面的走位目标是绳 x，不是起跳线）", recs)
 
     d3 = FakeDriver()
     m3 = MotionController(d3, cfg)
@@ -3142,43 +3145,48 @@ def _test_edge_net(ck: Check) -> None:
 
 
 def _test_approach_inset(ck: Check) -> None:
-    """§9 逼近内缩 / 按边助跑 / 扫屏打断冷却（2026-12-13）。"""
-    print("\n§9 逼近内缩 18px（只缩 X）/ 按边助跑 need_dist / 扫屏 2s 冷却")
+    """§9 逼近内缩 / 换层禁追 / 抓绳顺序 / 按边助跑 / 扫屏冷却（2026-12-13）。"""
+    print("\n§9 逼近内缩 9px（只缩远端）/ 换层禁追 / 横扫优先 / 按边助跑 / 扫屏 2s 冷却")
     import core.combat as CB
     from unittest import mock
 
-    # 1) inset 只缩 X，绝不缩 Y。盒子 (0,300)-(200,500)、玩家 (100,400)。
-    #    怪锚 x=105 距玩家 5px：内缩后 X 区间变 18~182，仍在；Y 区间仍是 300~500。
+    # 1) inset 只缩「远离玩家中心的那一侧」，Y 一律不缩。
+    #    真实前盒形状 = [px, px+reach]：玩家 x=100，前盒 100~195（近战 95）。
     ws = WorldState(player_xy=(100.0, 400.0), player_found=True,
-                    attack_rect=(0.0, 300.0, 200.0, 500.0),
-                    target=_tgt(center=(105, 305)))
-    ck(ws.in_box_now() is True and ws.in_box_now(inset=18.0) is True,
-       "内缩 18 后 x=105 / y=305 仍在盒内（X 削到 18~182）")
-    ws.target = _tgt(center=(15, 400))
-    ck(ws.in_box_now() is True and ws.in_box_now(inset=18.0) is False,
-       "x=15 不缩在盒内、内缩 18 后出盒（X 确实缩了）")
+                    attack_rect=(100.0, 300.0, 195.0, 500.0),
+                    target=_tgt(center=(105, 400)))
+    ck(ws.in_box_now() is True and ws.in_box_now(inset=9.0) is True,
+       "距 5px 贴身：内缩 9 后仍判盒内（近端不缩，脚下无盲区）")
+    ws.target = _tgt(center=(190, 400))
+    ck(ws.in_box_now() is True and ws.in_box_now(inset=9.0) is False,
+       "距 90px 贴外沿：内缩 9 后出盒（远端确实缩了）")
     ws.target = _tgt(center=(105, 305))
-    ck(ws.in_box_now(inset=18.0) is True,
-       "y=305 贴着盒上沿 300，内缩后仍判盒内（**Y 不缩**，否则会一路漏判）")
-    # 窄盒保护：宽 40px 的盒子缩 18 会变成 x 18~22 的空壳，35% 封顶后是 14~26。
+    ck(ws.in_box_now(inset=9.0) is True,
+       "y=305 贴盒上沿 300，内缩后仍判盒内（**Y 不缩**）")
+    # 窄盒防缩空：40px 宽、inset 30 → 35% 封顶 14（不封顶就是 100~110 的空壳）
     ws2 = WorldState(player_xy=(100.0, 400.0), player_found=True,
-                     attack_rect=(0.0, 300.0, 40.0, 500.0),
-                     target=_tgt(center=(15, 400)))
-    ck(ws2.in_box_now(inset=18.0) is True,
-       "窄盒 40px 按 35% 封顶 14（不必缩成空盒）")
+                     attack_rect=(100.0, 300.0, 140.0, 500.0),
+                     target=_tgt(center=(126, 400)))
+    ck(ws2.in_box_now(inset=30.0) is True,
+       "窄盒 40px 按 35% 封顶 14（不会被 inset 30 缩成空盒）")
 
-    # 2) 逼近闸门：94px 擦边不再打断，76px 才松手；暂停仍立刻打断。
+    # 2) 逼近闸门：94px 不再打断、86px 才松手、贴到 3px 也打断；暂停优先。
     fsm, box, d, p = _mk_fsm()
-    _box = (5.0, 300.0, 195.0, 500.0)          # 前盒 x 5~195，玩家 x=100
+    _box = (100.0, 300.0, 195.0, 500.0)        # 真实前盒：从玩家 x=100 起，宽 95
     box["ws"] = WorldState(player_xy=(100.0, 400.0), player_found=True,
                            attack_rect=_box, target=_tgt(center=(194, 400)))
     ck(box["ws"].can_reach() is True,
        "94px（x=194 贴盒右沿）未内缩时 can_hit 成立 —— 就是原地松手的那个点")
     ck(fsm._approach_interrupt() is False,
-       "94px 不再打断逼近走位（内缩 18 → 打断点 ≈76px）")
+       "94px 不再打断逼近走位（内缩 9 → 打断点 86px）")
     box["ws"] = WorldState(player_xy=(100.0, 400.0), player_found=True,
-                           attack_rect=_box, target=_tgt(center=(176, 400)))
-    ck(fsm._approach_interrupt() is True, "76px 才松手开打（留 19px 余量不出框）")
+                           attack_rect=_box, target=_tgt(center=(186, 400)))
+    ck(fsm._approach_interrupt() is True, "86px 才松手开打（留 9px 余量）")
+    box["ws"] = WorldState(player_xy=(100.0, 400.0), player_found=True,
+                           attack_rect=_box, target=_tgt(center=(103, 400)))
+    ck(fsm._approach_interrupt() is True,
+       "距 3px 贴身也打断（旧版两侧对称缩会漏判，走过盲区顶怪）")
+    ck(fsm.approach_stop == 72.0, "approach_stop 默认值已提到 72")
     d.paused = True
     ck(fsm._approach_interrupt() is True, "暂停/急停仍立刻打断（不走内缩判据）")
     d.paused = False
@@ -3220,6 +3228,37 @@ def _test_approach_inset(ck: Check) -> None:
     pt._appr_next = 0.0
     ck(pt._walk_interrupt() is True,
        "冷却期内盒内有怪照样立刻打断（第 1 级闸门不过冷却）")
+
+    # 5) 换层阶段不许被同层远怪拉走；扫屏/驻留仍允许追（12-03 设定保留）。
+    fsm2, box2, d2, p2 = _mk_fsm()
+    far = WorldState(player_xy=(100.0, 400.0), player_found=True,
+                     attack_rect=_box, target=_tgt(center=(400, 400)))
+    box2["ws"] = far
+    fsm2._should_approach = lambda ws: True
+    n0 = fsm2.counters["approaches"]
+    fsm2.patrol.phase = PatrolPhase.EXECUTE
+    fsm2._t_patrol(far)
+    ck(fsm2.counters["approaches"] == n0,
+       "换层阶段（EXECUTE）不被同层远怪拉走")
+    fsm2.patrol.phase = PatrolPhase.POSITIONING
+    fsm2._t_patrol(far)
+    ck(fsm2.counters["approaches"] == n0 + 1,
+       "扫屏阶段（POSITIONING）仍允许回头追同层怪（12-03 设定保留）")
+
+    # 6) 向上抓绳先横扫、没中才垂直（2026-12-13 顺序反转）。
+    calls = []
+    mc = MotionController(d, make_cfg())
+    mc._diag_grab = lambda *a, **k: (calls.append("diag"), False)[1]
+    mc._align_ladder = lambda *a, **k: (calls.append("align"), True)[1]
+    mc._grab_ladder = lambda *a, **k: (calls.append("vert"), False)[1]
+    mc.climb_ladder(120.0, None, lambda: 100.0, lambda: 400.0)
+    ck(calls[:2] == ["diag", "align"],
+       "向上抓绳先横扫（diag），没中才退回垂直对齐")
+    calls.clear()
+    mc._grab_ladder_down = lambda *a, **k: (calls.append("down"), False)[1]
+    mc.climb_ladder(120.0, None, lambda: 100.0, lambda: 400.0, direction="down")
+    ck("diag" not in calls,
+       "向下抓绳不横扫（绳从台面穿下去，斜跳只会横向漂出去抓空）")
 
 
 def _test_walk_gate(ck: Check) -> None:
