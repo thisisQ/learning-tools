@@ -1969,6 +1969,9 @@ class HudWindow(QMainWindow):
         self._lie_next_t = 0.0               # 下一次检测时刻（5Hz 节流）
         self._lie_deadline = 0.0             # 等测谎结束的兜底时刻
         self._lie_score = 0.0                # 最近一次匹配分，日志里好对账
+        # 进入接管时桥接收到的 end 序号快照（2026-12-13）。Bridge 的 `n_end` 只增
+        # 不减，记快照就不会被「上一局的旧 end」骗到 —— 那会让接管刚开始就立刻恢复。
+        self._lie_bridge_seq = 0
         self._lie_geom = None                # liebridge.ClientGeometry（判前台用，懒建）
         self._lie_fg_warn = 0.0              # 「框在但没前台」日志节流
         # 内嵌桥接：打开控制台就把测谎链路拉起来（用户 2026-12-10）
@@ -3123,6 +3126,19 @@ class HudWindow(QMainWindow):
             self.on_log("[测谎] 检测不可用：%s" % e)
             return
         if self._lie_hold:
+            # 桥接侧的 end 优先于确认框模板（2026-12-13）。`reason=minigame_ended`
+            # 一到，这一局就结束了，没必要再等模板命中或 40s 兜底 ——
+            # 实机 10:42:02 接管 → 10:42:42 才「兜底 40s 到点」，中间 40 秒里
+            # 打怪一直是停的，而 Bridge 早就 END 了。
+            # **不在这里补发 ESC**：确认框真出现时 ConfirmWatcher 自己会按
+            # （真值 0.002，稳过 0.03 阈值）；盲按 ESC 在冒险岛是开菜单，属误操作。
+            _br = self._bridge
+            if (_br is not None
+                    and int(getattr(_br, "n_end", 0)) > self._lie_bridge_seq
+                    and self._lie_is_foreground()):
+                self._lie_resume("桥接 END %s"
+                                 % (getattr(_br, "last_end_reason", "") or ""))
+                return
             hit, sc = liewatch.match_confirm(frame)
             self._lie_score = sc
             if hit:
@@ -3145,6 +3161,7 @@ class HudWindow(QMainWindow):
             return
         self._lie_hold = True
         self._lie_deadline = now + LIE_HOLD_MAX
+        self._lie_bridge_seq = int(getattr(self._bridge, "n_end", 0))
         # 走 set_lie_override（不是 set_paused）：driver 上挂 `override_active` 闸门，
         # 普通挂机键全拦，但桥接的控鼠 MM / 确认框 ESC 带 override=True 照常放行。
         # 用 set_paused 会把桥接一起拦死 —— 测谎程序拖不动鼠标、确认框关不掉。

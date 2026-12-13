@@ -253,6 +253,35 @@ drv.paused = True
 fsm._maybe_potion(hp_ws(0.10), 100.0)
 ck(drv.ticks == [], "暂停（F10）时不喝", drv.ticks)
 
+# ⑦ 喝药后立刻补发续按（2026-12-13）
+#   游戏喝药有硬直，会打断客户端正在播的连砍；hold 模式下攻击键靠
+#   `hold_refresh`(0.45s) 续命才补 KD，被硬直吃掉的那一刀要干等 0.45s，
+#   观感就是「喝口药站一下」。清零续命计时 → 下一拍 25ms 立刻补幂等 KD。
+fsm, drv = mkfsm(A_ON)
+fsm.attack_mode = "hold"
+fsm._atk_down = True
+fsm._atk_kd_t = 12.0
+fsm._maybe_potion(hp_ws(0.10), 100.0)
+ck(drv.ticks == ["pageup"] and fsm._atk_kd_t == 0.0,
+   "hold 模式下喝药 → 续按计时清零（下一拍立刻补 KD）",
+   "kd_t=%r ticks=%r" % (fsm._atk_kd_t, drv.ticks))
+
+fsm, drv = mkfsm(A_ON)
+fsm.attack_mode = "tap"
+fsm._atk_down = True
+fsm._atk_kd_t = 12.0
+fsm._maybe_potion(hp_ws(0.10), 100.0)
+ck(fsm._atk_kd_t == 12.0,
+   "tap 模式不动续按计时（每刀原子，没有长按可续）", fsm._atk_kd_t)
+
+fsm, drv = mkfsm(A_ON)
+fsm.attack_mode = "hold"
+fsm._atk_down = False
+fsm._atk_kd_t = 12.0
+fsm._maybe_potion(hp_ws(0.10), 100.0)
+ck(fsm._atk_kd_t == 12.0,
+   "hold 但没按着攻击键 → 不清零（没有可续的按下状态）", fsm._atk_kd_t)
+
 print("\n合计 %d 通过 / %d 失败" % (OK, BAD))
 if FAILS:
     for n, d in FAILS[:10]:

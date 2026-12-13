@@ -26,7 +26,7 @@ from typing import Dict, List, Optional
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.combat import (BotState, CombatFSM, PatrolPhase,  # noqa: E402
-                         PlatformPatrolFSM, WorldState, to_rect)
+                         PlatformPatrolFSM, WorldState, _StopAny, to_rect)
 from core.config import load  # noqa: E402
 from core.motion import MotionController  # noqa: E402
 from core.topology import PlatformEdge  # noqa: E402
@@ -2992,6 +2992,53 @@ def _test_walk_gate(ck: Check) -> None:
     m.last_walk_fail = "丢人0.5s"
     ck(fsm._edge_walk_fail(m) is False,
        "丢人 → False（真走不到，计边失败）", [])
+
+    # 2b) 暂停 / 测谎接管 → 正在阻塞的那一段走位立刻松键（2026-12-13）
+    #     实机指纹：10:42:02 接管 → 10:42:10 才 `[走位] 8.65s 超时8.6s`，
+    #     那 8 秒按键全被闸门拦下、人一步没动。修法是把 `_pause_ev` 并进
+    #     `_StopAny`（所有传了 `self.stop_event` 的调用点自动受益），
+    #     并要求 `on_pause` 与它同步置位/清位。
+    import threading as _th
+    ev_stop, ev_halt, ev_pause = _th.Event(), _th.Event(), _th.Event()
+    stop_any = _StopAny(ev_stop, ev_halt, ev_pause)
+    ck(not stop_any.is_set(), "三个停止源都没置位 → 走位正常开始", [])
+    ev_halt.set()
+    ck(stop_any.is_set(), "热重排事件 → 合成停止源置位（原有语义不变）", [])
+    ev_halt.clear()
+    ev_stop.set()
+    ck(stop_any.is_set(), "视觉线程停止 → 合成停止源置位（原有语义不变）", [])
+    ev_stop.clear()
+    ev_pause.set()
+    ck(stop_any.is_set(), "暂停事件 → 合成停止源置位（新增：测谎接管也走这条）", [])
+    ev_pause.clear()
+    ck(not stop_any.is_set(), "清位后不再拦（恢复打怪能继续走位）", [])
+
+    logs_p = []
+    mp = MotionController(FakeDriver(), make_cfg(), log=logs_p.append)
+    _th.Timer(0.12, ev_pause.set).start()
+    t_p = time.perf_counter()
+    ok_p = mp.walk_to_x(10000.0, lambda: 100.0, tolerance=18,
+                        timeout_sec=20.0, stop_event=stop_any)
+    dt_p = time.perf_counter() - t_p
+    ev_pause.clear()
+    ck(ok_p is False and mp.last_walk_fail == "被停止" and dt_p < 2.0,
+       "暂停置位 → 走位 %.2fs 内以「被停止」返回，不再干等 20s" % dt_p, logs_p[-1:])
+
+    class _PauseProbe:
+        def __init__(self):
+            self._pause_ev = _th.Event()
+            self.released = 0
+
+        def _release_attack(self, reason=""):
+            self.released += 1
+
+    pp = _PauseProbe()
+    CombatFSM.on_pause(pp, True)
+    ck(pp._pause_ev.is_set() and pp.released == 1,
+       "on_pause(True) 置位 _pause_ev 并松攻击键", "released=%d" % pp.released)
+    CombatFSM.on_pause(pp, False)
+    ck(not pp._pause_ev.is_set(),
+       "on_pause(False) 清掉 _pause_ev（恢复后走位不再被拦）", [])
 
     # 3) 起跳前单侧校验：还没过线且差 > 24 → 本段重来，不许硬跳
     class _M:

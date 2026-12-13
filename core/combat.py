@@ -864,6 +864,17 @@ class PlatformPatrolFSM:
             self._empty_since = None        # 同层看见目标：空台计时作废
         if now >= self.dwell_until:
             if len(self.stops) != 1:
+                # 只记录、不续期（2026-12-13 用户拍板）：`dwell_until` 是进入本台时
+                # 一次性算的 `now + dwell_max`，中途切去 ATTACKING 再回来不会重置，
+                # 于是「打怪打了 8 秒以上」之后再回到 DWELLING 就会立刻换台 —— 哪怕
+                # 这一台上还有能打/能追的目标。这一轮（10:24~10:42）3 次换台全是
+                # 空台，没有一条「驻留满」，所以先只把证据留下来：
+                # 下一轮数「驻留满 8.0s 但同层仍有目标」出现几次，再决定要不要
+                # 把 `dwell_until` 顺延（顺延 + 总驻留硬上限一起加，避免卡角怪拖死）。
+                if not self._no_same_floor_target(ws):
+                    self._hold_or_log("dwell_full_%s" % self.cur,
+                                      "[巡航] 驻留满 %.1fs 但同层仍有目标（只记录，不续期）"
+                                      % self.dwell_max, every=3.0)
                 self._advance_stop("驻留满 %.1fs" % self.dwell_max)
             else:
                 # 单站驻留到上限还没进展：也去扫另一端（有怪但打不到/追不到的死角）
@@ -1168,8 +1179,17 @@ class CombatFSM:
         self.pos_getter = pos_getter
         # 热重排打断事件：主线程 set → walk_to_x/_run_edge 立刻松键返回
         self._halt = threading.Event()
+        # 暂停 / 测谎接管的走位中断事件（2026-12-13）。
+        # 为什么并进 `stop_event` 而不是逐个调用点加 `interrupt`：全仓 9 处
+        # `walk_to_x` / `climb_ladder` 调用里有 8 处已经在传 `self.stop_event`，
+        # 只有 `_t_approach` 漏传（已单独补）。把暂停并进来，这 8 处**一行不改**
+        # 就获得「暂停 → 10ms 内松键」，而且以后新加的走位只要按惯例传
+        # `self.stop_event` 就自动受控 —— 少一个需要记住的形参。
+        # 不复用 `_halt`：它的语义是「热重排，下一拍就换计划」，`_apply_pending`
+        # 会 clear 它；暂停期间若恰好重排，两件事会互相抹掉状态。
+        self._pause_ev = threading.Event()
         self._pending: Optional[tuple] = None
-        self.stop_event = _StopAny(stop_event, self._halt)
+        self.stop_event = _StopAny(stop_event, self._halt, self._pause_ev)
         # 「接下来几秒别判绳」（2026-12-10）：按 Down 人一动不动 = 已经踩实，
         # 不是悬在绳上。交点交回 WorldCoord，由它让 snap 走纯平台分支。见
         # WorldCoord.suppress_ladder() 里那串「174 < 175」的死锁推演。
@@ -1468,9 +1488,17 @@ class CombatFSM:
 
         暂停时无条件放键并清标记；恢复**不**主动重按 —— 下一拍 tick 自然会起手，
         而重按需要先 face + 等 turn_wait，提前做等于在暂停期间偷偷动人物。
+
+        同时置/清 `_pause_ev`（2026-12-13）：`stop_event` 里含它，所以暂停那一刻
+        正在阻塞的走位（`walk_to_x` / `climb_ladder`）会在一个轮询周期内松键返回，
+        不再空转到超时。实机指纹：10:42:02 测谎接管，10:42:10 才 `[走位] 8.65s 超时8.6s`
+        —— 那 8 秒里按键全被闸门拦下，人一步没动。
         """
         if paused:
+            self._pause_ev.set()
             self._release_attack("暂停")
+        else:
+            self._pause_ev.clear()
 
     def _release_attack(self, reason: str = "") -> None:
         """放掉攻击键。**所有退出路径的唯一出口**。
@@ -1676,6 +1704,13 @@ class CombatFSM:
                 self.driver.tap(key)
             except Exception as e:
                 self.log("[药] %s 按键失败: %s" % (label, e))
+            # 喝药会打断客户端正在播的持续攻击动作（硬直），而 hold 模式下攻击键
+            # 靠 `hold_refresh`（默认 0.45s）续命才补一次 `KD` —— 被硬直吃掉的那一刀
+            # 要等最多 0.45s 才重按，观感就是「喝口药站一下」（2026-12-13 用户观察）。
+            # 清零续命计时，让**下一拍（25ms）**立刻补一次幂等 `KD`。
+            # 只清计时，不改 `_atk_down`：键本来就没松（松了会被 `_release_attack` 记）。
+            if self.attack_mode == "hold" and self._atk_down:
+                self._atk_kd_t = 0.0
             return                              # 一拍最多喝一种，HP 已优先
 
     def _watch_floor(self, ws: WorldState) -> None:
@@ -2721,7 +2756,15 @@ class CombatFSM:
             platform_bounds=self.platform_bounds(self.platform_of(ws)),
             safe_margin=self._approach_margin(ws),
             interrupt=self.interrupt_check,
-            timeout_sec=self.patrol._walk_timeout(target_wx))
+            timeout_sec=self.patrol._walk_timeout(target_wx),
+            stop_event=self.stop_event)
+        if self.motion.last_walk_fail == "被停止":
+            # 暂停 / 测谎接管 / 停止：不是卡死，直接交还控制权（2026-12-13）。
+            # 这里原来**漏传 `stop_event`**（全仓 9 处走位里唯一一处），于是接管后
+            # 这段走位仍然空转到距离推导的超时才退：实机 10:42:02 接管 →
+            # 10:42:10 才 `[走位] 8.65s 超时8.6s`，而按键早被闸门全拦，人没动过。
+            # 不记卡死、不累失败、不换台 —— 暂停不是这台平台的错。
+            return
         if self.motion.last_walk_priority_interrupted:
             # 打断 ≠ 现在能打（2026-12-10，实跑日志挖出来的竞态）。
             # `interrupt_check`(=can_hit) 是 walk_to_x 每 10ms 轮询的，它读的是

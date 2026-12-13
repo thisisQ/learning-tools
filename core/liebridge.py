@@ -207,6 +207,12 @@ class ConfirmWatcher:
         self.n_press = 0            # 实际发出 ESC 的次数
         self.n_skip_fg = 0          # 因为不在前台而没按的次数
         self.last_score = 9.9
+        # 本期最小分（2026-12-13）：判据「确认按钮真值 0.002 / 空屏 0.1046」是从
+        # 旧的北斗客户端标定的，换客户端后没重新验过。测谎期间 `last_score` 只在
+        # stats 行里看到某一眼，看不出「框到底出现过没有、最像的时候多少分」。
+        # 记最小值不额外抓帧、不额外算，下一轮拿 `esc_min` 就能一次定阈值。
+        self.min_score = 9.9
+        self.min_ts = 0.0
         self.last_xy: Optional[Tuple[int, int]] = None
         self.enabled = False
 
@@ -281,6 +287,9 @@ class ConfirmWatcher:
                 if frame is not None:
                     score, loc = self._match(frame)
                     self.last_score = score
+                    if score < self.min_score:
+                        self.min_score = score
+                        self.min_ts = time.time()
                     self.last_xy = (box[0] + int(loc[0]), box[1] + int(loc[1]))
                     if score < self.thr:
                         self.n_hit += 1
@@ -373,6 +382,14 @@ class Bridge:
         self.n_drop = 0          # 被更新的点覆盖掉的条数
         self.n_nogeom = 0        # 找不到游戏窗口而丢弃的条数（内嵌后游戏可能还没开）
         self.n_conn = 0
+        # 收到 `op=="end"`（小游戏结束）的次数（2026-12-13）。HUD 用它判断「这一局
+        # 是不是已经结束了」，从而不用死等 `LIE_HOLD_MAX`（40s）——实机 10:42:02
+        # 接管 → 10:42:42 兜底到点，而 Bridge 早就收到 `reason=minigame_ended` 了。
+        # 用自增序号而不是布尔：一局里可能连收多次 end（重连后旧报文重放），
+        # 序号只增不减，HUD 记下进入接管时的快照就不会被上一局的旧 end 骗到。
+        self.n_end = 0
+        self.last_end_ts = 0.0
+        self.last_end_reason = ""
         # 最近一次收到任何报文的时间（time.time()）。**判活只认它**，不认上面的
         # 累计计数：`n_conn/n_rx` 只会往上涨，测谎关了也停在旧值，拿它判「现在
         # 连没连上」等于永远为真（2026-12-11 实测发现）。测谎长连接下每 2s 一条
@@ -543,6 +560,11 @@ class Bridge:
                 self._target = None          # 新一局：丢掉上一局残留的目标
             print("[bridge] START phase=%s mouse_mode=%s release_all=%s"
                   % (self.phase, obj.get("mouse_mode"), obj.get("release_all")), flush=True)
+            # 每局重新起算最小分：`esc_min` 只统计**本局**，否则上一局残留的
+            # 0.0416 会一直挂在 stats 里，看不出一局里到底有没有出现过框。
+            if self.watcher is not None:
+                self.watcher.min_score = 9.9
+                self.watcher.min_ts = 0.0
             if obj.get("release_all") and not self.dry_run and self.driver is not None:
                 try:
                     self.driver.release_all()
@@ -555,6 +577,9 @@ class Bridge:
             return
         if op == "end":
             self.phase = "IDLE"
+            self.n_end += 1
+            self.last_end_ts = time.time()
+            self.last_end_reason = str(obj.get("reason") or "")
             with self._lock:
                 self._target = None          # 收工：别再朝最后的点漂
             print("[bridge] END reason=%s  rx_move=%d exec=%d drop=%d"
@@ -640,9 +665,15 @@ class Bridge:
                     ratio = (self.moved_px / self.sent_px) if self.sent_px > 1 else 0.0
                     esc = ""
                     if self.watcher is not None and self.watcher.enabled:
-                        esc = "  esc_hit=%d esc_press=%d esc_score=%.4f" % (
+                        # esc_min（2026-12-13）：本期最小分 + 它出现的时刻距今多久。
+                        # 只在「很小」时才有意义：空屏基线 0.1046、真值 0.002，
+                        # 下一轮看 esc_min 落在哪一格，就能判断阈值 0.03 是否还够用
+                        # ——不再靠单帧 `esc_score` 猜。
+                        esc = "  esc_hit=%d esc_press=%d esc_score=%.4f esc_min=%.4f(%.0fs前)" % (
                             self.watcher.n_hit, self.watcher.n_press,
-                            self.watcher.last_score)
+                            self.watcher.last_score, self.watcher.min_score,
+                            (time.time() - self.watcher.min_ts)
+                            if self.watcher.min_ts > 0.0 else -1.0)
                     print("[stats] phase=%-7s hb=%s rx=%d move=%d exec=%d drop=%d conn=%d "
                           "sent=%.0fpx moved=%.0fpx ratio=%.2f pos=%s%s"
                           % (self.phase,
