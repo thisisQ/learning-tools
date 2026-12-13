@@ -105,10 +105,14 @@ class FakePlayer:
 
     def __init__(self, driver: FakeDriver, x: float = 0.0, y: float = 400.0,
                  speed: float = 1200.0, climb_speed: float = 900.0,
-                 climb_top: Optional[float] = None) -> None:
+                 climb_top: Optional[float] = None,
+                 drop_on_down: float = 60.0) -> None:
         self.d = driver
         self.x = float(x)
         self.y = float(y)
+        # 下跳一次掉多远。默认 60（老用例都按 60 写断言）；落差小的边
+        # （P6→P7 实测 28px）要单独给 28 才能验证「按边算 drop_min」。
+        self.drop_on_down = float(drop_on_down)
         self.speed = float(speed)
         self.climb_speed = float(climb_speed)
         # 绳顶：真游戏里爬到绳顶客户端就不让继续上，y 停在这里。
@@ -142,7 +146,7 @@ class FakePlayer:
             return
         if key == "alt" and "down" in self.d.held:
             self._advance()
-            self.y += 60.0
+            self.y += self.drop_on_down
 
     def x_now(self) -> float:
         self._advance()
@@ -2895,6 +2899,7 @@ def selftest() -> int:
     _test_patrol_align(ck)
     _test_no_floor_target(ck)
     _test_walk_gate(ck)
+    _test_edge_net(ck)
     return ck.report()
 
 
@@ -3047,6 +3052,92 @@ def _test_patrol_align(ck: Check) -> None:
                            log=logs.append)
     f4._align_start(5)
     ck(f4.stops == [3, 4, 1, 2], "当前平台不在站点里 → 按 y 找最近的站（P3）", f4.stops)
+
+
+def _test_edge_net(ck: Check) -> None:
+    """§8 路网与助跑（2026-12-13）：bad_edges 并集 / run_delay 双源 / 落差自适应 / 走位归因。"""
+    print("\n§8 路网与助跑：bad_edges 并集 / run_delay / 落差自适应 drop_min / [走位] 归因")
+    from core import config as C
+
+    # 1) bad_edges 是黑名单，合并时必须取并集。默认表里新加 [12,10]/[5,8] 后，
+    #    一份只有 [[5,27]] 的旧 config.json 会把它们整段盖掉 —— 和 empty_sec 那次
+    #    「默认值被配置文件默默覆盖」是同一类坑，所以这里钉死合并语义。
+    mg = C._deep_merge({"ae": {"bad_edges": [[1, 2]]}},
+                       {"ae": {"bad_edges": [[1, 2], [3, 4]]}})
+    ck(mg["ae"]["bad_edges"] == [[1, 2], [3, 4]],
+       "bad_edges 取并集（默认表新条目不会被旧配置盖掉）", mg["ae"]["bad_edges"])
+    mg2 = C._deep_merge({"ae": {"bad_edges": [[1, 2]]}}, {"ae": {"bad_edges": []}})
+    ck(mg2["ae"]["bad_edges"] == [[1, 2]],
+       "配置里写空 list 也删不掉（黑名单只增不减，要删只能改默认表）",
+       mg2["ae"]["bad_edges"])
+    ck([12, 10] in C.DEFAULTS["action_edges"]["bad_edges"]
+       and [5, 8] in C.DEFAULTS["action_edges"]["bad_edges"],
+       "默认表已含 [12,10]（落差 12.9px < 一格）与 [5,8]（需横移 60.5px）")
+    ck([5, 27] in C.DEFAULTS["action_edges"]["bad_edges"], "历史条目 [5,27] 仍保留")
+
+    # 2) run_delay 是**双源**（config 默认表 + motion.c_jump 兜底），必须同值。
+    #    20ms 等于原地干跳（20ms × 70px/s ≈ 1.4px），是 P5→P8「横移 -0」的直接原因。
+    ck(abs(float(C.DEFAULTS["combat"]["jump"]["run_delay"]) - 0.12) < 1e-9,
+       "config 默认 run_delay = 0.12（约 8px 助跑）",
+       C.DEFAULTS["combat"]["jump"]["run_delay"])
+    mj = MotionController(FakeDriver(), make_cfg())
+    ck(abs(float(mj.c_jump["run_delay"]) - 0.12) < 1e-9,
+       "motion.c_jump 兜底与之同值（双源同步，不再 0.02 vs 0.12）",
+       mj.c_jump.get("run_delay"))
+
+    # 3) 落差自适应 drop_min：全局 40 对落差 33.5px 的边（P6→P7 实测掉 28px）是
+    #    构造性必失败 —— 同一份 28px 落差，不传就失败、传 23 就成功。
+    #    直接打 `_verify_drop` 而不是整段 down_jump：FakePlayer 在按 Down 的那 20ms
+    #    里还会按 climb_speed 往下走 ~18px，凑上 28px 就够 40 了，验不出区别。
+    cfg = make_cfg(down_jump={"hold_down": 0.02, "hold_alt": 0.03, "gap": 0.01,
+                              "drop_min": 40, "timeout": 0.6})
+    it = iter([400.0, 428.0])
+    ok_bad = MotionController(FakeDriver(), cfg)._verify_drop(
+        lambda: next(it, 428.0), 400.0, 40.0, 0.4)
+    ck(not ok_bad, "同一份 28px 落差配全局 drop_min=40 → 判失败（现网那条边的真实形态）")
+
+    it2 = iter([400.0, 428.0])
+    logs: list = []
+    dmin = min(40.0, max(8.0, 33.5 * 0.7))
+    ok2 = MotionController(FakeDriver(), cfg, log=logs.append)._verify_drop(
+        lambda: next(it2, 428.0), 400.0, dmin, 0.4)
+    ck(ok2, "同一落差 28px 传 drop_min=%.0f → 判成功" % dmin)
+    ck(bool(logs) and "需 %.0f" % dmin in logs[-1],
+       "日志打的是按边算的 %.0f，不再是全局 40" % dmin, logs[-1:])
+    ck(abs(dmin - 23.45) < 0.01, "公式 min(40, max(8, 落差×0.7)) 对 33.5px 得 23.45")
+
+    # 4) [走位] 归因（只读）：距怪多远 + 同一目标第几次被打断。
+    #    `_walk_diag` 只依赖 snapshot / _walk_tid / _walk_n，可以脱离整个引擎单测。
+    from types import SimpleNamespace as NS
+
+    def mk_wd(tid, dist):
+        host = NS()
+        host.snapshot = lambda: WorldState(
+            target=NS(track_id=tid, distance=dist, is_fresh_for_attack=True))
+        host._walk_tid = None
+        host._walk_n = 0
+        return CombatFSM._walk_diag.__get__(host, type(host))
+
+    wd = mk_wd(77, 412.0)
+    s1 = wd("让行中断")
+    ck("距怪+412" in s1 and "同一目标第" not in s1,
+       "首次让行中断 → 只带距怪，不写「第 N 次」", s1)
+    s2 = wd("让行中断")
+    ck("同一目标第2次" in s2, "同一只怪再被打断 → 同一目标第2次", s2)
+    s3 = wd("超时3.5s")
+    ck("距怪+412" in s3 and "同一目标第" not in s3,
+       "超时不是让行 → 只带距怪，不动计数", s3)
+    wd2 = mk_wd(88, 250.0)
+    s4 = wd2("让行中断")
+    ck("距怪+250" in s4 and "同一目标第" not in s4,
+       "换了一只怪 → 计数重置为第 1 次（不打印）", s4)
+    host0 = NS()
+    host0.snapshot = lambda: WorldState(target=None)
+    host0._walk_tid = None
+    host0._walk_n = 0
+    wd_empty = CombatFSM._walk_diag.__get__(host0, type(host0))
+    ck(wd_empty("让行中断") == "",
+       "没有目标时返回空串（不污染日志）", wd_empty("让行中断"))
 
 
 def _test_walk_gate(ck: Check) -> None:

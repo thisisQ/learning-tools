@@ -770,7 +770,7 @@ class PlatformPatrolFSM:
             platform_bounds=(node.x_min, node.x_max),
             timeout_sec=self._walk_timeout(x + step),
             stop_event=self.owner.stop_event,
-            interrupt=self._walk_interrupt)
+            interrupt=self._walk_interrupt, diag=self.owner._walk_diag)
         self.phase = PatrolPhase.POSITIONING
         return self.phase
 
@@ -810,7 +810,7 @@ class PlatformPatrolFSM:
             platform_bounds=(node.x_min, node.x_max),
             timeout_sec=self._walk_timeout(x + step),
             stop_event=self.owner.stop_event,
-            interrupt=self._walk_interrupt)
+            interrupt=self._walk_interrupt, diag=self.owner._walk_diag)
         self.phase = PatrolPhase.POSITIONING
         return self.phase
 
@@ -1118,7 +1118,21 @@ class PlatformPatrolFSM:
                      % (float(tx),
                         ("%.0f~%.0f" % (float(_rg[0]), float(_rg[1])))
                         if _rg else "单点"))
-            return m.down_jump(gety)
+            # 落差自适应 drop_min（2026-12-13）：全局 40 对落差 33.5px 的边是
+            # **构造性必失败** —— P6→P7 实测掉了 28px，日志还是「需 40 失败」，
+            # 和「16px 台层距被当成掉层」是同一类拍脑袋阈值。
+            # 只降不升：`min(40, max(8, 落差×0.7))`。0.7 留出「掉一半多就算掉」的
+            # 余量，下界 8px（半格）防小地图量化误差（1px 质心 ≈ 16px 世界）把
+            # 「原地抖一下」判成掉下去。没有落差信息（缺节点）就退回全局 40。
+            _dmin: Optional[float] = None
+            _dn = self.owner.platform_node(e.from_id)
+            _ty = e.target_y if e.target_y is not None else getattr(
+                self.owner.platform_node(e.to_id), "y", None)
+            if _dn is not None and _ty is not None:
+                _gap = float(_ty) - float(_dn.y)      # y 越大越往下
+                if _gap > 0:
+                    _dmin = min(40.0, max(8.0, _gap * 0.7))
+            return m.down_jump(gety, drop_min=_dmin)
 
         if e.action in ("JUMP_LEFT", "JUMP_RIGHT"):
             line = _mid(e.takeoff_x_range) if e.takeoff_x_range else e.takeoff_x
@@ -1459,6 +1473,11 @@ class CombatFSM:
         self._escape_stage = 0
         self._ws_cache: Optional[WorldState] = None
         self.counters = {"attacks": 0, "approaches": 0, "unstuck": 0, "state_changes": 0}
+        # `[走位]` 归因（2026-12-13，只读诊断）：上一段走位锁的是哪只怪、
+        # 到它身上已经是被同一只打断的第几次。用来证「锁 250~570px 外的远怪 →
+        # 走两步就被近怪打断 → 再锁远怪」这个循环，先拿分布再决定要不要加黏性。
+        self._walk_tid: Optional[int] = None
+        self._walk_n = 0
 
     # ---------------------------------------------------------------- 生命周期
     def start(self, stops: Optional[Sequence[int]] = None,
@@ -2774,6 +2793,45 @@ class CombatFSM:
         self.enter(BotState.APPROACHING if self._should_approach(ws)
                    else BotState.PATROLLING)
 
+    def _walk_diag(self, why: str) -> str:
+        """`[走位]` 行尾归因（**只读**，2026-12-13）：距当前目标怪多远 + 同一目标第几次被打断。
+
+        为什么需要：实机 `[走位]` 99/100 是「让行中断」、p50 只有 0.39s，而
+        `[打击] 出框` 的 p50 是 **213px** —— 一直在锁同层的远怪，走两步就被近怪截住、
+        再锁远怪。可原来的日志只有「目标/实到/差/耗时」，看不出「在追谁、多远、
+        第几次被打断」，于是没法判断该加目标黏性还是压打断灵敏度。
+
+        **不改任何决策**：追怪距离没有上限是用户 2026-12-03 定的
+        （「远处有怪不过去」是 bug），这里只把已有的量记下来。
+        """
+        ws = None
+        snap = getattr(self, "snapshot", None)
+        if callable(snap):
+            try:
+                ws = snap()
+            except Exception:
+                ws = None
+        t = None
+        if ws is not None:
+            fn = getattr(ws, "fresh_target", None)
+            t = (fn() if callable(fn) else getattr(ws, "target", None))
+        tid = getattr(t, "track_id", None) if t is not None else None
+        crossed = "让行" in (why or "")
+        if crossed:
+            if tid is not None and tid == self._walk_tid:
+                self._walk_n += 1
+            else:
+                self._walk_n = 1 if tid is not None else 0
+            self._walk_tid = tid
+        parts = []
+        if t is not None:
+            d = getattr(t, "distance", None)
+            if d is not None:
+                parts.append("距怪+%.0f" % float(d))
+        if crossed and self._walk_n > 1:
+            parts.append("同一目标第%d次" % self._walk_n)
+        return ("  " + " ".join(parts)) if parts else ""
+
     def _t_approach(self, ws: WorldState) -> None:
         t = ws.fresh_target()
         if t is None:
@@ -2821,7 +2879,8 @@ class CombatFSM:
             safe_margin=self._approach_margin(ws),
             interrupt=self.interrupt_check,
             timeout_sec=self.patrol._walk_timeout(target_wx),
-            stop_event=self.stop_event)
+            stop_event=self.stop_event,
+            diag=self._walk_diag)
         if self.motion.last_walk_fail == "被停止":
             # 暂停 / 测谎接管 / 停止：不是卡死，直接交还控制权（2026-12-13）。
             # 这里原来**漏传 `stop_event`**（全仓 9 处走位里唯一一处），于是接管后

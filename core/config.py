@@ -531,6 +531,25 @@ DEFAULTS: dict = {
         # 起跳点上方必须无遮挡（中间有平台就跳过），否则会撞在半空。
         "jump_up": {"enable": True, "overlap_min": 30, "cost_base": 1.4, "cost_rise": 0.4},
         "penalty_sec": 50.0,         # 失败边惩罚
+        # 已确认「本项目精度下不可能可靠执行」的边，建图后整对删掉（含两个方向）。
+        # **只增不减的黑名单**：`_deep_merge` 对它是**并集**而不是替换，
+        # 所以 config.json 里那份旧名单不会把这里新加的条目盖掉（2026-12-13 修）。
+        # 每条都要写清「为什么不可执行」和「替代路」，否则下一轮没人敢删。
+        "bad_edges": [
+            # [5, 27]：2026-12-11 起就黑着，原因见 docs/runlog 早期切片。
+            [5, 27],
+            # [12, 10] JUMP_UP：P12 y=1063.5 → P10 y=1050.6，落差 **12.9px < 一格 16px**。
+            #   世界 y 量化后两层的台面高差不可分辨，起跳/落定判定恒在同一个 y 上，
+            #   实机 17:01 连试 4 次「原地起跳 x=402 → 402（横移 +0）… 仍判平台 12」。
+            #   全图 9 条 JUMP_UP 落差 24.2~34.3px，只有这一条低于 16px。
+            #   替代：P10 另有 6 条 JUMP_RIGHT 入边，P7→P10 cost 1.30 比这条 1.47 更便宜。
+            [12, 10],
+            # [5, 8] JUMP_RIGHT：P5 台右缘 231.5、P8 落点左界 292 —— **要横移 60.5px**。
+            #   走速 70px/s × 滞空 0.8s ≈ 56px，卡在能力边界上，修了 run_delay 也是碰运气；
+            #   实机 17:03 两次「横移 -0」（起跳瞬间没速度）。
+            #   替代：P5→P6(cost 1.22) → P6→P8(1.26)，P6 起跳 286.5 紧贴 P8 左缘 287。
+            [5, 8],
+        ],
     },
     # heuristic_speed：A* 启发式的等效速度上限。文档用 125（走速），但下跳边 cost 里
     # 含 ΔY/400，也就是垂直方向实际有 400px/s，用 125 会高估代价、A* 退化成贪心。
@@ -727,9 +746,15 @@ DEFAULTS: dict = {
         "walk": {"tolerance": 18, "timeout": 3.5, "safe_margin": 25, "duty_scale": 0.4,
                  "period": 0.01},
         "interrupt_check_ms": 10,
-        # 跑跳接力（05 §4.2）：保方向 → 20ms 进奔跑 → Alt 按 60ms
-        "jump": {"run_delay": 0.02, "hold": 0.06, "land_wait": 0.85, "nudge": 0.04},
-        # 平台下跳（05 §4.3）：Down 稳定按住 → Alt → 松 Down → 等下落 ≥40px
+        # 跑跳接力（05 §4.2）：保方向 → **助跑** → Alt 按 60ms
+        # run_delay 文档（04 §4.2）写 0.02，实测等于原地干跳：20ms × 70px/s ≈ 1.4px，
+        # 水平速度还没起来就起跳。实机 P5→P8（需横移 60.5px）两次「横移 -0」、
+        # P12→P10 原地跳都出在这里。改 0.12 → 约 8px 助跑，台边余量 22.5px 仍安全。
+        # **改这里必须同步 core/motion.py 的 c_jump 兜底**（两处默认值，双源必同步）。
+        "jump": {"run_delay": 0.12, "hold": 0.06, "land_wait": 0.85, "nudge": 0.04},
+        # 平台下跳（05 §4.3）：Down 稳定按住 → Alt → 松 Down → 等下落 ≥drop_min。
+        # drop_min 40 是全局兜底；`_run_edge` 会按这条边的实际落差传更小的值
+        # （见 combat.py DOWN_JUMP 分支），否则落差 33.5px 的边构造性必失败。
         "down_jump": {"hold_down": 0.06, "hold_alt": 0.08, "gap": 0.08,
                       "drop_min": 40, "timeout": 1.2},
         # 梯绳：对齐（走完等停稳再复核，见 motion._settle_x）→ **起跳**抓绳
@@ -769,10 +794,35 @@ DEFAULTS: dict = {
 
 
 def _deep_merge(base: dict, over: dict) -> dict:
-    """深合并：配置文件只写想改的键，其余保持默认（老配置免迁移）。"""
+    """深合并：配置文件只写想改的键，其余保持默认（老配置免迁移）。
+
+    `bad_edges` 是**唯一例外**：它是「已确认不可执行的边」黑名单，语义是只增不减，
+    所以取**并集**而不是替换。原因（2026-12-13 实测）：默认表里新加 [12,10]/[5,8] 后，
+    换个后缀为 `.json` 的旧配置（只有 `[5,27]`）一覆盖，新条目就被整段盖掉了 ——
+    和 `empty_sec` 那次「config.py 默认值被 config.json 默默盖掉」是同一类坑。
+    代价：想删一条只能改默认表（这是故意的 —— 黑名单只能靠「确认它能跑」来删）。
+    """
     out = copy.deepcopy(base)
     for k, v in (over or {}).items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
+        if (k == "bad_edges" and isinstance(v, list)
+                and isinstance(out.get(k), list)):
+            merged = [list(p) for p in out[k]]
+            seen = set()
+            for p in merged:
+                if isinstance(p, (list, tuple)) and len(p) == 2:
+                    seen.add((int(p[0]), int(p[1])))
+            for p in v:
+                if not isinstance(p, (list, tuple)) or len(p) != 2:
+                    continue
+                try:
+                    key = (int(p[0]), int(p[1]))
+                except (TypeError, ValueError):
+                    continue
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(list(key))
+            out[k] = merged
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _deep_merge(out[k], v)
         else:
             out[k] = v

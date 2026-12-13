@@ -72,7 +72,8 @@ class MotionController:
                        # 左右反复切键，原地抖。|dx| 小于它就保持当前方向。
                        "dir_hyst": 12.0}
         self.c_walk.update(cb.get("walk") or {})
-        self.c_jump = {"run_delay": 0.02, "hold": 0.06, "land_wait": 0.85, "nudge": 0.04}
+        # run_delay 与 core/config.py 的 combat.jump.run_delay 必须同值（双源）。
+        self.c_jump = {"run_delay": 0.12, "hold": 0.06, "land_wait": 0.85, "nudge": 0.04}
         self.c_jump.update(cb.get("jump") or {})
         self.c_dj = {"hold_down": 0.06, "hold_alt": 0.08, "gap": 0.08,
                      "drop_min": 40, "timeout": 1.2}
@@ -302,10 +303,16 @@ class MotionController:
                   early_takeoff_x: Optional[float] = None,
                   speed_scale: float = 1.0,
                   preserve_direction_on_arrival: bool = False,
-                  interrupt: Optional[Callable[[], bool]] = None) -> bool:
+                  interrupt: Optional[Callable[[], bool]] = None,
+                  diag: Optional[Callable[[str], str]] = None) -> bool:
         """闭环走到 target_x。到了 True / 超时·中断·看不见人 False。
 
         返回 False 时方向键一定已经松开（除非 preserve），调用方不用再擦屁股。
+
+        `diag`：失败日志的**附加归因**回调（返回已带前导空格的字符串，空串=不加）。
+        只给 combat 用 —— 它能在 `[走位]` 那行后面补「距怪多远 / 同一目标第几次被
+        打断」，这是判断「锁了 250~570px 外的远怪→走两步就被近怪打断」的唯一证据。
+        **只读，不允许有副作用地改决策**；抛异常一律当没有。
         """
         c = self.c_walk
         tol = int(c["tolerance"] if tolerance is None else tolerance)
@@ -371,12 +378,18 @@ class MotionController:
                 return True
             self.last_walk_fail = why
             dt = _now() - t0
+            extra = ""
+            if diag is not None:
+                try:
+                    extra = diag(why) or ""
+                except Exception:
+                    extra = ""          # 归因是诊断，绝不能因为它崩掉走位
             if x is None:
-                self.log("[走位] 目标%+.0f | %.2fs %s（全程没读到坐标）"
-                         % (target, dt, "到达" if ok else why))
+                self.log("[走位] 目标%+.0f | %.2fs %s（全程没读到坐标）%s"
+                         % (target, dt, "到达" if ok else why, extra))
             else:
-                self.log("[走位] 目标%+.0f 实到%+.0f 差%+.0f | %.2fs %s"
-                         % (target, x, target - x, dt, "到达" if ok else why))
+                self.log("[走位] 目标%+.0f 实到%+.0f 差%+.0f | %.2fs %s%s"
+                         % (target, x, target - x, dt, "到达" if ok else why, extra))
             return ok
 
         try:
@@ -577,13 +590,20 @@ class MotionController:
 
     # ---------------------------------------------------------------- §4.3 下跳
     def down_jump(self, get_player_y: Optional[Callable[[], Optional[float]]] = None,
-                  timeout_sec: Optional[float] = None) -> bool:
+                  timeout_sec: Optional[float] = None,
+                  drop_min: Optional[float] = None) -> bool:
         """Down 稳定按住 → Alt → 松 Down → 验证下落 ≥ drop_min。
 
         冒险岛下跳的时序极严：先按 Down 再按 Alt，顺序反了就是普通跳跃。
         Alt 用端侧原子 PRESS，按下和抬起在同一次串口事务里完成。
+
+        `drop_min` 默认取 `c_dj["drop_min"]`（全局 40）。**按边的实际落差传更小的值**
+        （2026-12-13）：落差 33.5px 的边卡在全局 40 上是构造性必失败 ——
+        P6→P7 实测掉了 28px 却报「需 40 失败」，跟「16px 台层距当成掉层」是同一类
+        阈值拍脑袋。调用方按 `min(40, max(8, 落差×0.7))` 算，本函数只负责用。
         """
         c = self.c_dj
+        dmin = float(c["drop_min"] if drop_min is None else drop_min)
         timeout = float(c["timeout"] if timeout_sec is None else timeout_sec)
         self.stats["down"] += 1
         self.release_dir()
@@ -601,7 +621,7 @@ class MotionController:
             except Exception:
                 pass
             return False
-        return self._verify_drop(get_player_y, y0, float(c["drop_min"]), timeout)
+        return self._verify_drop(get_player_y, y0, float(dmin), timeout)
 
     def _verify_drop(self, get_y, y0, drop_min: float, timeout: float) -> bool:
         if get_y is None:
