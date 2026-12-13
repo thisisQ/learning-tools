@@ -383,6 +383,14 @@ class PlatformPatrolFSM:
         self._appr_log = 0.0
         self._last_edge: Optional[PlatformEdge] = None
         self._last_ok = False
+        # 本段重试计数（2026-12-13）：走位被让行/暂停打断时不记边失败，回 EXECUTE
+        # 重试同一段；但**必须有上限** —— 若每次都「看着到位实则过不了线」，
+        # 无上限重试就是死循环。连续超限才落到正常的边失败记账。
+        self.edge_retry_max = int(pa.get("edge_retry_max", 4))
+        self._retry_n = 0
+        # 起跳前「还没过线」的单侧容差（世界 px）。24 ≈ 1.5 格的量化误差，
+        # 小地图 1px 就是 16px 世界，取 16 会把自己判不出来。
+        self.takeoff_land_tol = float(pa.get("takeoff_land_tol", 24.0))
         self.legs_done = 0
 
     # ---------------------------------------------------------------- 入口
@@ -401,6 +409,7 @@ class PlatformPatrolFSM:
         self._sweep_x = None
         self._sweep_dir = None
         self._aligned = False
+        self._retry_n = 0
 
     @property
     def target_pid(self) -> Optional[int]:
@@ -499,9 +508,36 @@ class PlatformPatrolFSM:
             return self.phase
         e = self.edges[self.ei]
         self._last_edge = e
-        self._last_ok = self._run_edge(e, ws)
+        ok = self._run_edge(e, ws)
+        if ok is None:
+            # 本段**没走成也没动**（让行 / 暂停失焦打断）：与地形无关，不记边失败，
+            # 原地重试同一段。上限 edge_retry_max，超了才按真失败往下走 ——
+            # 否则「每次都差几 px 过不了线」会在这个分支里死循环。
+            self._retry_n += 1
+            if self._retry_n <= self.edge_retry_max:
+                self._hold_or_log("edge_retry",
+                                  "[巡航] %s P%s→P%s 被打断（%s），重试本段 %d/%d"
+                                  % (e.action, e.from_id, e.to_id,
+                                     self._walk_fail_text(), self._retry_n,
+                                     self.edge_retry_max), 2.0)
+                self.phase = PatrolPhase.EXECUTE
+                return self.phase
+            self.log("[巡航] %s P%s→P%s 连续 retry %d 次仍没到位（%s），按失败记账"
+                     % (e.action, e.from_id, e.to_id, self._retry_n,
+                        self._walk_fail_text()))
+            ok = False
+        self._retry_n = 0
+        self._last_ok = ok
         self.phase = PatrolPhase.VERIFY
         return self.phase
+
+    def _hold_or_log(self, key: str, msg: str, every: float = 3.0) -> None:
+        """本类内的限流日志（owner 的 `_hold_log` 是 CombatFSM 的，这里不硬依赖它）。"""
+        fn = getattr(self.owner, "_hold_log", None)
+        if callable(fn):
+            fn(key, msg, every)
+        else:
+            self.log(msg)
 
     def _verify(self, ws: WorldState) -> PatrolPhase:
         """确认落点平台对不对。
@@ -686,7 +722,7 @@ class PlatformPatrolFSM:
             if self._sweep_leg == 0:
                 # 远端扫完：这一侧看过了，没怪就没必要再横穿回中心
                 if self._view_empty_long(ws):
-                    self._advance_stop()
+                    self._advance_stop("扫到远端仍无同层目标")
                     return self.phase
                 self._sweep_leg = 1                     # 有怪 → 回中心（防被挤下去）
                 self._sweep_x = mid
@@ -752,8 +788,12 @@ class PlatformPatrolFSM:
         不换台、不扫屏，人站着发呆（实测「周围没怪了不会巡逻」的另一半原因）。
 
         `ws.target` 是 `pick_target(include_out_of_range=True)` 的结果，只包含
-        同层（脚底差 ≤ OUT_OF_RANGE_MAX_DY）且在平台范围内的怪；None 就是
-        「同层真没得打了」。拿这个当判据，上层有怪不影响本层判定。
+        同层（脚底差 ≤ OUT_OF_RANGE_MAX_DY）的怪；None 就是「同层真没得打了」。
+        **注意口径（2026-12-13 更正）**：这里原来写的是「且在平台范围内」，
+        但 `tracker.pick_target` 的框外候补分支只卡 dy，**不卡平台 x** ——
+        隔壁不连通平台的怪同样会进来（实机指纹 `[锁] ... 同层框外1 切5 →
+        选1(近815/814/814)` 三拍只动 1px，人在原地干站）。所以下面的判据
+        不能只看「有没有 target」，必须再过一道「能不能打到 / 该不该追」。
         走 `fresh_target()` 而不是裸 `target`：刚打死的那只还在 target 里挂着，
         判死（陈旧）就该立刻扫屏/换台，不该继续站着等它。
         """
@@ -811,7 +851,7 @@ class PlatformPatrolFSM:
                 self._empty_since = now
             elif now - self._empty_since >= self.empty_sec:
                 if len(self.stops) != 1:
-                    self._advance_stop()
+                    self._advance_stop("空台 %.1fs 无同层目标" % (now - self._empty_since))
                     return self.phase
                 # 只有一站：没有「下一站」可切（idx+1 % 1 恒回自己 → 又扫一遍的死循环），
                 # 改成回 POSITIONING 做端到端往返扫（用户 2026-12-03）。
@@ -824,7 +864,7 @@ class PlatformPatrolFSM:
             self._empty_since = None        # 同层看见目标：空台计时作废
         if now >= self.dwell_until:
             if len(self.stops) != 1:
-                self._advance_stop()
+                self._advance_stop("驻留满 %.1fs" % self.dwell_max)
             else:
                 # 单站驻留到上限还没进展：也去扫另一端（有怪但打不到/追不到的死角）
                 self._empty_since = None
@@ -832,9 +872,21 @@ class PlatformPatrolFSM:
                 self.phase = PatrolPhase.POSITIONING
         return self.phase
 
-    def _advance_stop(self) -> None:
-        """驻留结束（空台秒切或超时兜底）→ 下一站。"""
+    def _advance_stop(self, why: str = "") -> None:
+        """驻留结束（空台秒切或超时兜底）→ 下一站。
+
+        `why` 只是日志用（2026-12-13）：换台这件事原来**一条日志都没有**，
+        一轮 `[巡航]` 只剩「起点对齐」和「跳台失败」，于是「本台怪打完了不走」
+        或「走了但不知道为什么走」在日志里既不能证实也不能证伪。带上原因和
+        站点序号，下一轮就能直接数出真实换台序列，再决定要不要按怪数挑站。
+        """
+        old = self.stops[self.idx % len(self.stops)] if self.stops else None
         self.idx += 1
+        new = self.stops[self.idx % len(self.stops)] if self.stops else None
+        if why and self.stops:
+            self.log("[巡航] 换台 P%s → P%s（%s，第 %d/%d 站）"
+                     % (old, new, why, (self.idx % len(self.stops)) + 1,
+                        len(self.stops)))
         self._empty_since = None
         self._sweep_leg = 0
         self._sweep_x = None
@@ -896,8 +948,31 @@ class PlatformPatrolFSM:
             return cands[0]
         return min(cands, key=lambda l: abs(float(l.x) - float(x)))
 
+    def _walk_fail_text(self) -> str:
+        """上一次走位失败的中文原因（`motion.last_walk_fail`）。"""
+        m = getattr(self.owner, "motion", None)
+        return str(getattr(m, "last_walk_fail", "") or "未知")
+
+    def _edge_walk_fail(self, m) -> Optional[bool]:
+        """走位没走成时的分流（2026-12-13）。
+
+        返回 **None** = 本段没走成但**不该计边失败**，由 `_execute` 原地重试；
+        返回 **False** = 真走不到，按边失败记账（`_recover` 累 fails → 罚边）。
+
+        为什么不能一律 False：`让行中断`（盒内有怪就松手，属正常让行）一轮实机
+        能触发 **25 次**，`被停止`（暂停/失焦）也是常见事件。这两种跟地形无关，
+        一条好边被路过的怪连挂两次就到 `edge_fail_max`，A* 会把整张图都绕开。
+        反过来说，旧代码只判 `last_walk_priority_interrupted`，把 `超时` / `丢人` /
+        `被停止` 全当「没打断」直接往下硬跳 —— 实机 `[走位] 目标+1398 实到+1497
+        差-99 | 1.46s 被停止` 之后立刻「向左跑跳 → 落定 x=1497 横移 +0」就是它。
+        """
+        why = str(getattr(m, "last_walk_fail", "") or "")
+        if why.startswith("让行中断") or why.startswith("被停止"):
+            return None
+        return False
+
     def _run_edge(self, e: PlatformEdge, ws: WorldState,
-                  allow_interrupt: bool = True) -> bool:
+                  allow_interrupt: bool = True) -> Optional[bool]:
         """执行一条动作边。动作一旦开始就锁死，不再让怪打断。
 
         用户 2026-12-01 定过「回位途中不打，优先归位」，但换层走的是同一套
@@ -920,7 +995,10 @@ class PlatformPatrolFSM:
         # 判据用**这一拍的快照 ws**：它就是上层拿来规划的那份坐标，
         # 快照没有坐标 = 现在不该动；不拿 getx() 另判一次，免得两处口径打架。
         if ws is None or (ws.world_pos is None and ws.player_xy is None):
-            return False
+            # 这一拍没坐标 = 失焦暂停 / 黄点丢失 / 小地图被挡，**不是这条边走不通**。
+            # 返回 None 让 `_execute` 原地重试，不累 fails、不罚边 ——
+            # 原来 `return False` 会把好好的路标脏（注释里已写明这个后果）。
+            return None
         bounds = self.owner.platform_bounds(e.from_id)
         inter = None
         _ = allow_interrupt
@@ -941,8 +1019,7 @@ class PlatformPatrolFSM:
                                        interrupt=inter,
                                        timeout_sec=self._walk_timeout(rope.x),
                                        stop_event=self.owner.stop_event):
-                        if m.last_walk_priority_interrupted:
-                            return False
+                        return self._edge_walk_fail(m)
                     self.log("[换图] DOWN_JUMP 改走%s下滑 x=%.0f（绳顶 %.0f，台面 %.0f）"
                              % ("梯" if getattr(rope, "is_ladder", False) else "绳",
                                 float(rope.x), float(rope.y1),
@@ -958,8 +1035,7 @@ class PlatformPatrolFSM:
             if not m.walk_to_x(tx, getx, tolerance=18, platform_bounds=bounds,
                                interrupt=inter, timeout_sec=self._walk_timeout(tx),
                                stop_event=self.owner.stop_event):
-                if m.last_walk_priority_interrupted:
-                    return False
+                return self._edge_walk_fail(m)
             # 不走绳了（down_rope_always=False 且有明确落点区间）：打一行便于核对
             # 「这条边到底有没有被绕去爬绳」，否则只能看有没有 [换图] 判断。
             _rg = e.trigger_x_range
@@ -978,8 +1054,26 @@ class PlatformPatrolFSM:
                                    preserve_direction_on_arrival=True,
                                    timeout_sec=self._walk_timeout(line),
                                    stop_event=self.owner.stop_event):
-                    if m.last_walk_priority_interrupted:
-                        return False
+                    return self._edge_walk_fail(m)
+                # 起跳前单侧硬校验（2026-12-13）：`walk_to_x` 返回 True 只代表
+                # 「判据认为过了线」，人在起跳瞬间的坐标读数还可能差一格
+                # （小地图 1px ≈ 16px 世界）。实机 `[动作] 向右跑跳起跳 x=1400
+                # （起跳线1412）→ 落定 x=1400 横移 +0` 就是带着不足的速度跳出去。
+                # 只查**还没过线**那一侧：过线之后 x 随便超，那才是正常跑跳。
+                # 容差 24 ≈ 1.5 格：16 一格刚好在量化误差里，判不出来。
+                x_now = None
+                try:
+                    x_now = m._safe_x(getx)
+                except Exception:
+                    x_now = None
+                if x_now is not None:
+                    side = 1.0 if direction == "right" else -1.0
+                    d = (float(x_now) - float(line)) * side
+                    if d < -self.takeoff_land_tol:
+                        m.release_dir()
+                        self.log("[换图] %s 起跳前没到线（x=%.0f 线=%.0f 差 %.0f），本段重来"
+                                 % (e.action, float(x_now), float(line), -d))
+                        return None
             return m.jump_step(direction, get_player_y=gety, hold_after=False,
                                get_player_x=getx,
                                tag="P%d→P%d %s(起跳线%.0f 落点%.0f)"
@@ -992,8 +1086,7 @@ class PlatformPatrolFSM:
                 if not m.walk_to_x(e.takeoff_x, getx, tolerance=18, platform_bounds=bounds,
                                    interrupt=inter, timeout_sec=self._walk_timeout(e.takeoff_x),
                                    stop_event=self.owner.stop_event):
-                    if m.last_walk_priority_interrupted:
-                        return False
+                    return self._edge_walk_fail(m)
             return m.jump_step(None, stationary=True, get_player_y=gety,
                                get_player_x=getx,
                                tag="P%d→P%d JUMP_UP" % (e.from_id, e.to_id))

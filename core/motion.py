@@ -130,6 +130,13 @@ class MotionController:
         # 这是朝向唯一确定性的来源，不经过画面、不经过系统键盘状态。
         self.face_hook: Optional[Callable[[str, float], None]] = None
         self.last_walk_priority_interrupted = False
+        # 上一次 `walk_to_x` 为什么提前返回（2026-12-13）。
+        # `last_walk_priority_interrupted` 只说「是不是让行」，其余失败（超时/丢人/
+        # 被停止）在它眼里全一样，上层因此分不清该重试还是该记账。这里原样存
+        # `_done` 的中文原因，让 `_run_edge` 按原因分流：
+        #   · 让行中断 / 被停止 → 与地形无关，重试本段，**不计边失败**
+        #   · 超时 / 丢人        → 真走不到，计边失败
+        self.last_walk_fail = ""
         self.last_takeoff_x: Optional[float] = None
         self.stats = {"walk": 0, "walk_ok": 0, "jump": 0, "down": 0, "climb": 0,
                       "climb_retry": 0, "interrupt": 0, "lost": 0, "rekey": 0}
@@ -313,10 +320,23 @@ class MotionController:
             lo, hi = float(platform_bounds[0]) + margin, float(platform_bounds[1]) - margin
             if lo > hi:                      # 平台比两倍安全边距还窄，取中点
                 lo = hi = 0.5 * (float(platform_bounds[0]) + float(platform_bounds[1]))
+            if early_takeoff_x is not None:
+                # 起跳线不能被安全边距夹到内侧（2026-12-13，实机死锁）。
+                # `early_takeoff_x` 的那条分支**只认过线、不认容差**（见下），
+                # 而这里原来无条件把 target 夹进 [lo, hi]。台窄的时候起跳线就落在
+                # 边距里，target 被夹到线内 2.5px：人走到 target 后 dx 翻号掉头，
+                # 永远过不了线 → 超时 → 旧代码忽略失败直接硬跳 → `横移 +0`。
+                # 实测 P14→P12 线 1395.5 被夹成 1398、P16→P17 线 1411.5 被夹成 1409，
+                # 日志 `[走位] 目标+1398 实到+1497 差-99` 就是这个 1398。
+                # 只放宽到能覆盖起跳线，边界保护本身不动（起跳线仍在平台内）。
+                line = float(early_takeoff_x)
+                lo = min(lo, line)
+                hi = max(hi, line)
             target = min(max(target, lo), hi)
 
         self.stats["walk"] += 1
         self.last_walk_priority_interrupted = False
+        self.last_walk_fail = ""
         self.last_takeoff_x = None
         t0 = _now()
         duty_t0 = t0
@@ -349,6 +369,7 @@ class MotionController:
             """
             if ok:
                 return True
+            self.last_walk_fail = why
             dt = _now() - t0
             if x is None:
                 self.log("[走位] 目标%+.0f | %.2fs %s（全程没读到坐标）"
@@ -1210,7 +1231,9 @@ class MotionController:
                             stuck_fix += 1
                             self.log("[动作] 沿绳停滞 %.1fs 但没到端（y=%s 台面 %.0f）"
                                      "→ 松 %s %.0fs 再重按（%d/%d）"
-                                     % (stall_sec, y, float(ty) if ty is not None else float("nan"),
+                                     % (stall_sec,
+                                        ("?" if y is None else "%.0f" % float(y)),
+                                        float(ty) if ty is not None else float("nan"),
                                         key, float(c.get("stuck_relead", 0.12)),
                                         stuck_fix, stuck_retry))
                             self._up(key)
@@ -1222,7 +1245,8 @@ class MotionController:
                             continue
                         else:
                             self.log("[动作] 沿绳停滞 %.1fs，判脱绳 y=%s"
-                                     % (stall_sec, y))
+                                     % (stall_sec,
+                                        ("?" if y is None else "%.0f" % float(y))))
                         break
                 time.sleep(float(c["check_sec"]))
         finally:

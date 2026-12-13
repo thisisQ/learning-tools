@@ -607,8 +607,9 @@ class WorldCoord:
         24px ≈ 1.5 格：人走路最快 70px/s、15Hz 下一帧 4.7px，追不上这个门限；
         跳跃/掉落/失配才会撞上，正是要抓的场景。1s 限流，正常挂机不吵。
         """
+        dot = getattr(res, "subpixel_pos", None)
         prev = self._jit
-        self._jit = (wx, wy)
+        self._jit = (wx, wy, dot)
         if prev is None or self.log is None:
             return
         dx, dy = wx - prev[0], wy - prev[1]
@@ -618,6 +619,18 @@ class WorldCoord:
         if t - self._jit_t < 1.0:
             return
         self._jit_t = t
-        self.log("[坐标] 跳变 Δ(%.0f,%.0f) → (%.0f,%.0f) box=%s dot=%s norm=(%.3f,%.3f)"
-                 % (dx, dy, wx, wy, res.inner_box, res.subpixel_pos,
+        # 上一帧黄点质心与它的增量（2026-12-13）。只打当前 dot 时，两次跳变
+        # 隔了几十秒就分不清「质心持续漂移」和「一帧跳完又回来」；补上 prev_dot
+        # 与 Δdot 后，同一行就能看出世界坐标那 32px 是 1px 质心跳出来的还是 2px。
+        pdot = prev[2] if len(prev) > 2 else None
+        ddot = "-"
+        try:
+            if dot is not None and pdot is not None:
+                ddot = "(%.2f,%.2f)" % (float(dot[0]) - float(pdot[0]),
+                                        float(dot[1]) - float(pdot[1]))
+        except Exception:
+            ddot = "-"
+        self.log("[坐标] 跳变 Δ(%.0f,%.0f) → (%.0f,%.0f) box=%s dot=%s prev_dot=%s"
+                 " Δdot=%s norm=(%.3f,%.3f)"
+                 % (dx, dy, wx, wy, res.inner_box, dot, pdot, ddot,
                     float(res.norm_pos[0]), float(res.norm_pos[1])))

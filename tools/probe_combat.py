@@ -2243,9 +2243,9 @@ def _test_walk_speed(ck: Check) -> None:
     walkedR = []
     fsmR.motion.walk_to_x = lambda *a, **kw: walkedR.append(a) or True
     ck(fsmR.patrol._run_edge(e, WorldState(player_found=True, player_xy=None,
-                                           world_pos=None)) is False
+                                           world_pos=None)) is None
        and not walkedR,
-       "这一拍没有世界坐标 → 动作边不执行（别把 0.00s 的失败记成边失败）",
+       "这一拍没有世界坐标 → 返回 None（重试本段，不计边失败）",
        walkedR)
 
     # ---- 换层失败后不许在本层横走（否则会「到达」一个假的桩位坐标）
@@ -2888,6 +2888,7 @@ def selftest() -> int:
     _test_potion(ck)
     _test_patrol_align(ck)
     _test_no_floor_target(ck)
+    _test_walk_gate(ck)
     return ck.report()
 
 
@@ -2935,6 +2936,136 @@ def _test_patrol_align(ck: Check) -> None:
                            log=logs.append)
     f4._align_start(5)
     ck(f4.stops == [3, 4, 1, 2], "当前平台不在站点里 → 按 y 找最近的站（P3）", f4.stops)
+
+
+def _test_walk_gate(ck: Check) -> None:
+    """走位失败的两种出口 + 起跳线不再被安全边距夹死（2026-12-13）。
+
+    实机证据：`[走位] 目标+1398 实到+1497 差-99 | 1.46s 被停止` 之后紧跟
+    `向左跑跳起跳 x=1497 → 落定 x=1497（横移 +0）`。1398 正是 P14 的
+    (1373+25)=1398 夹取结果（起跳线 1395.5），而 `early_takeoff_x` 只认过线 →
+    人走到 1398 后掉头，永远过不了线。修完要求：目标仍是 1396；
+    让行/被停止 → None（重试本段），超时/丢人 → False（记边失败）。
+    """
+    print("\n§4.1 走位闸门：失败分流 + 起跳线不被夹")
+    nop = lambda m: None                                    # noqa: E731
+
+    # 1) 起跳线不被 safe_margin 夹（真 MotionController + 钉死的坐标）
+    logs = []
+    d = FakeDriver()
+    m = MotionController(d, make_cfg(), log=logs.append)
+    m.walk_to_x(1395.5, lambda: 1497.0, tolerance=18,
+                platform_bounds=(1373.0, 1648.0),
+                early_takeoff_x=1395.5, timeout_sec=0.05)
+    tgt = [l for l in logs if "[走位]" in l and "目标" in l]
+    ck(bool(tgt) and "目标+1396" in tgt[-1],
+       "起跳线 1395.5 不被夹成 1398（夹进去就是「永远过不了线」）", tgt[-1:])
+
+    # 2) 失败原因分流：None = 重试本段不记账；False = 计边失败
+    class _Ov2:
+        def platform_node(self, pid):
+            return None
+
+        def get_player_x(self):
+            return 1497.0
+
+        def get_player_y(self):
+            return 1550.0
+
+        def platform_bounds(self, pid):
+            return (1373.0, 1648.0)
+
+        def _hold_log(self, key, msg, every=3.0):
+            return None
+
+    fsm = PlatformPatrolFSM(_Ov2(), None, {"patrol": {"platforms": [14, 12, 10]}},
+                            log=nop)
+    m.last_walk_fail = "让行中断"
+    ck(fsm._edge_walk_fail(m) is None,
+       "让行中断 → None（重试本段，不罚边）", [])
+    m.last_walk_fail = "被停止"
+    ck(fsm._edge_walk_fail(m) is None,
+       "被停止（暂停/失焦）→ None（重试本段，不罚边）", [])
+    m.last_walk_fail = "超时3.5s"
+    ck(fsm._edge_walk_fail(m) is False,
+       "超时 → False（真走不到，计边失败）", [])
+    m.last_walk_fail = "丢人0.5s"
+    ck(fsm._edge_walk_fail(m) is False,
+       "丢人 → False（真走不到，计边失败）", [])
+
+    # 3) 起跳前单侧校验：还没过线且差 > 24 → 本段重来，不许硬跳
+    class _M:
+        last_walk_fail = ""
+        c_walk = {"timeout": 3.5}
+
+        def __init__(self):
+            self.jumped = False
+            self.released = False
+
+        def walk_to_x(self, *a, **kw):
+            return True
+
+        @staticmethod
+        def _safe_x(get_x):
+            return 1497.0
+
+        def release_dir(self):
+            self.released = True
+
+        def jump_step(self, *a, **kw):
+            self.jumped = True
+            return True
+
+    class _Ov3(_Ov2):
+        motion = None
+        stop_event = None
+
+        def platform_bounds(self, pid):
+            return (1373.0, 1648.0)
+
+    ov = _Ov3()
+    mv = _M()
+    ov.motion = mv
+    p = PlatformPatrolFSM(ov, None, {"patrol": {"platforms": [14, 12]}}, log=nop)
+    # JUMP_LEFT：线 1395.5，人在 1497（还没过线，差 101.5 > 24）→ 不许跳
+    e_l = SimpleNamespace(action="JUMP_LEFT", from_id=14, to_id=12,
+                          takeoff_x_range=None, takeoff_x=1395.5, landing_x=1301.0,
+                          target_y=1585.0, trigger_x=None, trigger_x_range=None)
+    ws_l = WorldState(player_xy=(100.0, 400.0), world_pos=(1497.0, 1550.0))
+    ck(p._run_edge(e_l, ws_l) is None and not mv.jumped and mv.released,
+       "起跳前差 101px 没过线 → 返回 None 且松开方向键，不硬跳", [])
+    # JUMP_RIGHT：线 1411.5，人在 1497（已过线）→ 正常起跳
+    mv.jumped = False
+    e_r = SimpleNamespace(action="JUMP_RIGHT", from_id=16, to_id=17,
+                          takeoff_x_range=None, takeoff_x=1411.5, landing_x=1479.0,
+                          target_y=1815.0, trigger_x=None, trigger_x_range=None)
+    ck(p._run_edge(e_r, ws_l) is True and mv.jumped,
+       "起跳前已过线（x=1497 > 线 1411.5）→ 照常起跳，不做单侧校验误伤", [])
+
+    # 4) 重试上限：连续 None 到 edge_retry_max 之后落到正常记账
+    fsm.edge_retry_max = 2
+    fsm._retry_n = 0
+    fsm.edges = [e_l]
+    fsm.ei = 0
+    fsm._last_edge = e_l
+    fsm._run_edge = lambda e, ws: None
+    ph1 = fsm._execute(ws_l)
+    ph2 = fsm._execute(ws_l)
+    ph3 = fsm._execute(ws_l)
+    ck(ph1 is PatrolPhase.EXECUTE and ph2 is PatrolPhase.EXECUTE,
+       "被打断前两次 → 回 EXECUTE 原地重试本段", [ph1, ph2])
+    ck(ph3 is PatrolPhase.VERIFY and fsm._last_ok is False,
+       "第 3 次超过 edge_retry_max(2) → 才按失败记账进 VERIFY（不会死循环）",
+       [ph3, fsm._last_ok])
+
+    # 5) 换台日志带上原因（下一轮判定「打完了不走」的唯一取证点）
+    logs2 = []
+    fsm2 = PlatformPatrolFSM(_Ov2(), None, {"patrol": {"platforms": [14, 12, 10]}},
+                             log=logs2.append)
+    fsm2.idx = 0
+    fsm2._advance_stop("空台 1.2s 无同层目标")
+    ck(any("换台 P14 → P12" in s and "空台" in s for s in logs2),
+       "换台打一行（原因 + 站点序号），否则「为什么不走」完全无据可查", logs2)
 
 
 def _test_no_floor_target(ck: Check) -> None:
