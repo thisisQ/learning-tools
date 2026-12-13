@@ -796,6 +796,11 @@ DEFAULTS: dict = {
                   # 传不到 hang 时才退回 diag_lead。
                   "stall_sec": 0.45, "diag_grab": True,
                   "diag_lead": 45.0, "diag_release_sec": 0.30,
+                  # **空中**水平速度（px/s），只给 `_diag_grab` 算「松左右键时机」用。
+                  # 不能拿 pathfind.walk_speed（地面实测 68）：rel_sec 算的是离地后
+                  # 飞多宽，用 70 会把 lead=45 顶到 0.42s 上限、多按 9~14px。
+                  # 实测来源见 motion.py `_lead_of` 注释（竖直 290、水平 128）。
+                  "air_speed": 128.0,
                   "lead_hang_k": 0.44, "lead_pad": 12.0,
                   "lead_min": 18.0, "lead_max": 60.0},
         "tick_hz": 40,

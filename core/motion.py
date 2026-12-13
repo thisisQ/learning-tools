@@ -121,7 +121,13 @@ class MotionController:
                         # 所以视觉 lead ≈ 真值需求 32 + 过冲 12 ≈ 45。
                         "diag_grab": True, "diag_lead": 45.0,
                         # 起跳后保持左右键的时长，之后立刻松（带着爬到一半会被拽下来）
-                        "diag_release_sec": 0.30}
+                        "diag_release_sec": 0.30,
+                        # **空中**带方向键的水平速度（px/s）。和 `pathfind.walk_speed`
+                        # （地面实测 68）不是一回事：`_diag_grab` 里的 `early_x` 算地面
+                        # 冲线用 walk_speed，而 `rel_sec` 算的是**离地之后**飞多宽，
+                        # 必须用空中速度。同文件 `_lead_of` 的注释实测就是 128。
+                        # 用 70 算会把 rel_sec 顶到 0.42s 上限，多按出 9~14px 过冲。
+                        "air_speed": 128.0}
         self.c_climb.update(cb.get("climb") or {})
 
         # 当前按着的方向键（只跟踪一维左右，上下由爬绳/下跳自己管）
@@ -892,9 +898,16 @@ class MotionController:
             留在手上，直接起跳就一脚背对梯子跳走，扫不到绳身。
           · lead 可外部传入（按悬空高度算），不再固定 45。
 
-        **已降为兜底**（2026-12-10 晚）：`climb_ladder` 现在先对齐原地跳，全没中
-        才调这里。原因见 `climb_ladder` 里第 1 段注释 —— `ladder_dx` 把轴钉住之后，
-        原地跳一发入魂，而斜跳的起跳线会跟着 trigger_x 一起挪，反而扫空。
+        **顺序**（2026-12-13 反转，见 `climb_ladder` 步骤 1 注释）：现在是「先横扫
+        后垂直原地跳」，不再是 12-10 的「垂直优先、横扫兜底」。
+
+        2026-12-13 晚三项修正（22:35 实跑日志定案）：
+          · 助跑段**不接让行 interrupt**：308px 的助跑挂上它 0.08s 就被截胡，
+            5 次助跑 4 次「让行中断」，一次没跑到线（唯一走到线的那次成功了）。
+          · `rel_sec` 分母换成**空中**速度 `air_speed`（128）：原来除地面 walk_v=70，
+            lead=45 会算出 0.68s 顶到 0.42 上限，多按出 9~14px。
+          · takeoff 被平台边夹到**绳的对侧**时直接放弃斜跳（`(ladder_x-takeoff)*side
+            <= 0`），交回垂直原地跳，不再「先走过绳再往外跳空」。
         """
         c = self.c_climb
         lead = float(lead if lead is not None else c.get("diag_lead", 45.0))
@@ -911,9 +924,18 @@ class MotionController:
             if lo > hi:
                 lo = hi = 0.5 * (float(platform_bounds[0]) + float(platform_bounds[1]))
             takeoff = min(max(takeoff, lo), hi)
+            # 夹紧后**不能落到绳的另一侧**：那等于「先走过绳再往外跳空」。
+            # 只有台边绳（ladder_x 落在 margin 带里）才会出现，正常 takeoff 恒在
+            # 绳的来向侧，差值 = lead > 0。
+            if (float(ladder_x) - takeoff) * side <= 0.0:
+                self.log("[动作] 斜跳起跳线被平台边夹到绳对侧（起跳%.0f 绳%.0f），改原地垂直"
+                         % (takeoff, float(ladder_x)))
+                return False
 
         up_lead = float(c.get("diag_grab_lead", 0.06))
         walk_v = max(60.0, float(self.walk_speed))
+        # 空中水平速度（见默认表 air_speed 的注释）。ground 用 walk_v，air 用 air_v。
+        air_v = max(60.0, float(c.get("air_speed", 128.0)))
         # 正向门线**先无条件算出来**：`_back` 必须和 `walk_to_x` 用同一条门线判，
         # 否则 x0 落在 (early_x, takeoff] 那 4.2px 区间时两边判据打架 ——
         # `_back` 说「正向」，而 walk_to_x 按 early_x 在背后算出 side=-1，
@@ -942,12 +964,17 @@ class MotionController:
 
         # 起跳线在背后（人已经冲过线）时 walk_to_x 会立刻返回，正好等于原地斜跳
         to = max(1.5, abs(walk_target - float(x0)) / walk_v * 2.0 + 0.6)
+        # **助跑段不接让行中断**（2026-12-13 实跑 22:35 定案）：从 x=740 跑向 1048
+        # 的绳，助跑 308px 按 68px/s 要 4.5s，挂上 `interrupt` 后 0.08s 就被攻击盒内
+        # 的贴身怪截胡 —— 5 次助跑 4 次「让行中断」，一次都没跑到起跳线。
+        # 垂直对齐（`_align_ladder`）只有几十 px，仍接 interrupt；这条长动作不接。
+        # `stop_event`（暂停/失焦/急停）照旧生效，所以不会变成停不下来。
         if not self.walk_to_x(walk_target, get_x, tolerance=3,
                               early_takeoff_x=early_x,
                               preserve_direction_on_arrival=True,
                               timeout_sec=to, stop_event=stop_event,
                               platform_bounds=platform_bounds,
-                              interrupt=interrupt):
+                              interrupt=None):
             self.log("[动作] 斜跳助跑没到线（%.0f）" % walk_target)
             return False
 
@@ -967,9 +994,10 @@ class MotionController:
             return False
         time.sleep(up_lead)
         self._tap_key(self.jump_key, float(c.get("jump_tap", 0.05)))
-        # 按 lead 动态算松左右键时机，扫过绳轴即松
+        # 按 lead 动态算松左右键时机，扫过绳轴即松。分母是**空中**速度：
+        # 用地面 70 会让 lead=45 算出 0.68s → 顶到 0.42s 上限，多按 9~14px。
         rel_sec = float(c.get("diag_release_sec", 0.30))
-        rel_sec = max(0.16, min(0.42, lead / walk_v + 0.04, rel_sec + 0.12))
+        rel_sec = max(0.16, min(0.42, lead / air_v + 0.04, rel_sec + 0.12))
         time.sleep(rel_sec)
         self.release_dir()            # 只松左右，up 保留
         return self._await_grab(get_y, y0, stop_event)
@@ -1207,7 +1235,13 @@ class MotionController:
         #    斜跳 #2 幅度 67/83 全灭 —— 如果本轮抓绳成功率反而下降，把
         #    `climb.diag_grab` 关掉就能一键退回垂直优先（下面的 while 原样保留）。
         #    向下（down=True）不横扫：绳从台面穿下去，助跑斜跳只会横向漂出去抓空。
-        if not grabbed and not down and bool(c.get("diag_grab", True)):
+        #
+        #    绳底**贴台面**（ladder_hang 明确为 0）也不横扫：`_lead_of(0)` 会夹到
+        #    lead_min 18，而贴台面的绳不需要在空中扫过，斜跳只会从绳口外侧冲过去。
+        #    `hang is None`（老调用方 / 自测）保持原行为，不改自测口径。
+        _touch_ground = (hang is not None and float(hang) <= 0.0)
+        if (not grabbed and not down and not _touch_ground
+                and bool(c.get("diag_grab", True))):
             x1 = self._safe_x(get_player_x)
             if x1 is None:
                 x1 = x0
@@ -1233,6 +1267,13 @@ class MotionController:
             tries += 1
             if not self._align_ladder(ladder_x, get_player_x, platform_bounds,
                                       stop_event, interrupt=interrupt):
+                # 让行中断 / 被停止：不是「对不准」，和步骤 1 同口径**免罪**，
+                # 交给 `_run_edge` 原地重试同一条边。2026-12-13 22:35:09 实跑：
+                # 这里原来直接落到下面的 break → 打「抓绳失败」，位置停滞后被
+                # `_watch_stuck` 判成卡死脱困，乱跳把人带离绳口，越走越远。
+                why = str(getattr(self, "last_walk_fail", "") or "")
+                if why.startswith("让行中断") or why.startswith("被停止"):
+                    return False
                 # 对齐走位超时 / 对不准：原地跳没戏，直接跳出。
                 # （横扫在步骤 1 已经先试过一遍，这里没有第二次兜底了。）
                 break

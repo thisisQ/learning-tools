@@ -1179,8 +1179,12 @@ class PlatformPatrolFSM:
         把 `让行中断` 归成「没走成但不记边失败」返回 None，`_execute` **原地重试同一条
         边**、不重新规划；远怪又已被 `_TRANSIT_PHASES` 拦住。所以现在打断只会变成
         「停手清掉贴身怪 → 继续走同一条边」，不会换边抽搐。
-        只有攻击盒/回身盒内的怪能让行（`can_reach` 同源）；`climb_ladder` 仍然不传
-        interrupt（爬绳对距离极敏感，锁着最稳）。
+        只有攻击盒/回身盒内的怪能让行（`can_reach` 同源）。`climb_ladder` 分两截：
+        **垂直对齐**（`_align_ladder`，几十 px 的短动作）照旧接 interrupt；
+        **横扫助跑**（`_diag_grab`，可能几百 px、三四秒的长动作）**不接** ——
+        2026-12-13 22:35 实跑：从 x=740 跑向 1048 的绳，助跑 308px 要 4.5s，
+        挂 interrupt 后 0.08s 就被「距怪+68」截胡，5 次助跑 4 次白跑。
+        长动作被打断的代价远大于挨两下，短动作反之。
         `allow_interrupt` 参数只为兼容 `goto_platform` 的调用签名，内部不再使用。
         """
         m = self.owner.motion

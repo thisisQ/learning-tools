@@ -3283,14 +3283,91 @@ def _test_approach_inset(ck: Check) -> None:
     fsm3.motion.last_walk_fail = "让行中断（距怪 40）"
     r3 = fsm3.patrol._run_edge(e3, ws3)
     ck(r3 is None and seen_cl.get("interrupt") is fsm3.interrupt_check,
-       "CLIMB_UP 让行中断 → None（重试本段）且 interrupt 已透传给 climb_ladder",
-       seen_cl)
+       "CLIMB_UP 让行中断 → None（重试本段）；interrupt 仍传到 climb_ladder"
+       "（只给垂直对齐用，助跑那段不接）", seen_cl)
     fsm3.patrol._retry_n = 0
     fsm3.motion.last_walk_fail = "超时3.5s"
     ck(fsm3.patrol._run_edge(e3, ws3) is False,
        "CLIMB_UP 真走不到（超时）→ False（照常计边失败）")
 
-    # 8) 全图模式落地层有怪 → 中止换层先清本层；腾空/挂绳/非 full 一律不动。
+    # 8) 斜跳助跑的 `walk_to_x` **不接**让行 interrupt（2026-12-13 22:35 实跑定案）：
+    #    从 x=740 跑向 1048 的绳，助跑 308px 要 4.5s，挂上它 0.08s 就被「距怪+68」
+    #    截胡，5 次助跑 4 次白跑；垂直对齐仍接（几十 px 的短动作，打断便宜）。
+    mc2 = MotionController(d, make_cfg())
+    mc2.log = lambda *a, **k: None
+    kw_seen2 = {}
+
+    def _w2x(*a, **kw):
+        kw_seen2.update(kw)
+        return False
+
+    mc2.walk_to_x = _w2x
+    r2 = mc2._diag_grab(120.0, 60.0, lambda: 60.0, lambda: 400.0, None, None,
+                        lead=36.0, interrupt=lambda: True)
+    ck(r2 is False and kw_seen2.get("interrupt") is None,
+       "斜跳助跑的 walk_to_x 不接 interrupt（长动作被打断整趟白跑）")
+
+    # 9) 起跳线被平台边夹到**绳的对侧** → 直接放弃斜跳，交回垂直原地跳。
+    #    lo = 120+25 = 145 > 绳 130，takeoff 94 被夹到 145，越过绳轴 15px。
+    kw_seen3 = {}
+    mc2.walk_to_x = lambda *a, **kw: (kw_seen3.update(kw), False)[1]
+    r3d = mc2._diag_grab(130.0, 60.0, lambda: 60.0, lambda: 400.0,
+                         (120.0, 300.0), None, lead=36.0)
+    ck(r3d is False and not kw_seen3,
+       "起跳线被夹到绳对侧 → 不助跑直接放弃（避免先走过绳再往外跳空）", kw_seen3)
+
+    # 10) 绳底贴台面（ladder_hang 明确为 0）不走横扫；hang=None 保持原行为。
+    calls4 = []
+    mc3 = MotionController(d, make_cfg())
+    mc3.log = lambda *a, **k: None
+    mc3._diag_grab = lambda *a, **k: (calls4.append("diag"), False)[1]
+    mc3._align_ladder = lambda *a, **k: (calls4.append("align"), True)[1]
+    mc3._grab_ladder = lambda *a, **k: (calls4.append("vert"), False)[1]
+    mc3.climb_ladder(120.0, None, lambda: 100.0, lambda: 400.0, hang=0.0)
+    ck(calls4[:1] == ["align"] and "diag" not in calls4,
+       "hang=0（绳底贴台面）跳过横扫，直接垂直对齐", calls4)
+    calls4.clear()
+    mc3.climb_ladder(120.0, None, lambda: 100.0, lambda: 400.0, hang=None)
+    ck("diag" in calls4, "hang=None（老调用方/自测）保留横扫，不改自测口径", calls4)
+
+    # 11) 垂直对齐被让行打断 → 和斜跳同口径免罪（return False，不打「抓绳失败」）。
+    mc4 = MotionController(d, make_cfg())
+    logs4 = []
+    mc4.log = lambda s, *a, **k: logs4.append(str(s) if not a else (str(s) % a))
+    mc4._diag_grab = lambda *a, **k: False
+    mc4._up = lambda *a, **k: None
+
+    def _align_int(*a, **k):
+        mc4.last_walk_fail = "让行中断（距怪 40）"
+        return False
+
+    mc4._align_ladder = _align_int
+    r4 = mc4.climb_ladder(120.0, None, lambda: 100.0, lambda: 400.0,
+                          interrupt=lambda: True)
+    ck(r4 is False and mc4.last_walk_fail.startswith("让行中断")
+       and not any("抓绳失败" in s for s in logs4),
+       "垂直对齐被让行打断 → 免罪（不打「抓绳失败」，交给 _run_edge 重试本段）", logs4)
+    mc4.last_walk_fail = "超时3.5s"
+    ck(mc4.climb_ladder(120.0, None, lambda: 100.0, lambda: 400.0) is False,
+       "垂直对齐真对不准（超时）→ 照常判抓绳失败")
+
+    # 12) `rel_sec` 分母用空中速度 128：lead=36 → 36/128+0.04 = 0.32s，
+    #     不再是地面 70 算出的 0.55s 被夹到 0.42 上限。
+    mc5 = MotionController(d, make_cfg())
+    mc5.log = lambda *a, **k: None
+    mc5.walk_to_x = lambda *a, **kw: True
+    mc5._set_dir = lambda *a, **kw: None
+    mc5._down = lambda *a, **kw: None
+    mc5._tap_key = lambda *a, **kw: None
+    mc5.release_dir = lambda: None
+    mc5._await_grab = lambda *a, **kw: True
+    with mock.patch("core.motion.time.sleep") as sl:
+        mc5._diag_grab(120.0, 60.0, lambda: 60.0, lambda: 400.0, None, None, lead=36.0)
+        sleeps5 = [c.args[0] for c in sl.call_args_list if c.args]
+    ck(bool(sleeps5) and abs(sleeps5[-1] - 0.321) < 0.02,
+       "rel_sec 用 air_speed=128（lead=36 → 0.32s），不再顶到 0.42 上限", sleeps5)
+
+    # 13) 全图模式落地层有怪 → 中止换层先清本层；腾空/挂绳/非 full 一律不动。
     fsm4, _b4, _d4, _p4 = _mk_fsm()
     fsm4.mode = "full"
     fsm4._should_approach = lambda ws: True
