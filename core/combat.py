@@ -248,6 +248,11 @@ class PatrolPhase(Enum):
 _TRANSIT_PHASES = (PatrolPhase.PLAN, PatrolPhase.EXECUTE,
                    PatrolPhase.VERIFY, PatrolPhase.RECOVER)
 
+# 全图换层「落地见怪中止」同一目标站的连续次数上限（2026-12-13 用户定）。
+# 满 2 次就免疫本趟、直接换走：13h 那轮换台 4 次被中止 4 次，60s 一次，
+# 时间窗冷却（5s）抓不到，只能按次数熔断。
+_ABORT_MAX = 2
+
 
 @dataclass
 class WorldState:
@@ -458,6 +463,12 @@ class PlatformPatrolFSM:
         # 无上限重试就是死循环。连续超限才落到正常的边失败记账。
         self.edge_retry_max = int(pa.get("edge_retry_max", 4))
         self._retry_n = 0
+        # 全图换层「落地见怪中止」的熔断计数（2026-12-13）：同一 target_pid 连续
+        # 中止满 2 次就免疫本趟，直接换走。13h 那轮换台 4 次被自己的中止逻辑掐掉
+        # 4 次、5 分钟没离开出发层 —— 出发层免疫（见 _abort_transit_for_mob）
+        # 是第一道闸，这是第二道：万一出发层判据失效，也不会无限仰卧起坐。
+        self._abort_n = 0
+        self._abort_tgt: Optional[int] = None
         # 起跳前「还没过线」的单侧容差（世界 px）。24 ≈ 1.5 格的量化误差，
         # 小地图 1px 就是 16px 世界，取 16 会把自己判不出来。
         self.takeoff_land_tol = float(pa.get("takeoff_land_tol", 24.0))
@@ -481,6 +492,8 @@ class PlatformPatrolFSM:
         self._sweep_dir = None
         self._aligned = False
         self._retry_n = 0
+        self._abort_n = 0
+        self._abort_tgt = None
 
     @property
     def target_pid(self) -> Optional[int]:
@@ -570,6 +583,11 @@ class PlatformPatrolFSM:
             return self.phase
         self.edges = list(path)
         self.ei = 0
+        # 新路径，上一趟的边立刻作废（2026-12-13）：`_abort_transit_for_mob` 用
+        # `_last_edge.from_id` 判「这一段从哪起跳」，不清的话 PLAN 阶段会拿上一趟
+        # 的旧 from_id 当出发层，「出发层免疫」直接失效。_recover 已经用过它了
+        # （记失败），这里清掉不影响记账。
+        self._last_edge = None
         self.phase = PatrolPhase.EXECUTE
         return self.phase
 
@@ -653,8 +671,14 @@ class PlatformPatrolFSM:
                 self.cur = pid
                 self.ei += 1
                 self.fails.pop((e.from_id, e.to_id, e.action), None)
-                self.phase = (PatrolPhase.ARRIVED if self.ei >= len(self.edges)
-                              else PatrolPhase.EXECUTE)
+                if self.ei >= len(self.edges):
+                    # 整条换层路径走完 = 真正换层成功 → 中止熔断计数归零
+                    # （2026-12-13）。中间层落地不归零，否则「每段都被中止一次」
+                    # 的路径次数永远攒不满，熔断等于没有。
+                    self._abort_n = 0
+                    self.phase = PatrolPhase.ARRIVED
+                else:
+                    self.phase = PatrolPhase.EXECUTE
                 return self.phase
             # 落地平台既不是目标也不是旧平台 → 动作确实没成。
             # 但人已经落到别的地方了，必须先把 cur 更新成实际落点：
@@ -669,8 +693,11 @@ class PlatformPatrolFSM:
         if self._last_ok:
             self.cur = e.to_id
             self.ei += 1
-            self.phase = (PatrolPhase.ARRIVED if self.ei >= len(self.edges)
-                          else PatrolPhase.EXECUTE)
+            if self.ei >= len(self.edges):
+                self._abort_n = 0      # 换层路径走完（同上）
+                self.phase = PatrolPhase.ARRIVED
+            else:
+                self.phase = PatrolPhase.EXECUTE
         else:
             self.phase = PatrolPhase.RECOVER
         return self.phase
@@ -1056,6 +1083,9 @@ class PlatformPatrolFSM:
         self._sweep_leg = 0
         self._sweep_x = None
         self._sweep_dir = None
+        # 换到下一站 → 中止熔断从头算（2026-12-13）：不按目标 pid 比，直接清零，
+        # 免得站点列表里重复出现同一个 pid 时旧次数串台。
+        self._abort_n = 0
         self.phase = PatrolPhase.OBSERVE
 
     # ---------------------------------------------------------------- 边执行
@@ -3466,6 +3496,18 @@ class CombatFSM:
 
         `grounded=False`（腾空跳）与 `climbing=True`（挂绳）时一律不动 —— 换层
         动作做到一半被中止，落点不可控。`_hold_log` 限流 2s，防每次 tick 刷屏。
+
+        两道闸（2026-12-13 用户方案，13h 换台 4 次被中止 4 次后加）：
+          1. **出发层免疫**：当前这一段还没离开起跳层（`_last_edge.from_id`，
+             拿不到就退回 `p.cur`）时不中止 —— 都决定换层了，至少先离开出发层。
+             13h 的死循环就是在这里：全图模式本来就是「扫屏 0.9s 无目标」才换层，
+             脚下那张图的怪刷不完，一上来就中止等于永远起不来。
+             口径是**当前这一段**的起跳层而不是整趟起点：多段路径在中间层落地
+             确实该顺手清（用户 2026-12-13 定）。
+          2. **熔断**：同一 `target_pid` 连续中止满 `_ABORT_MAX` 次 → 本次免疫
+             直接换走，打一条 `[巡航] ... 免疫` 日志。按次数不按时间窗 ——
+             13h 那 4 次间隔 60s，5 秒冷却根本抓不到。代价是「偶尔放过一次余怪」
+        换「彻底不死循环」，用户 2026-12-13 明确接受。
         """
         if self.mode != "full":
             return False
@@ -3479,6 +3521,22 @@ class CombatFSM:
         if pid is None:
             return False
         p = self.patrol
+        # 熔断计数按目标站分桶：换站了就从 0 开始（_advance_stop / reset 也会清）
+        tgt = p.target_pid
+        if p._abort_tgt != tgt:
+            p._abort_tgt = tgt
+            p._abort_n = 0
+        origin = getattr(p._last_edge, "from_id", None)
+        if origin is None:
+            origin = p.cur
+        if pid == origin:
+            return False            # 还在出发层，不许中止
+        if p._abort_n >= _ABORT_MAX:
+            self._hold_log("full_abort_immune",
+                           "[巡航] 全图模式：P%s 连续中止 %d 次，本次免疫直接换走"
+                           % (tgt, p._abort_n), every=2.0)
+            return False
+        p._abort_n += 1
         p.edges = []
         p.ei = 0
         p._last_edge = None
@@ -3490,8 +3548,8 @@ class CombatFSM:
         else:
             p.phase = PatrolPhase.OBSERVE
         self._hold_log("full_abort_transit",
-                       "[巡航] 全图模式：落脚层 P%d 有怪，中止换层先清本层" % pid,
-                       every=2.0)
+                       "[巡航] 全图模式：落地层 P%d 有怪（出发 P%s），中止换层先清本层"
+                       % (pid, origin), every=2.0)
         return True
 
     def _should_approach(self, ws: WorldState) -> bool:

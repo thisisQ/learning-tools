@@ -3325,6 +3325,67 @@ def _test_approach_inset(ck: Check) -> None:
     ck(fsm4.counters["approaches"] == n5 and p4.phase is PatrolPhase.EXECUTE,
        "非全图模式（platform）不中止换层（路线是用户指定的）", [p4.phase.value])
 
+    # 9) 中止死循环的两道闸（2026-12-13 用户方案）：出发层免疫 + 同目标连续 2 次熔断。
+    #    13h 切片：`换台 P11 → P1` 4 次，紧跟 4 次「落脚层 P11 有怪，中止换层」，
+    #    5 分钟一步没离开出发层 —— 全图模式本来就是「扫屏 0.9s 无目标」才换层，
+    #    脚下那张图的怪刷不完，一上来就中止等于永远起不来。
+    fsm6, _b6, _d6, _p6 = _mk_fsm()
+    fsm6.mode = "full"
+    fsm6._should_approach = lambda ws: True
+    fsm6.platform_of = lambda ws: 1
+    p6 = fsm6.patrol
+    p6.stops = [1, 2]
+    p6.idx = 1
+    p6.cur = 1
+    p6.phase = PatrolPhase.EXECUTE
+    p6._last_edge = PlatformEdge(from_id=1, to_id=3, action="JUMP", cost=1.0)
+    w6 = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                    world_pos=(100.0, 400.0), player_found=True,
+                    grounded=True, climbing=False)
+    ck(fsm6._abort_transit_for_mob(w6) is False and p6.phase is PatrolPhase.EXECUTE,
+       "出发层免疫：这一段还没离开起跳层（from_id == 当前平台）→ 不中止",
+       [p6.phase.value, p6.cur])
+
+    # 落地在中转层（人已在 3、这一段是从 1 起跳）→ 照常中止
+    fsm6.platform_of = lambda ws: 3
+    ok6 = fsm6._abort_transit_for_mob(w6)
+    ck(ok6 is True and p6.cur == 3 and p6._abort_n == 1,
+       "落地层 ≠ 起跳层且本层有怪 → 照常中止（中间层落地该顺手清）",
+       [ok6, p6.cur, p6._abort_n])
+
+    # 同目标第 2 次仍中止，第 3 次熔断免疫
+    p6.phase = PatrolPhase.EXECUTE
+    p6._last_edge = PlatformEdge(from_id=1, to_id=3, action="JUMP", cost=1.0)
+    ok6 = fsm6._abort_transit_for_mob(w6)
+    p6.phase = PatrolPhase.EXECUTE
+    p6._last_edge = PlatformEdge(from_id=1, to_id=3, action="JUMP", cost=1.0)
+    ok7 = fsm6._abort_transit_for_mob(w6)
+    ck(ok6 is True and p6._abort_n == 2 and ok7 is False
+       and p6.phase is PatrolPhase.EXECUTE,
+       "同一目标连续中止满 2 次 → 第 3 次熔断免疫直接换走",
+       [ok6, ok7, p6._abort_n, p6.phase.value])
+
+    # 换站 / 换层成功 → 计数归零，旧次数不串台
+    p6._abort_n = 2
+    p6._advance_stop("测试")
+    ck(p6._abort_n == 0,
+       "_advance_stop（换到下一站）把中止计数清零，旧次数不串台", p6._abort_n)
+
+    # _plan 必须清 _last_edge，否则出发层免疫拿上一趟的旧 from_id 判（13h 就中了这条）
+    class _Topo1:
+        def find_path(self, a, b, extra_cost=None):
+            return [PlatformEdge(from_id=a, to_id=b, action="JUMP", cost=1.0)]
+
+    p6.topo = _Topo1()
+    p6.stops = [1, 2]
+    p6.idx = 1
+    p6.cur = 5
+    p6._last_edge = PlatformEdge(from_id=9, to_id=9, action="JUMP", cost=1.0)
+    p6._plan(w6)
+    ck(p6._last_edge is None and p6.phase is PatrolPhase.EXECUTE,
+       "_plan 清 _last_edge（否则出发层免疫拿上一趟旧边判、直接失效）",
+       [p6._last_edge, p6.phase.value])
+
 
 def _test_walk_gate(ck: Check) -> None:
     """走位失败的两种出口 + 起跳线不再被安全边距夹死（2026-12-13）。
