@@ -249,6 +249,10 @@ class PlatformGraph:
         只算水平方向真的叠在一起的（含 8px 容差），因为有水平错位就谈不上串层 ——
         `nearest_platform` 也只在 x 覆盖到的板里挑。同一层被 merge 拆成的残片
         垂直差 < 1px，直接跳过，否则「最近邻」会算出 0.3px，粘滞窗口等于关闭。
+
+        **间距按水平重叠区间中点的真实坡面高度算**（2026-12-13）：原来 `q.y - p.y`
+        拿两块板的基准高度相减，斜坡台阶的端头高度和基准差一截，密集小楼梯上算出
+        的间距偏大，`0.8 * gap` 粘滞窗口跟着放宽，人就粘在错的那一级上。
         """
         gaps: Dict[int, float] = {}
         for p in self.platforms:
@@ -256,9 +260,15 @@ class PlatformGraph:
             for q in self.platforms:
                 if q.id == p.id:
                     continue
-                if q.x_max + 8.0 < p.x_min or q.x_min - 8.0 > p.x_max:
+                ov_lo = max(p.x_min, q.x_min)
+                ov_hi = min(p.x_max, q.x_max)
+                if ov_hi + 8.0 < ov_lo:
                     continue
-                d = abs(q.y - p.y)
+                # 用**水平重叠区间中点**的真实坡面高度算间距（2026-12-13）：
+                # 原来拿平台基准高度 y 相减，斜坡板端头高度和平均高度差一截，
+                # 密集小楼梯上算出的间距偏大 → 粘滞窗口 0.8*gap 被放宽 → 吸附串层。
+                mx = 0.5 * (ov_lo + ov_hi)
+                d = abs(q.surface_y_at(mx) - p.surface_y_at(mx))
                 if 1.0 < d < best:
                     best = d
             gaps[p.id] = best

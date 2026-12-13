@@ -2177,7 +2177,7 @@ def _test_walk_speed(ck: Check) -> None:
     to900 = fsm.patrol._walk_timeout(900.0)
     ck(to900 > 18.0, "900px 走位超时 > 18s（按实测速度算，不再提前断）", to900)
 
-    # ---- 换层途中不许「让行」打断（用户定：回位途中不打，优先归位）
+    # ---- 换层途中只让贴身怪（攻击盒/回身盒）打断，远怪不打断（2026-12-13 改口）
     fsm, _box, d, _p = _mk_fsm()
     seen = []
     fsm.motion.walk_to_x = lambda *a, **kw: (seen.append(kw.get("interrupt")), True)[1]
@@ -2186,16 +2186,16 @@ def _test_walk_speed(ck: Check) -> None:
                     world_pos=(100.0, 400.0), player_found=True)
     e = PlatformEdge(from_id=1, to_id=2, action="JUMP_UP", cost=1.0, takeoff_x=100.0)
     fsm.patrol._run_edge(e, ws, allow_interrupt=False)
-    ck(bool(seen) and seen[0] is None,
-       "换层途中 walk_to_x 的 interrupt=None（否则 0.06s 就被打断）", seen[:1])
+    ck(bool(seen) and seen[0] is not None and callable(seen[0]) and seen[0]() is False,
+       "换层途中 walk_to_x 挂上让行闸门（interrupt_keyword=interrupt_check，无怪时不拦）",
+       seen[:1])
     seen.clear()
     fsm.interrupt_check = lambda: True   # 假装攻击盒里有怪
     fsm.patrol._run_edge(e, ws, allow_interrupt=True)
-    # 2026-12-02 用户改口：动作一开始就锁死，巡逻途中也不许让行。
-    # 旧断言是 `seen[0] is not None`（保留让行）—— 实跑表现就是
-    # `[走位] 0.14s 让行中断` 与 CLIMB_UP / JUMP_UP 之间来回换，永远出不了底层。
-    ck(bool(seen) and seen[0] is None,
-       "巡逻途中也锁死（攻击盒有怪不再打断动作边）", seen[:1])
+    # 2026-12-13 改口：抽搐前提已消失（让行中断 → 原地重试同一条边，不 RECOVER→PLAN），
+    # 所以走位途中允许贴身怪让行，不再硬扛着撞过去。
+    ck(bool(seen) and seen[0] is not None and seen[0]() is True,
+       "巡逻途中盒内有怪会让行（拦完原地重试同一条边）", seen[:1])
 
     # ---- 暂停/失焦期间不进换层（2026-12-10 实跑：切窗口后 1 秒刷 4 次「第1/9段」）
     #      根因是 walk_to_x 被 stop_event 打断后 0.00s 返回 False，goto_platform
@@ -3392,6 +3392,11 @@ def _test_walk_gate(ck: Check) -> None:
 
         def platform_bounds(self, pid):
             return (1373.0, 1648.0)
+
+        def interrupt_check(self):
+            # `_run_edge` 2026-12-13 起会给走位挂 interrupt_check（让行贴身怪），
+            # 这个桩只验起跳线校验，永远不让行。
+            return False
 
     ov = _Ov3()
     mv = _M()

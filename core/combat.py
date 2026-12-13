@@ -582,20 +582,26 @@ class PlatformPatrolFSM:
         ok = self._run_edge(e, ws)
         if ok is None:
             # 本段**没走成也没动**（让行 / 暂停失焦打断）：与地形无关，不记边失败，
-            # 原地重试同一段。上限 edge_retry_max，超了才按真失败往下走 ——
-            # 否则「每次都差几 px 过不了线」会在这个分支里死循环。
+            # 原地重试同一段。
+            # 让行中断（2026-12-13）：盒里有怪停下清怪属正常，**不消耗地形重试次数** ——
+            # 一条长平台上连着几只怪，每次打断都扣一次 edge_retry_max 会把好边判失败。
+            # 其余（被停止 / 没坐标）仍受 edge_retry_max 约束，否则「每次都差几 px
+            # 过不了线」会在这个分支里死循环。
+            why = self._walk_fail_text()
+            if why.startswith("让行中断"):
+                self.phase = PatrolPhase.EXECUTE
+                return self.phase
             self._retry_n += 1
             if self._retry_n <= self.edge_retry_max:
                 self._hold_or_log("edge_retry",
                                   "[巡航] %s P%s→P%s 被打断（%s），重试本段 %d/%d"
                                   % (e.action, e.from_id, e.to_id,
-                                     self._walk_fail_text(), self._retry_n,
+                                     why, self._retry_n,
                                      self.edge_retry_max), 2.0)
                 self.phase = PatrolPhase.EXECUTE
                 return self.phase
             self.log("[巡航] %s P%s→P%s 连续 retry %d 次仍没到位（%s），按失败记账"
-                     % (e.action, e.from_id, e.to_id, self._retry_n,
-                        self._walk_fail_text()))
+                     % (e.action, e.from_id, e.to_id, self._retry_n, why))
             ok = False
         self._retry_n = 0
         self._last_ok = ok
@@ -628,6 +634,20 @@ class PlatformPatrolFSM:
             time.sleep(random.uniform(*self.verify_sec))
             ws2 = self.owner.snapshot() if self.owner.snapshot else None
             pid = self.owner.platform_of(ws2) if ws2 is not None else None
+        # 密集小楼梯防单帧吸错（2026-12-13）：落点既不是目标也不是起跳台时，
+        # 隔 50ms 再读一次，两帧一致才信。相邻小台阶层距贴着量化误差（1 格 16px），
+        # 单帧吸到中间某一级就立刻写死 cur，下一帧黄点回真台阶时人已经按错台的
+        # 起跳点走位，直接踩空。
+        if pid is not None and pid != e.to_id and pid != e.from_id:
+            time.sleep(0.05)
+            ws3 = self.owner.snapshot() if self.owner.snapshot else None
+            pid3 = self.owner.platform_of(ws3) if ws3 is not None else None
+            if pid3 == e.to_id:
+                pid = pid3
+            elif pid3 is not None and pid3 != pid:
+                # 两帧在相邻台阶间抖动，先按没判清退回 RECOVER，不污染 cur
+                self.phase = PatrolPhase.RECOVER
+                return self.phase
         if pid is not None:
             if pid == e.to_id:
                 self.cur = pid
@@ -1118,18 +1138,20 @@ class PlatformPatrolFSM:
 
     def _run_edge(self, e: PlatformEdge, ws: WorldState,
                   allow_interrupt: bool = True) -> Optional[bool]:
-        """执行一条动作边。动作一旦开始就锁死，不再让怪打断。
+        """执行一条动作边。走位途中遇到贴身怪会让行打掉，不再硬扛着撞过去。
 
-        用户 2026-12-01 定过「回位途中不打，优先归位」，但换层走的是同一套
-        `_run_edge`，`interrupt_check` 让它在攻击盒有怪时立刻松手。实跑日志里
-        `[走位] 目标-59 | 0.14s 让行中断`、`目标+1296 | 0.06s 让行中断` 连续出现，
-        路径就在 CLIMB_UP / JUMP_UP 之间来回换，永远出不了底层（2026-12-02）。
+        历史（2026-12-01/02）：那时 `interrupt_check` 会让走位在攻击盒有怪时立刻
+        松手，而被打断后走的是 `RECOVER → PLAN` **重新规划**，路径就在 CLIMB_UP /
+        JUMP_UP 之间来回换，永远出不了底层。用户当时定「跨层抽搐比漏一只怪亏得多」，
+        于是下跳/跳台/上跳一律不给 interrupt（爬绳分支本来就没传）。
 
-        用户 2026-12-02 定：**跨层抽搐比漏一只怪亏得多**，所以下跳/跳台/上跳
-        也一律不给 interrupt（爬绳分支本来就没传，一直锁着）。
+        2026-12-13 恢复 `interrupt_check`：抽搐的前提已经不成立了 —— `_edge_walk_fail`
+        把 `让行中断` 归成「没走成但不记边失败」返回 None，`_execute` **原地重试同一条
+        边**、不重新规划；远怪又已被 `_TRANSIT_PHASES` 拦住。所以现在打断只会变成
+        「停手清掉贴身怪 → 继续走同一条边」，不会换边抽搐。
+        只有攻击盒/回身盒内的怪能让行（`can_reach` 同源）；`climb_ladder` 仍然不传
+        interrupt（爬绳对距离极敏感，锁着最稳）。
         `allow_interrupt` 参数只为兼容 `goto_platform` 的调用签名，内部不再使用。
-        打怪仍是全局最高优先 —— patrol 每次只执行一条边，边与边之间回 OBSERVE，
-        `_t_patrol` 的 `can_reach()` 会先接手。
         """
         m = self.owner.motion
         getx = self.owner.get_player_x
@@ -1145,7 +1167,9 @@ class PlatformPatrolFSM:
             # 原来 `return False` 会把好好的路标脏（注释里已写明这个后果）。
             return None
         bounds = self.owner.platform_bounds(e.from_id)
-        inter = None
+        # 允许走位途中遇到贴身怪（攻击盒/回身盒内）让行打怪；
+        # 远怪已被 _TRANSIT_PHASES 拦住，不会把换层拉跑（2026-12-13）。
+        inter = self.owner.interrupt_check
         _ = allow_interrupt
 
         if e.action == "DOWN_JUMP":
