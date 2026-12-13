@@ -1193,12 +1193,16 @@ class PlatformPatrolFSM:
                              % ("梯" if getattr(rope, "is_ladder", False) else "绳",
                                 float(rope.x), float(rope.y1),
                                 float(self.owner.platform_node(e.from_id).y)))
-                    return m.climb_ladder(rope.x, e.target_y, getx, gety,
-                                          platform_bounds=bounds,
-                                          stop_event=self.owner.stop_event,
-                                          direction="down",
-                                          on_rope=bool(getattr(ws, "climbing", False)),
-                                          bias=float(getattr(ws, "bias", 0.0) or 0.0))
+                    ok = m.climb_ladder(rope.x, e.target_y, getx, gety,
+                                        platform_bounds=bounds,
+                                        interrupt=inter,
+                                        stop_event=self.owner.stop_event,
+                                        direction="down",
+                                        on_rope=bool(getattr(ws, "climbing", False)),
+                                        bias=float(getattr(ws, "bias", 0.0) or 0.0))
+                    if not ok and self._edge_walk_fail(m) is None:
+                        return None
+                    return ok
             if tx is None:
                 return False
             if not m.walk_to_x(tx, getx, tolerance=18, platform_bounds=bounds,
@@ -1308,13 +1312,17 @@ class PlatformPatrolFSM:
         if e.action in ("CLIMB_UP", "CLIMB_DOWN"):
             if e.trigger_x is None:
                 return False
-            return m.climb_ladder(e.trigger_x, e.target_y, getx, gety,
-                                  platform_bounds=bounds,
-                                  stop_event=self.owner.stop_event,
-                                  direction=("down" if e.action == "CLIMB_DOWN" else "up"),
-                                  on_rope=bool(getattr(ws, "climbing", False)),
-                                  bias=float(getattr(ws, "bias", 0.0) or 0.0),
-                                  hang=float(getattr(e, "ladder_hang", 0.0) or 0.0))
+            ok = m.climb_ladder(e.trigger_x, e.target_y, getx, gety,
+                                platform_bounds=bounds,
+                                interrupt=inter,
+                                stop_event=self.owner.stop_event,
+                                direction=("down" if e.action == "CLIMB_DOWN" else "up"),
+                                on_rope=bool(getattr(ws, "climbing", False)),
+                                bias=float(getattr(ws, "bias", 0.0) or 0.0),
+                                hang=float(getattr(e, "ladder_hang", 0.0) or 0.0))
+            if not ok and self._edge_walk_fail(m) is None:
+                return None
+            return ok
 
         self.log("[巡航] 未知动作边 %s" % e.action)
         return False
@@ -1985,7 +1993,8 @@ class CombatFSM:
             return
         # 换层阶段不许被同层远怪拉走（2026-12-13）：此时人在过边/重试/恢复，
         # 半路切 APPROACHING 会把换层搁置。贴身怪仍由上面的 `can_reach` 接手。
-        if (self.patrol.phase not in _TRANSIT_PHASES
+        if ((self.patrol.phase not in _TRANSIT_PHASES
+             or self._abort_transit_for_mob(ws))
                 and self._should_approach(ws)):
             self.counters["approaches"] += 1
             self.enter(BotState.APPROACHING)
@@ -2922,10 +2931,10 @@ class CombatFSM:
         self._log_no_reach(ws, t)
         # 换层阶段不切追怪（2026-12-13）：清完绳底贴身怪 / 怪被击退出盒时，
         # 原来会顺手进 APPROACHING 把人拉走，换层同样被搁置。
-        self.enter(BotState.APPROACHING
-                   if (self.patrol.phase not in _TRANSIT_PHASES
-                       and self._should_approach(ws))
-                   else BotState.PATROLLING)
+        can_appr = ((self.patrol.phase not in _TRANSIT_PHASES
+                     or self._abort_transit_for_mob(ws))
+                    and self._should_approach(ws))
+        self.enter(BotState.APPROACHING if can_appr else BotState.PATROLLING)
 
     def _walk_diag(self, why: str) -> str:
         """`[走位]` 行尾归因（**只读**，2026-12-13）：距当前目标怪多远 + 同一目标第几次被打断。
@@ -3447,6 +3456,43 @@ class CombatFSM:
                     + (float(center[0]) - float(ws.player_xy[0])))
         except (TypeError, IndexError, ValueError):
             return None
+
+    def _abort_transit_for_mob(self, ws: WorldState) -> bool:
+        """全图模式下：换层途中一旦双脚踩在平地上且本层有可追怪，直接作废旧路径、先清本层。
+
+        为什么只限 `full`（2026-12-13 用户定）：勾选平台 / 定点模式的路线是用户
+        指定的，半路把路径作废等于不听指令；全图模式的路线是 A* 现算的，落脚层
+        有怪就该就地清完再走，否则「跳到下层却把上层残怪全留着」。
+
+        `grounded=False`（腾空跳）与 `climbing=True`（挂绳）时一律不动 —— 换层
+        动作做到一半被中止，落点不可控。`_hold_log` 限流 2s，防每次 tick 刷屏。
+        """
+        if self.mode != "full":
+            return False
+        if self.patrol.phase not in _TRANSIT_PHASES:
+            return False
+        if not getattr(ws, "grounded", True) or getattr(ws, "climbing", False):
+            return False
+        if not self._should_approach(ws):
+            return False
+        pid = self.platform_of(ws)
+        if pid is None:
+            return False
+        p = self.patrol
+        p.edges = []
+        p.ei = 0
+        p._last_edge = None
+        p._retry_n = 0
+        p.cur = pid
+        if pid in p.stops:
+            p.idx = p.stops.index(pid)
+            p.phase = PatrolPhase.ARRIVED
+        else:
+            p.phase = PatrolPhase.OBSERVE
+        self._hold_log("full_abort_transit",
+                       "[巡航] 全图模式：落脚层 P%d 有怪，中止换层先清本层" % pid,
+                       every=2.0)
+        return True
 
     def _should_approach(self, ws: WorldState) -> bool:
         t = ws.fresh_target()

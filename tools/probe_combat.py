@@ -3260,6 +3260,65 @@ def _test_approach_inset(ck: Check) -> None:
     ck("diag" not in calls,
        "向下抓绳不横扫（绳从台面穿下去，斜跳只会横向漂出去抓空）")
 
+    # 7) 换层路途抓绳也让行（2026-12-13 用户方案）：CLIMB 也接 interrupt，
+    #    并且让行/停止打断不记边失败 —— 否则一条好边被路过的怪挂两次就罚边。
+    fsm3, _b3, _d3, _p3 = _mk_fsm()
+    seen_cl = {}
+
+    def _cl_false(*a, **kw):
+        seen_cl.update(kw)
+        return False
+
+    fsm3.motion.climb_ladder = _cl_false
+    ws3 = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                     world_pos=(100.0, 400.0), player_found=True)
+    e3 = PlatformEdge(from_id=1, to_id=2, action="CLIMB_UP", cost=1.0,
+                      trigger_x=120.0, target_y=300.0)
+    fsm3.motion.last_walk_fail = "让行中断（距怪 40）"
+    r3 = fsm3.patrol._run_edge(e3, ws3)
+    ck(r3 is None and seen_cl.get("interrupt") is fsm3.interrupt_check,
+       "CLIMB_UP 让行中断 → None（重试本段）且 interrupt 已透传给 climb_ladder",
+       seen_cl)
+    fsm3.patrol._retry_n = 0
+    fsm3.motion.last_walk_fail = "超时3.5s"
+    ck(fsm3.patrol._run_edge(e3, ws3) is False,
+       "CLIMB_UP 真走不到（超时）→ False（照常计边失败）")
+
+    # 8) 全图模式落地层有怪 → 中止换层先清本层；腾空/挂绳/非 full 一律不动。
+    fsm4, _b4, _d4, _p4 = _mk_fsm()
+    fsm4.mode = "full"
+    fsm4._should_approach = lambda ws: True
+    fsm4.platform_of = lambda ws: 1
+    p4 = fsm4.patrol
+    p4.stops = [1, 2]
+    p4.cur = 5
+    p4.idx = 1
+    p4.phase = PatrolPhase.EXECUTE
+    w4 = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                    world_pos=(100.0, 400.0), player_found=True,
+                    grounded=True, climbing=False)
+    n4 = fsm4.counters["approaches"]
+    fsm4._t_patrol(w4)
+    ck(fsm4.counters["approaches"] == n4 + 1
+       and p4.edges == [] and p4.ei == 0 and p4._retry_n == 0
+       and p4.cur == 1 and p4.idx == 0 and p4.phase is PatrolPhase.ARRIVED,
+       "全图模式换层途中落地层有怪 → 作废路径、切 ARRIVED 先清本层",
+       [p4.phase.value, p4.idx])
+    p4.stops = [1, 2]
+    p4.cur = 5
+    p4.idx = 1
+    p4.phase = PatrolPhase.EXECUTE
+    n5 = fsm4.counters["approaches"]
+    fsm4._t_patrol(WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                              world_pos=(100.0, 400.0), player_found=True,
+                              grounded=False))
+    ck(fsm4.counters["approaches"] == n5 and p4.phase is PatrolPhase.EXECUTE,
+       "腾空途中（grounded=False）不中止换层（落点不可控）", [p4.phase.value])
+    fsm4.mode = "platform"
+    fsm4._t_patrol(w4)
+    ck(fsm4.counters["approaches"] == n5 and p4.phase is PatrolPhase.EXECUTE,
+       "非全图模式（platform）不中止换层（路线是用户指定的）", [p4.phase.value])
+
 
 def _test_walk_gate(ck: Check) -> None:
     """走位失败的两种出口 + 起跳线不再被安全边距夹死（2026-12-13）。

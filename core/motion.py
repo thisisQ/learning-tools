@@ -688,7 +688,8 @@ class MotionController:
         return ok
 
     # ---------------------------------------------------------------- §4.4 爬绳
-    def _align_ladder(self, ladder_x, get_player_x, platform_bounds, stop_event) -> bool:
+    def _align_ladder(self, ladder_x, get_player_x, platform_bounds, stop_event,
+                      interrupt=None) -> bool:
         """水平对齐到绳/梯的 X：远距离全速贴近，最后一段才点按微调。
 
         文档只给了 tolerance=3，没说绳离得远要不要等更久。原来整段都用
@@ -712,7 +713,8 @@ class MotionController:
             if not self.walk_to_x(ladder_x, get_player_x,
                                   tolerance=_COARSE_ALIGN,
                                   timeout_sec=_far_to, stop_event=stop_event,
-                                  platform_bounds=platform_bounds):
+                                  platform_bounds=platform_bounds,
+                                  interrupt=interrupt):
                 return False
         # 精确段：距离 ≤12px 才点按。占空比 = duty×align_scale，
         # 速度也按这个折算（70×0.4×0.4≈11px/s），12px 约 1.7 秒，给 2 秒。
@@ -860,7 +862,8 @@ class MotionController:
         return max(lo, min(hi, max(0.0, float(hang)) * k + pad))
 
     def _diag_grab(self, ladder_x: float, x0: float, get_x, get_y,
-                   platform_bounds, stop_event, lead: Optional[float] = None) -> bool:
+                   platform_bounds, stop_event, lead: Optional[float] = None,
+                   interrupt=None) -> bool:
         """斜跳抓绳（**文档外补丁**，`diag_grab` 开关控制，默认开）。
 
         05 §4.4 写的是「对齐到梯子 x0 → 起跳抓绳」。但 2026-12-02/03 实测：
@@ -907,7 +910,8 @@ class MotionController:
                               early_takeoff_x=takeoff,
                               preserve_direction_on_arrival=True,
                               timeout_sec=to, stop_event=stop_event,
-                              platform_bounds=platform_bounds):
+                              platform_bounds=platform_bounds,
+                              interrupt=interrupt):
             self.log("[动作] 斜跳助跑没到线（%.0f）" % takeoff)
             return False
         # 方向键必须朝梯子：退回来时手上按的是反方向（见 docstring）。
@@ -1089,7 +1093,8 @@ class MotionController:
                      direction: str = "up",
                      on_rope: bool = False,
                      bias: float = 0.0,
-                     hang: Optional[float] = None) -> bool:
+                     hang: Optional[float] = None,
+                     interrupt=None) -> bool:
         """对齐 → 抓绳 → 沿绳爬 → 到端翻越。返回是否真的到了目标台面。
 
         direction:
@@ -1123,6 +1128,9 @@ class MotionController:
         key = "down" if down else "up"
         timeout = float(c["climb_timeout"] if timeout_sec is None else timeout_sec)
         self.stats["climb"] += 1
+        # 本次抓绳里「走位被打断」的原因要能被 _run_edge 读到（让行/停止 → 不计边失败）。
+        # 不清空会把上一段的旧原因带进来（走位本身只在失败时写）。
+        self.last_walk_fail = ""
         # 一次性折算成「黄点」口径。见 docstring 的 bias 段：target_y 是脚底、
         # get_player_y 是黄点，直接比就差一个 bias（本图 51）。
         ty = None if target_y is None else float(target_y) - float(bias)
@@ -1167,17 +1175,24 @@ class MotionController:
                 self.log("[动作] 向上抓绳先横扫 @x=%.0f（绳 %.0f，提前量 %.0f）"
                          % (float(x1), float(ladder_x), float(lead)))
                 if self._diag_grab(ladder_x, x1, get_player_x, get_player_y,
-                                   platform_bounds, stop_event, lead=lead):
+                                   platform_bounds, stop_event, lead=lead,
+                                   interrupt=interrupt):
                     grabbed = True
                 else:
                     # _diag_grab 失败时 up 还按着（_await_grab 只在抓住时 release_dir），
                     # 不带出来 —— 否则下面的对齐走位全在「up 一直按着」下做。
                     self._up("up")
+                    # 助跑途中被让行（盒内有贴身怪）/ 被暂停打断：不是抓绳失败，
+                    # 直接退出去让 _run_edge 走「原地重试同一条边」，不累边失败次数。
+                    why = str(getattr(self, "last_walk_fail", "") or "")
+                    if why.startswith("让行中断") or why.startswith("被停止"):
+                        return False
 
         # 2) 垂直对齐 + 原地跳：向下的主路，向上是横扫没中后的兜底。
         while not grabbed and tries < total:
             tries += 1
-            if not self._align_ladder(ladder_x, get_player_x, platform_bounds, stop_event):
+            if not self._align_ladder(ladder_x, get_player_x, platform_bounds,
+                                      stop_event, interrupt=interrupt):
                 # 对齐走位超时 / 对不准：原地跳没戏，直接跳出。
                 # （横扫在步骤 1 已经先试过一遍，这里没有第二次兜底了。）
                 break
