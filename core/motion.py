@@ -728,12 +728,21 @@ class MotionController:
         # 2026-12-02 实测：不复核时从左边过来真值过冲到 690~698（偏 15~23px），
         # 起跳碰不到绳，抓绳成败纯看运气。
         for attempt in range(2):
-            self.walk_to_x(ladder_x, get_player_x,
-                           tolerance=_tol,
-                           timeout_sec=_fine_to, stop_event=stop_event,
-                           platform_bounds=platform_bounds,
-                           speed_scale=float(c["align_scale"]),
-                           interrupt=interrupt)
+            ok = self.walk_to_x(ladder_x, get_player_x,
+                                tolerance=_tol,
+                                timeout_sec=_fine_to, stop_event=stop_event,
+                                platform_bounds=platform_bounds,
+                                speed_scale=float(c["align_scale"]),
+                                interrupt=interrupt)
+            if not ok:
+                # 最后 12px 微调被让行（盒内有怪）/ 被暂停打断：这不是「还没对齐」，
+                # 是这一趟根本不该继续往下走。直接退出去，让 climb_ladder → _run_edge
+                # 按 None 原地重试同一条边（不罚边）。原来这里吞掉返回值，照样
+                # _settle_x 白等 0.3s、再 return True，climb_ladder 就带着被打断的
+                # 位置硬按 up 起跳 —— 必空，而且看上去像「抓绳失败」。
+                why = str(getattr(self, "last_walk_fail", "") or "")
+                if why.startswith("让行中断") or why.startswith("被停止"):
+                    return False
             x = self._settle_x(get_player_x)
             if x is None:
                 return True               # 读不到坐标，交给上层按原有节奏走
@@ -892,24 +901,35 @@ class MotionController:
         side = 1.0 if float(ladder_x) >= float(x0) else -1.0
         takeoff = float(ladder_x) - side * lead
         lo = hi = None
-        # 起跳线不能落到平台外（safe_margin 内），否则会冲下平台
+        # 起跳线不能落到平台外（safe_margin 内），否则会冲下平台。
+        # 极窄台（宽 < 2*margin）lo > hi 时取中点 —— 与 walk_to_x 内部同口径，
+        # 不能「夹不进去就干脆不夹」，那条路会让起跳线落到平台外。
         if platform_bounds:
             margin = float(self.c_walk.get("safe_margin", 25.0))
             lo = float(platform_bounds[0]) + margin
             hi = float(platform_bounds[1]) - margin
-            if lo <= hi:
-                takeoff = min(max(takeoff, lo), hi)
+            if lo > hi:
+                lo = hi = 0.5 * (float(platform_bounds[0]) + float(platform_bounds[1]))
+            takeoff = min(max(takeoff, lo), hi)
 
-        # 人已经在起跳线前（离梯子太近）或在梯子另一侧 → 这一趟是「往回退」。
-        # 原来这种情况被 climb_ladder 的 far_enough 挡掉、直接退回原地直跳，
-        # 于是「差 5px 没进判定区 → 原地跳 8 次全空」死循环。现在照样退回去扫。
-        _back = (float(x0) - takeoff) * side > 0.0
         up_lead = float(c.get("diag_grab_lead", 0.06))
         walk_v = max(60.0, float(self.walk_speed))
+        # 正向门线**先无条件算出来**：`_back` 必须和 `walk_to_x` 用同一条门线判，
+        # 否则 x0 落在 (early_x, takeoff] 那 4.2px 区间时两边判据打架 ——
+        # `_back` 说「正向」，而 walk_to_x 按 early_x 在背后算出 side=-1，
+        # crossed 恒为假，人在 955 附近左右震荡直到退回 early_x，起跳时速度≈0。
+        early_fwd = takeoff - side * min(lead * 0.5, walk_v * up_lead)
+        if lo is not None:
+            early_fwd = min(max(early_fwd, lo), hi)
+
+        # 人已经越过起跳门线（离梯子太近）→ 这一趟是「往回退」。
+        # 原来这种情况被 climb_ladder 的 far_enough 挡掉、直接退回原地直跳，
+        # 于是「差 5px 没进判定区 → 原地跳 8 次全空」死循环。现在照样退回去扫。
+        _back = (float(x0) - early_fwd) * side > 0.0
         if _back:
             # 先退后跳：多退一段作为加速助跑区，切回正方向后加速再跳
             retreat = takeoff - side * 18.0
-            if lo is not None and hi is not None and lo <= hi:
+            if lo is not None:
                 retreat = min(max(retreat, lo), hi)
             self.log("[动作] 离梯太近（x=%.0f 起跳线=%.0f），先退至%.0f再加速横扫"
                      % (float(x0), takeoff, retreat))
@@ -918,7 +938,7 @@ class MotionController:
         else:
             # 正向冲线：提前 up_lead 对应的距离触发到达，避免等 up 时二次过冲
             walk_target = takeoff
-            early_x = takeoff - side * min(lead * 0.5, walk_v * up_lead)
+            early_x = early_fwd
 
         # 起跳线在背后（人已经冲过线）时 walk_to_x 会立刻返回，正好等于原地斜跳
         to = max(1.5, abs(walk_target - float(x0)) / walk_v * 2.0 + 0.6)

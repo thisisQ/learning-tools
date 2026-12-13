@@ -913,6 +913,13 @@ class VisionEngine:
                 platform_id=(wpos.platform_id if wpos is not None else None),
                 player_found=res.player_found,
                 climbing=(wpos is not None and getattr(wpos, "snap", "") == "ladder"),
+                # 腾空/挂绳标志（2026-12-13 晚，`grounded` 原来从未赋值、恒为 True）。
+                # `_abort_transit_for_mob` 靠它防「跳到一半中止换层」。只按吸附结果
+                # 判：`snap` 的取值只有 platform / ladder / none（SnapResult.mode），
+                # `none` = 没吸到平台面（刚起跳、空中、丢吸附）→ 不算着地。
+                # 注意：这条只影响「中止换层的时机」，**不是换层死循环的解** ——
+                # 出发层站在地上时 grounded 仍为 True，中止照样触发。
+                grounded=(wpos is not None and getattr(wpos, "snap", "") == "platform"),
                 bias=(float(getattr(wpos, "bias_world", 0.0) or 0.0)
                       if wpos is not None else 0.0),
                 facing=1 if res.facing_direction == "right" else -1,
