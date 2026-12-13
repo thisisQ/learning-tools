@@ -88,7 +88,7 @@ class MotionController:
         # 叠加串口拟人延时后游戏可能还没认成「按着」就收到 jump（2026-12-10 用户指出）。
         # 用户拍板 0.5s。斜跳单独用 diag_grab_lead —— 那条路人在冲线，等 0.5s 会跑过线。
         self.c_climb = {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.5,
-                        "diag_grab_lead": 0.12,
+                        "diag_grab_lead": 0.06,
                         "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                         "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
                         # 半路停滞（擦边吸附：贴住梯身但不爬）→ 松键重按救一次
@@ -732,7 +732,8 @@ class MotionController:
                            tolerance=_tol,
                            timeout_sec=_fine_to, stop_event=stop_event,
                            platform_bounds=platform_bounds,
-                           speed_scale=float(c["align_scale"]))
+                           speed_scale=float(c["align_scale"]),
+                           interrupt=interrupt)
             x = self._settle_x(get_player_x)
             if x is None:
                 return True               # 读不到坐标，交给上层按原有节奏走
@@ -887,9 +888,10 @@ class MotionController:
         原地跳一发入魂，而斜跳的起跳线会跟着 trigger_x 一起挪，反而扫空。
         """
         c = self.c_climb
-        lead = float(lead if lead is not None else c.get("diag_lead", 30.0))
+        lead = float(lead if lead is not None else c.get("diag_lead", 45.0))
         side = 1.0 if float(ladder_x) >= float(x0) else -1.0
         takeoff = float(ladder_x) - side * lead
+        lo = hi = None
         # 起跳线不能落到平台外（safe_margin 内），否则会冲下平台
         if platform_bounds:
             margin = float(self.c_walk.get("safe_margin", 25.0))
@@ -897,26 +899,43 @@ class MotionController:
             hi = float(platform_bounds[1]) - margin
             if lo <= hi:
                 takeoff = min(max(takeoff, lo), hi)
+
         # 人已经在起跳线前（离梯子太近）或在梯子另一侧 → 这一趟是「往回退」。
         # 原来这种情况被 climb_ladder 的 far_enough 挡掉、直接退回原地直跳，
         # 于是「差 5px 没进判定区 → 原地跳 8 次全空」死循环。现在照样退回去扫。
         _back = (float(x0) - takeoff) * side > 0.0
+        up_lead = float(c.get("diag_grab_lead", 0.06))
+        walk_v = max(60.0, float(self.walk_speed))
         if _back:
-            self.log("[动作] 离梯太近（x=%.0f 起跳线=%.0f），先退回起跳线再横扫"
-                     % (float(x0), takeoff))
+            # 先退后跳：多退一段作为加速助跑区，切回正方向后加速再跳
+            retreat = takeoff - side * 18.0
+            if lo is not None and hi is not None and lo <= hi:
+                retreat = min(max(retreat, lo), hi)
+            self.log("[动作] 离梯太近（x=%.0f 起跳线=%.0f），先退至%.0f再加速横扫"
+                     % (float(x0), takeoff, retreat))
+            walk_target = retreat
+            early_x = retreat
+        else:
+            # 正向冲线：提前 up_lead 对应的距离触发到达，避免等 up 时二次过冲
+            walk_target = takeoff
+            early_x = takeoff - side * min(lead * 0.5, walk_v * up_lead)
+
         # 起跳线在背后（人已经冲过线）时 walk_to_x 会立刻返回，正好等于原地斜跳
-        to = max(1.5, abs(takeoff - float(x0)) / max(1.0, self.walk_speed) * 2.0 + 0.6)
-        if not self.walk_to_x(takeoff, get_x, tolerance=3,
-                              early_takeoff_x=takeoff,
+        to = max(1.5, abs(walk_target - float(x0)) / walk_v * 2.0 + 0.6)
+        if not self.walk_to_x(walk_target, get_x, tolerance=3,
+                              early_takeoff_x=early_x,
                               preserve_direction_on_arrival=True,
                               timeout_sec=to, stop_event=stop_event,
                               platform_bounds=platform_bounds,
                               interrupt=interrupt):
-            self.log("[动作] 斜跳助跑没到线（%.0f）" % takeoff)
+            self.log("[动作] 斜跳助跑没到线（%.0f）" % walk_target)
             return False
+
         # 方向键必须朝梯子：退回来时手上按的是反方向（见 docstring）。
         # 同一方向时 _set_dir 是空操作，不额外刷串口。
         self._set_dir("right" if side > 0 else "left", intent=int(side))
+        if _back:
+            time.sleep(float(c.get("diag_back_accel", 0.18)))
         y0 = self._safe_y(get_y)
         self.log("[动作] 斜跳 起跳x=%.0f 绳=%.0f 提前量=%.0f 来向=%s%s"
                  % (takeoff, float(ladder_x), lead, "右" if side > 0 else "左",
@@ -926,11 +945,12 @@ class MotionController:
         except Exception as e:
             self.log("[动作] 按 up 失败: %s" % e)
             return False
-        # 这里**不能**用 grab_lead(0.5s)：人是带着方向键冲过起跳线起跳的，
-        # 站线上一等就是 70px/s × 0.5s ≈ 35px，早就跑过线了。
-        time.sleep(float(c.get("diag_grab_lead", 0.12)))
+        time.sleep(up_lead)
         self._tap_key(self.jump_key, float(c.get("jump_tap", 0.05)))
-        time.sleep(float(c.get("diag_release_sec", 0.22)))
+        # 按 lead 动态算松左右键时机，扫过绳轴即松
+        rel_sec = float(c.get("diag_release_sec", 0.30))
+        rel_sec = max(0.16, min(0.42, lead / walk_v + 0.04, rel_sec + 0.12))
+        time.sleep(rel_sec)
         self.release_dir()            # 只松左右，up 保留
         return self._await_grab(get_y, y0, stop_event)
 

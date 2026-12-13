@@ -2286,10 +2286,16 @@ def _test_walk_speed(ck: Check) -> None:
     m2.climb_ladder(1000.0, 0.0, get_player_x=lambda: 700.0,
                     get_player_y=lambda: 400.0)
     _lead = float(m2.c_climb["diag_lead"])
+    # 正向冲线会提前 up_lead 对应的距离触发到达（等 up 那段时间正好补上这点距离），
+    # 所以走位目标是起跳线 955，而 early_takeoff_x 比它再往回 4.2px。
+    _early = 1000.0 - _lead - min(_lead * 0.5,
+                                  float(m2.walk_speed)
+                                  * float(m2.c_climb["diag_grab_lead"]))
     # get_player_y 恒定 400 → 横扫也判不出「抓住」，所以整条链一定走完横扫再回垂直
-    ck(len(recs) >= 2 and abs(recs[0][3] - (1000.0 - _lead)) < 1e-6
-       and recs[0][4] is True,
-       "向上第一段就是横扫：起跳线设在绳前 %.0fpx，过线不松方向键" % _lead,
+    ck(len(recs) >= 2 and abs(float(recs[0][0]) - (1000.0 - _lead)) < 1e-6
+       and abs(float(recs[0][3]) - _early) < 1e-6 and recs[0][4] is True,
+       "向上第一段就是横扫：起跳线设在绳前 %.0fpx，提前 %.1fpx 触发、过线不松方向键"
+       % (_lead, 1000.0 - _lead - _early),
        recs[:1])
     ck(len(recs) >= 2 and recs[0][2] in (None, 1.0),
        "横扫全程全速（不点按）", recs[:1])

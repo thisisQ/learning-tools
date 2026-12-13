@@ -775,8 +775,10 @@ DEFAULTS: dict = {
         #   用户拍板 0.5s（30 帧），代价是每条 CLIMB 多 0.5s。
         #   **只用于原地垂直抓**：斜跳时人正带着方向键冲线，等 0.5s 会自己跑过
         #   起跳线，所以那条路单独用 diag_grab_lead（见下）。
+        #   2026-12-13 晚 0.12 → 0.06：正向助跑改成「提前 up_lead 对应的距离触发到达」，
+        #   等 up 那 0.06s 正好把这点距离补上，起跳点才踩在 takeoff 上。
         "climb": {"align_tol": 8, "align_scale": 0.4, "grab_lead": 0.5,
-                  "diag_grab_lead": 0.12,
+                  "diag_grab_lead": 0.06,
                   "jump_tap": 0.05, "confirm_sec": 1.1, "grab_min_drop": 8.0,
                   # grab_retry=0：原地重试位置/朝向/时机全一样，实测等于跳两遍同一个坑
                   "grab_retry": 0, "check_sec": 0.1, "climb_timeout": 8.0,
