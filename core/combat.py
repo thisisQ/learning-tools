@@ -110,6 +110,29 @@ APPROACH_PLATFORM_MARGIN = 0.0
 # 12fps（80ms 一帧），按这一帧率问已经不落后；40Hz 去问纯属浪费。
 _APPROACH_POLL_SEC = 0.08
 
+# 逼近走位让行闸门的内缩量（2026-12-13，用户拍的方案）：
+#
+# 原来 `_t_approach` 直接挂 `interrupt_check`（= `can_hit` = `in_box_now()`），
+# 怪一旦擦到攻击盒外沿就立刻松手进 ATTACKING，人实际停在距怪 ≈94px 处，
+# `approach_stop=60` 从来没机会生效。实机指纹（17:26 段 60s 统计）：
+# `起手16 / 出盒16` = 100%，`[打击] 出框 溢出 x=0~8`、`[走位] 距怪 p50=94px`、
+# 让行中断 125/126 = 99.2% 累计 74.2s。怪往外挪 1~8px 就出框，退出重进循环。
+#
+# 内缩 18px 让打断点落到 ≈76px（仍在盒内、留 19px 余量），怪晃两下也不会立刻出框。
+# **只缩 X，不缩 Y**：纵向容差本来就小，缩 Y 会让"贴着怪脸走过去"变成常态。
+_APPROACH_INSET = 18.0
+
+# 扫屏途中「因远目标打断」的冷却（2026-12-13）。
+#
+# `_walk_interrupt` 第 2 级闸门（同层有可追目标就回头）**不设距离上限** —— 这是
+# 用户 2026-12-03 明确要的（远的同平台怪也要追，原来 420px 上限全挡掉了）。
+# 但实机 17:40 段出现「扫屏刚起步 20px 就被掐断、3 秒内掉头两次」
+# （`[扫] 打断扫屏：同层有可追目标（近391px/316px）`，同时 `[走位] 目标+45 实到+65
+# 差-20 | 0.26s 让行中断`）。加距离门槛会把你 12-03 的设定顶掉，所以改成**时间冷却**：
+# 同一次扫屏里因远目标打断后 2s 内不再打断，让这一小步 `sweep_step`（150px ≈ 2s）
+# 走完再交还状态机。**盒内让行（第 1 级）不过这道冷却**，身边有怪照样立刻停。
+_SWEEP_INT_CD = 2.0
+
 
 class _StopAny:
     """把多个停止源合成一个 `is_set()` 对象。
@@ -273,7 +296,7 @@ class WorldState:
         """能打（含「转身就能打」）。状态机的「进入攻击」入口统一用这个。"""
         return self.in_box_now()
 
-    def in_box_now(self, t=None) -> bool:
+    def in_box_now(self, t=None, inset: float = 0.0) -> bool:
         """**当拍**用锚点算它落不落在前盒 / 回身盒里。
 
         为什么不能用 `target.is_in_attack_range` / `needs_turn` 那两个 bool：
@@ -295,6 +318,12 @@ class WorldState:
         会拦到「只传 player_xy、没显式传 player_found」的离线老用例。
         `attack_rect` / `rear_rect` 都没给时（离线自测的老用例）退回 bool 字段，
         语义不变。`t` 不传就取 `fresh_target()`。
+
+        `inset`（2026-12-13）：把盒子**只在 X 方向**往里收，用于逼近走位的让行
+        闸门（见 `_approach_interrupt`）。**Y 方向一概不收** —— 收 Y 等于把盒子
+        上下各削 `inset`，很多技能本来就只有 40~60px 的纵向容差，怪一跳一漂就
+        判成"盒里没怪"，人会贴着怪脸一路走过去。窄盒（回身盒）还要防收成空盒：
+        单侧最多吃到自身宽度的 35%，两侧合起来 70%，永远留 30% 的可用宽度。
         """
         if self.player_xy is None:
             return False
@@ -308,7 +337,9 @@ class WorldState:
                         or getattr(t, "needs_turn", False))
         ax, ay = anchor_of(t)
         for r in rects:
-            if r[0] <= ax <= r[2] and r[1] <= ay <= r[3]:
+            _ex = min(float(inset), max(0.0, (float(r[2]) - float(r[0])) * 0.35))
+            if (r[0] + _ex <= ax <= r[2] - _ex
+                    and r[1] <= ay <= r[3]):
                 return True
         return False
 
@@ -393,6 +424,8 @@ class PlatformPatrolFSM:
         # 扫屏走位中断闸门的两个时间戳：下一次允许重算「同层可追」的时刻 / 上次打日志
         self._appr_next = 0.0
         self._appr_log = 0.0
+        # 「因远目标打断扫屏」的上次时间（`_SWEEP_INT_CD` 冷却，2026-12-13）
+        self._sweep_int_ts = 0.0
         self._last_edge: Optional[PlatformEdge] = None
         self._last_ok = False
         # 本段重试计数（2026-12-13）：走位被让行/暂停打断时不记边失败，回 EXECUTE
@@ -616,6 +649,7 @@ class PlatformPatrolFSM:
         self._sweep_leg = 0          # 每条新到的台子重新定扫屏方向
         self._sweep_x = None
         self._sweep_dir = None
+        self._sweep_int_ts = 0.0     # 新扫屏，打断冷却清零
         self.phase = PatrolPhase.POSITIONING
         return self.phase
 
@@ -657,6 +691,10 @@ class PlatformPatrolFSM:
         为什么不会来回抖：闸门返回 True 只让 `walk_to_x` 提前松手，下一拍 `_t_patrol`
         会先判 `can_reach` / `_should_approach` 再决定，判据与这里完全同源；
         目标真消失了就继续扫屏，最多损失一拍（80ms）。
+
+        第 2 级另有一道**时间冷却**（`_SWEEP_INT_CD`，2026-12-13）：同一次扫屏里因
+        远目标打断后 2s 内不再打断，防「刚起步 20px 就被 391px 外的怪掐断、3 秒掉头
+        两次」。冷却只作用于第 2 级，盒内让行（第 1 级）永远立刻生效。
         """
         try:
             if self.owner.interrupt_check():
@@ -675,14 +713,19 @@ class PlatformPatrolFSM:
             hit = bool(self.owner._should_approach(ws))
         except Exception:
             return False
-        if hit and (now - self._appr_log) >= 1.5:
+        if not hit:
+            return False
+        if (now - self._sweep_int_ts) < _SWEEP_INT_CD:
+            return False
+        self._sweep_int_ts = now
+        if (now - self._appr_log) >= 1.5:
             self._appr_log = now
             t = getattr(ws, "fresh_target", None)
             t = t() if callable(t) else None
             self.owner.log("[扫] 打断扫屏：同层有可追目标%s → 回头去追"
                            % ("" if t is None else "（近%dpx）"
                               % int(getattr(t, "distance", 0.0) or 0.0)))
-        return hit
+        return True
 
     def _positioning(self, ws: WorldState) -> PatrolPhase:
         """宽台先扫远端，再回中心驻留。
@@ -728,6 +771,7 @@ class PlatformPatrolFSM:
         # 只在「还没定方向」时算一次远端 —— 每 tick 重算会用当前 x 判左右，
         # 人一过中线方向就反过来，在中间左右横跳永远到不了远端。
         if self._sweep_leg == 0 and self._sweep_x is None:
+            self._sweep_int_ts = 0.0        # 新一段扫屏起步，打断冷却清零
             if ((x_hi - x_lo) < self.sweep_min_w
                     or (hi_e - lo_e) <= float(self.sweep_tol)):
                 # 窄台 / 射程把可扫段吃掉：不扫，直接回中心驻留
@@ -799,6 +843,7 @@ class PlatformPatrolFSM:
             return self._begin_dwell()
         if self._sweep_dir is None:
             self._sweep_dir = (1 if (node.x_max - x) >= (x - node.x_min) else -1)
+            self._sweep_int_ts = 0.0        # 新扫屏定方向，打断冷却清零
         tx = hi if self._sweep_dir > 0 else lo
         if abs(x - tx) <= self.sweep_tol:
             self._sweep_dir = -self._sweep_dir      # 到达端点 → 掉头扫另一端
@@ -1132,7 +1177,33 @@ class PlatformPatrolFSM:
                 _gap = float(_ty) - float(_dn.y)      # y 越大越往下
                 if _gap > 0:
                     _dmin = min(40.0, max(8.0, _gap * 0.7))
-            return m.down_jump(gety, drop_min=_dmin)
+            if m.down_jump(gety, drop_min=_dmin):
+                return True
+            # 第一次没下去就**别再原地踩同一个点**（2026-12-13 实机）：
+            # `x=1402` 连着两次 `下跳 y=1590→1591（1px，需 38）失败`，而同一个
+            # 落点区间里 `x=1524`/`x=1571` 都一次成功 —— 说明是脚下 foothold 的死角
+            # （Down 被客户端吞掉），不是落差不够。`tx` 是 `_mid(trigger_x_range)`
+            # 算出来的固定点，所以两次都会走到同一个 1402。
+            #
+            # 换到区间另一侧再试；**容差收到 8px**：原来 18px 会把 ±30 的换点吃掉
+            # （停在 tx+12 就判定到位，等于没换）。区间宽度不足 16px 就不换（换不动）。
+            _rg2 = e.trigger_x_range
+            if _rg2:
+                _lo2, _hi2 = float(_rg2[0]), float(_rg2[1])
+                _tx2 = min(_hi2, max(_lo2, float(tx) + 30.0))
+                if abs(_tx2 - float(tx)) < 16.0:
+                    _tx2 = max(_lo2, min(_hi2, float(tx) - 30.0))
+                if abs(_tx2 - float(tx)) >= 16.0:
+                    self.log("[换图] DOWN_JUMP 换点 x=%.0f → x=%.0f（区间 %.0f~%.0f）"
+                             % (float(tx), _tx2, _lo2, _hi2))
+                    if not m.walk_to_x(_tx2, getx, tolerance=8,
+                                       platform_bounds=bounds,
+                                       interrupt=inter,
+                                       timeout_sec=self._walk_timeout(_tx2),
+                                       stop_event=self.owner.stop_event):
+                        return self._edge_walk_fail(m)
+                    return m.down_jump(gety, drop_min=_dmin)
+            return False
 
         if e.action in ("JUMP_LEFT", "JUMP_RIGHT"):
             line = _mid(e.takeoff_x_range) if e.takeoff_x_range else e.takeoff_x
@@ -1163,8 +1234,13 @@ class PlatformPatrolFSM:
                         self.log("[换图] %s 起跳前没到线（x=%.0f 线=%.0f 差 %.0f），本段重来"
                                  % (e.action, float(x_now), float(line), -d))
                         return None
+            # 助跑时长按边算（2026-12-13）：`need_dist` = 起跳线到落点的水平位移。
+            # P4→P2 只有 13px，满额 0.12 的助跑必然冲过头；P5→P8 需 60.5px，得保住
+            # 满额。`landing_x` 缺省时传 None，jump_step 退回全局 run_delay。
+            _need = (abs(float(e.landing_x) - float(line))
+                     if (e.landing_x is not None and line is not None) else None)
             return m.jump_step(direction, get_player_y=gety, hold_after=False,
-                               get_player_x=getx,
+                               get_player_x=getx, need_dist=_need,
                                tag="P%d→P%d %s(起跳线%.0f 落点%.0f)"
                                    % (e.from_id, e.to_id, e.action,
                                       float(line) if line is not None else 0.0,
@@ -2832,6 +2908,34 @@ class CombatFSM:
             parts.append("同一目标第%d次" % self._walk_n)
         return ("  " + " ".join(parts)) if parts else ""
 
+    def _approach_interrupt(self) -> bool:
+        """逼近走位的让行闸门：暂停/热重排 **或**「内缩 18px 后的盒」里有怪。
+
+        为什么不直接用 `interrupt_check`：它内部的 `can_hit` 在距怪 ≈94px 就成立
+        （攻击盒外沿），于是人刚擦到边缘就被打断进 ATTACKING，`approach_stop=60`
+        形同虚设 —— 实机 60s 统计「起手16 / 出盒16 = 100%」，出框时溢出 x 只有 0~8px。
+        内缩后打断点 ≈76px，怪晃一下仍在盒内，不会立刻退出攻击态。
+
+        **只在内缩后判别人物/锚点为空的情形照旧返回 False**：`in_box_now` 自己会在
+        `player_xy is None` / 没目标时返回 False，与原来行为一致（宁可多走一步，也不会
+        因为定位丢了就停在半路）。暂停那一路必须自己判，`in_box_now` 不知道暂停。
+        """
+        try:
+            if bool(getattr(self.driver, "paused", False)) or self._halt.is_set():
+                return True
+        except Exception:
+            pass
+        try:
+            ws = self._read()
+        except Exception:
+            ws = None
+        if ws is None:
+            return False
+        try:
+            return bool(ws.in_box_now(inset=_APPROACH_INSET))
+        except Exception:
+            return False
+
     def _t_approach(self, ws: WorldState) -> None:
         t = ws.fresh_target()
         if t is None:
@@ -2877,7 +2981,9 @@ class CombatFSM:
             tolerance=self.approach_tol,
             platform_bounds=self.platform_bounds(self.platform_of(ws)),
             safe_margin=self._approach_margin(ws),
-            interrupt=self.interrupt_check,
+            # 内缩 18px 的盒才算到位（2026-12-13）：直接用 interrupt_check 会在
+            # 距怪 94px 就松手，`approach_stop=60` 从未生效。
+            interrupt=self._approach_interrupt,
             timeout_sec=self.patrol._walk_timeout(target_wx),
             stop_event=self.stop_event,
             diag=self._walk_diag)

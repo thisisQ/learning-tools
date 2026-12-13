@@ -2900,6 +2900,7 @@ def selftest() -> int:
     _test_no_floor_target(ck)
     _test_walk_gate(ck)
     _test_edge_net(ck)
+    _test_approach_inset(ck)
     return ck.report()
 
 
@@ -3138,6 +3139,87 @@ def _test_edge_net(ck: Check) -> None:
     wd_empty = CombatFSM._walk_diag.__get__(host0, type(host0))
     ck(wd_empty("让行中断") == "",
        "没有目标时返回空串（不污染日志）", wd_empty("让行中断"))
+
+
+def _test_approach_inset(ck: Check) -> None:
+    """§9 逼近内缩 / 按边助跑 / 扫屏打断冷却（2026-12-13）。"""
+    print("\n§9 逼近内缩 18px（只缩 X）/ 按边助跑 need_dist / 扫屏 2s 冷却")
+    import core.combat as CB
+    from unittest import mock
+
+    # 1) inset 只缩 X，绝不缩 Y。盒子 (0,300)-(200,500)、玩家 (100,400)。
+    #    怪锚 x=105 距玩家 5px：内缩后 X 区间变 18~182，仍在；Y 区间仍是 300~500。
+    ws = WorldState(player_xy=(100.0, 400.0), player_found=True,
+                    attack_rect=(0.0, 300.0, 200.0, 500.0),
+                    target=_tgt(center=(105, 305)))
+    ck(ws.in_box_now() is True and ws.in_box_now(inset=18.0) is True,
+       "内缩 18 后 x=105 / y=305 仍在盒内（X 削到 18~182）")
+    ws.target = _tgt(center=(15, 400))
+    ck(ws.in_box_now() is True and ws.in_box_now(inset=18.0) is False,
+       "x=15 不缩在盒内、内缩 18 后出盒（X 确实缩了）")
+    ws.target = _tgt(center=(105, 305))
+    ck(ws.in_box_now(inset=18.0) is True,
+       "y=305 贴着盒上沿 300，内缩后仍判盒内（**Y 不缩**，否则会一路漏判）")
+    # 窄盒保护：宽 40px 的盒子缩 18 会变成 x 18~22 的空壳，35% 封顶后是 14~26。
+    ws2 = WorldState(player_xy=(100.0, 400.0), player_found=True,
+                     attack_rect=(0.0, 300.0, 40.0, 500.0),
+                     target=_tgt(center=(15, 400)))
+    ck(ws2.in_box_now(inset=18.0) is True,
+       "窄盒 40px 按 35% 封顶 14（不必缩成空盒）")
+
+    # 2) 逼近闸门：94px 擦边不再打断，76px 才松手；暂停仍立刻打断。
+    fsm, box, d, p = _mk_fsm()
+    _box = (5.0, 300.0, 195.0, 500.0)          # 前盒 x 5~195，玩家 x=100
+    box["ws"] = WorldState(player_xy=(100.0, 400.0), player_found=True,
+                           attack_rect=_box, target=_tgt(center=(194, 400)))
+    ck(box["ws"].can_reach() is True,
+       "94px（x=194 贴盒右沿）未内缩时 can_hit 成立 —— 就是原地松手的那个点")
+    ck(fsm._approach_interrupt() is False,
+       "94px 不再打断逼近走位（内缩 18 → 打断点 ≈76px）")
+    box["ws"] = WorldState(player_xy=(100.0, 400.0), player_found=True,
+                           attack_rect=_box, target=_tgt(center=(176, 400)))
+    ck(fsm._approach_interrupt() is True, "76px 才松手开打（留 19px 余量不出框）")
+    d.paused = True
+    ck(fsm._approach_interrupt() is True, "暂停/急停仍立刻打断（不走内缩判据）")
+    d.paused = False
+
+    # 3) 按边助跑：need_dist 夹到 [0.02, run_delay]，且 ≥60px 的边保住满额。
+    m = MotionController(d, make_cfg())
+    with mock.patch("core.motion.time.sleep") as sl:
+        m.jump_step("right", wait_land=False)
+        base = [c.args[0] for c in sl.call_args_list if c.args]
+    with mock.patch("core.motion.time.sleep") as sl:
+        m.jump_step("right", wait_land=False, need_dist=13.0)
+        short = [c.args[0] for c in sl.call_args_list if c.args]
+    with mock.patch("core.motion.time.sleep") as sl:
+        m.jump_step("right", wait_land=False, need_dist=60.5)
+        far = [c.args[0] for c in sl.call_args_list if c.args]
+    ck(0.12 in base, "不传 need_dist → 仍用全局 run_delay 0.12")
+    ck(0.02 in short and 0.12 not in short,
+       "need_dist=13（P4→P2 那种短边）→ 助跑 0.02s，不再冲过头")
+    ck(0.12 in far,
+       "need_dist=60.5（P5→P8）→ 保住满额 0.12s（分母 400，不是 700）")
+
+    # 4) 扫屏打断冷却：第 1 级盒内不受冷却；第 2 级远目标 2s 内只打断一次。
+    pt = fsm.patrol
+    fsm._should_approach = lambda ws: True
+    box["ws"] = WorldState(player_xy=(100.0, 400.0), player_found=True,
+                           target=_tgt(center=(391, 400)))
+    pt._sweep_int_ts = 0.0
+    pt._appr_next = 0.0
+    first = pt._walk_interrupt()
+    pt._appr_next = 0.0
+    second = pt._walk_interrupt()
+    ck(first is True and second is False,
+       "同一次扫屏里 2s 内不再因远目标打断（防刚起步 20px 就掉头）")
+    pt._sweep_int_ts = time.perf_counter() - (CB._SWEEP_INT_CD + 1.0)
+    pt._appr_next = 0.0
+    ck(pt._walk_interrupt() is True, "冷却过去后恢复「同层有目标就回头」")
+    pt._sweep_int_ts = time.perf_counter()      # 冷却期内
+    fsm.interrupt_check = lambda: True          # 第 1 级：盒内让行
+    pt._appr_next = 0.0
+    ck(pt._walk_interrupt() is True,
+       "冷却期内盒内有怪照样立刻打断（第 1 级闸门不过冷却）")
 
 
 def _test_walk_gate(ck: Check) -> None:

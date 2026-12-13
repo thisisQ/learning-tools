@@ -75,7 +75,10 @@ class MotionController:
         # run_delay 与 core/config.py 的 combat.jump.run_delay 必须同值（双源）。
         self.c_jump = {"run_delay": 0.12, "hold": 0.06, "land_wait": 0.85, "nudge": 0.04}
         self.c_jump.update(cb.get("jump") or {})
-        self.c_dj = {"hold_down": 0.06, "hold_alt": 0.08, "gap": 0.08,
+        # hold_down 与 core/config.py 的 combat.down_jump.hold_down 必须同值（双源）。
+        # 0.06 → 0.10（2026-12-13）：实机 `x=1402` 两次 1px 没下去；虽然主因是
+        # 滑行未停稳（已单独加 0.05s 停顿），但 Down 多按住 40ms 也顺手给容错。
+        self.c_dj = {"hold_down": 0.10, "hold_alt": 0.08, "gap": 0.08,
                      "drop_min": 40, "timeout": 1.2}
         self.c_dj.update(cb.get("down_jump") or {})
         # 梯绳：对齐 → 起跳抓绳 → 每 100ms 看 Y 是否递减 → 顶部翻越
@@ -504,6 +507,7 @@ class MotionController:
                   wait_land: bool = True,
                   hold_after: bool = False,
                   get_player_x: Optional[Callable[[], Optional[float]]] = None,
+                  need_dist: Optional[float] = None,
                   tag: str = "") -> bool:
         """跑跳接力 / 原地跳。
 
@@ -529,8 +533,22 @@ class MotionController:
                 time.sleep(c["nudge"])
                 self._tap_key(key, c["nudge"])
         else:
+            # 助跑时长按**这条边实际需要的水平位移**给（2026-12-13，方案 A，与
+            # `drop_min` 同一套「按边算」范式）：全局 0.12 是照 P5→P8（需 60.5px）
+            # 定的，但 P4→P2 只要 13px —— 同一份助跑让它冲过头，落定 273 vs 落点
+            # 239（+47）越出台面判失败，连败 6 次并与 P6→P4 组成 20 秒弹跳死循环。
+            #
+            # 公式 `0.02 + (need-20)/400`，再夹到 [0.02, run_delay]：
+            #   need 13~20 → 0.02（短边不冲）；need 40 → 0.07；need ≥60.5 → 0.12（满）。
+            # **分母为什么是 400 不是 700**：按 700 算 60.5px 只有 0.078s，
+            # 比上一轮的 0.12 短 42ms —— P5→P8 本来就卡在「能力 56px vs 需要 60.5px」
+            # 的边界上，助跑再短一点等于确定过不去。400 让 ≥60px 的边保住满额助跑，
+            # 只有真正短的边才降。
+            rd = float(c["run_delay"])
+            if need_dist is not None:
+                rd = min(rd, max(0.02, 0.02 + (float(need_dist) - 20.0) / 400.0))
             self._set_dir(key)
-            time.sleep(c["run_delay"])
+            time.sleep(rd)
             self._tap_key(self.jump_key, c["hold"])
 
         if not wait_land:
@@ -607,6 +625,14 @@ class MotionController:
         timeout = float(c["timeout"] if timeout_sec is None else timeout_sec)
         self.stats["down"] += 1
         self.release_dir()
+        # 先让水平滑行归零再按 Down（2026-12-13 实机）：`x=1402` 两次
+        # `下跳 y=1590→1591（1px）失败`，而邻点 `x=1524/1571` 一次成功。
+        # 原来 `release_dir()` 后**零间隔**就 `_down("down")`，人还在惯性滑行，
+        # 客户端会把这次 Down 当成"走中按 Down"（= 什么都不做），随后 Alt 就是
+        # 普通上跳 —— 但日志里 y 只动 1px，看起来像"没跳"而不是"跳了没下去"。
+        # 50ms 足够把滑行吃掉（走速 60~92px/s，50ms ≈ 3~5px），也比单纯拉长
+        # `hold_down` 更治本（后者只保证 Down 按得够久，不保证按的时候人已停稳）。
+        time.sleep(0.05)
         y0 = self._safe_y(get_player_y)
         try:
             self._down("down")

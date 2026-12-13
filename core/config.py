@@ -755,7 +755,11 @@ DEFAULTS: dict = {
         # 平台下跳（05 §4.3）：Down 稳定按住 → Alt → 松 Down → 等下落 ≥drop_min。
         # drop_min 40 是全局兜底；`_run_edge` 会按这条边的实际落差传更小的值
         # （见 combat.py DOWN_JUMP 分支），否则落差 33.5px 的边构造性必失败。
-        "down_jump": {"hold_down": 0.06, "hold_alt": 0.08, "gap": 0.08,
+        # hold_down 0.06 → 0.10（2026-12-13）：实机 `x=1402` 两次 `y 1590→1591
+        # （1px）失败`，同区间 x=1524/1571 一次成功 —— 主因已由 motion.down_jump
+        # 里的「松方向后停 0.05s 再按 Down」治掉，这里同时给 Down 多按 40ms 容错。
+        # **改这里必须同步 core/motion.py 的 c_dj 兜底**（双源）。
+        "down_jump": {"hold_down": 0.10, "hold_alt": 0.08, "gap": 0.08,
                       "drop_min": 40, "timeout": 1.2},
         # 梯绳：对齐（走完等停稳再复核，见 motion._settle_x）→ **起跳**抓绳
         #       （本图 8 根绳尾全部悬空 34~72px，站着按上够不着）
