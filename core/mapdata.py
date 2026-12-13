@@ -155,6 +155,7 @@ class MapData:
         self.portals: List[dict] = self._norm_portals(raw.get("portal"))
         self.name = fallback_name or ""
         self._mob_ids: Optional[List[int]] = None
+        self._mob_spawns: Optional[List[dict]] = None
 
     # ---------------------------------------------------------------- 解析
     @staticmethod
@@ -239,6 +240,46 @@ class MapData:
         ids.discard(0)
         self._mob_ids = sorted(ids)
         return self._mob_ids
+
+    def mob_spawns(self) -> List[dict]:
+        """本图静态刷怪点 [{id, fh, x, y, cy, rx0, rx1}]（只取 type=='m' 且未隐藏）。
+
+        **唯一例外**（2026-12-13 用户明确授权，范围钉死）：只给
+        `PlatformGraph` 算 `spawn_count` / `spawn_x_range` 用 —— 也就是
+        「哪些台值得去停」和「驻留多久」。**不参与找怪、瞄准、A* 寻路**，
+        也不作为「这一拍有没有怪」的判据（那只能来自实时画面）。
+
+        为什么要开这个口子：站在下层时**根本看不到上层**，运行时没有任何信号
+        能告诉脚本「上层攒了几十只」，静态 `spawn_count` 是唯一可用的先验。
+        与 `mob_ids()` 的分工：那个只要**怪种**（检测层过滤用），坐标一律丢弃。
+        """
+        if self._mob_spawns is not None:
+            return self._mob_spawns
+        out: List[dict] = []
+        for v in self._seq(self.raw.get("life")):
+            try:
+                if str(v.get("type") or "") != "m":
+                    continue
+                if int(v.get("hide", 0) or 0) != 0:
+                    continue
+                mid = int(str(v.get("id") or "0"))
+                if mid <= 0:
+                    continue
+                x = float(v.get("x", 0) or 0)
+                y = float(v.get("y", 0) or 0)
+                out.append({
+                    "id": mid,
+                    "fh": int(v.get("fh", 0) or 0),
+                    "x": x,
+                    "y": y,
+                    "cy": float(v.get("cy", y) or y),
+                    "rx0": float(v.get("rx0", x) or x),
+                    "rx1": float(v.get("rx1", x) or x),
+                })
+            except (TypeError, ValueError):
+                continue
+        self._mob_spawns = out
+        return self._mob_spawns
 
     # ---------------------------------------------------------------- 几何
     def bounds(self) -> Tuple[float, float, float, float]:

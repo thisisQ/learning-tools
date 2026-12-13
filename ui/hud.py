@@ -525,9 +525,14 @@ class MapPeek(QWidget):
         self.thumb.set_selected(())
 
     def select_all(self) -> None:
-        """切到全图时界面全选（不写盘：全图每次按当前地图平台现算）。"""
-        self._sel = ({int(p.id) for p in self.pg.platforms} if self.pg is not None
-                     else set())
+        """切到全图时界面全选（不写盘：全图每次按当前地图平台现算）。
+
+        `full_skip_empty` 打开时只选「有静态刷怪点」的台：缩略图上这些台亮绿线、
+        纯跳板台留灰线，一眼就能看出哪些会停、哪些只借道（2026-12-13）。
+        """
+        only_sp = bool((self.cfg.get("patrol") or {}).get("full_skip_empty", False))
+        self._sel = (set(self.pg.patrol_platform_ids(only_spawns=only_sp))
+                     if self.pg is not None else set())
         self.thumb.set_selected(self._sel)
 
     def sel_ids(self) -> List[int]:
@@ -2343,12 +2348,16 @@ class HudWindow(QMainWindow):
             return (None, a)
         if mode == "full":
             pg = getattr(v, "pg", None) or self.platform.pg
-            ids = ([int(p.id) for p in sorted(pg.platforms, key=lambda p: (p.y, p.x_min))]
+            only_sp = bool((self.cfg.get("patrol") or {}).get("full_skip_empty", False))
+            ids = (pg.patrol_platform_ids(only_spawns=only_sp)
                    if pg is not None and pg.platforms else None)
             if not ids:
                 self.on_log("[%s] 全图模式：地图还没识别出平台" % tag)
             else:
-                self.on_log("[%s] 全图巡逻 %d 个平台（按层 y、层内 x）" % (tag, len(ids)))
+                skip = (len(pg.platforms) - len(ids)) if pg is not None else 0
+                self.on_log("[%s] 全图巡逻 %d 个平台（按层 y、层内 x%s）"
+                            % (tag, len(ids),
+                               "，跳过 %d 个无刷怪点台" % skip if skip else ""))
             return (ids, None)
         st = (self.platform.selected()
               or ((self.cfg.get("patrol") or {}).get("platforms") or None))
@@ -2395,7 +2404,14 @@ class HudWindow(QMainWindow):
             self.lbl_plat_cnt.setText("桩位已设" if self._mark else "无桩位")
         elif mode == "full":
             pg = self.platform.pg
-            self.lbl_plat_cnt.setText("共 %d 个平台" % (len(pg.platforms) if pg else 0))
+            if pg is None:
+                self.lbl_plat_cnt.setText("共 0 个平台")
+            else:
+                # 直接数「有静态刷怪点的台」，与开关无关 —— 开关只决定要不要跳过它们，
+                # 读数本身要能反映这张图的真实分布（101030404 是 6 / 24）。
+                n_sp = sum(1 for p in pg.platforms
+                           if int(getattr(p, "spawn_count", 0) or 0) > 0)
+                self.lbl_plat_cnt.setText("刷怪台 %d / 共 %d" % (n_sp, len(pg.platforms)))
         else:
             n = len(self.platform.selected())
             self.lbl_plat_cnt.setText(("已选 %d 个" % n) if n else "未选平台")

@@ -344,6 +344,17 @@ class PlatformPatrolFSM:
         self.sweep_edge = float(pa.get("sweep_edge", 40.0))
         self.sweep_tol = float(pa.get("sweep_tol", 18.0))
         self.sweep_step = float(pa.get("sweep_step", 150.0))
+        # 扫屏范围是否收缩到本台静态刷怪带（2026-12-13，默认关，见 config.py 注释）
+        self.sweep_use_spawns = bool(pa.get("sweep_use_spawns", False))
+        # 驻留时长按静态刷怪点数分档（2026-12-13 用户拍板 12 / 8 / 6）
+        _sd = dict(pa.get("spawn_dwell") or {})
+        self.dwell_high_n = int(_sd.get("high_n", 8))
+        self.dwell_high = float(_sd.get("high", 12.0))
+        self.dwell_low_n = int(_sd.get("low_n", 1))
+        self.dwell_low = float(_sd.get("low", 6.0))
+        # 中档 = `dwell_max`，不再单独配一个值（避免又一个「双源」：12-13 刚踩过
+        # `empty_sec` 那个坑 —— 默认表与模块兜底各写一份，改一处等于没改）
+        self.dwell_mid = float(_sd.get("mid", self.dwell_max))
         self.stops: List[int] = [int(v) for v in (pa.get("platforms") or [])]
         # 起点对齐（2026-12-12 用户）：`full` 的站点按 (y, x_min) 排，y 越小越靠上，
         # 所以 stops[0] 恒为**最顶层**。从底层启动时会先跨半张图奔顶层，而
@@ -372,6 +383,7 @@ class PlatformPatrolFSM:
         self.ei = 0
         self.fails: Dict[Tuple[int, int, str], int] = {}
         self.dwell_until = 0.0
+        self._dwell_cur = self.dwell_max               # 本台实际用的驻留上限（按 sp 分档）
         self._empty_since: Optional[float] = None   # 视野连续无怪的起点（空台秒切）
         self._sweep_leg = 0                          # 0=去远端 1=回中心
         self._sweep_x: Optional[float] = None        # 当前这一段的目标世界 x
@@ -404,6 +416,7 @@ class PlatformPatrolFSM:
         self.ei = 0
         self.fails.clear()
         self.dwell_until = 0.0
+        self._dwell_cur = self.dwell_max
         self._empty_since = None
         self._sweep_leg = 0
         self._sweep_x = None
@@ -701,13 +714,21 @@ class PlatformPatrolFSM:
             return self._begin_dwell()
         if len(self.stops) == 1:
             return self._sweep_single(node, x)
-        mid = 0.5 * (node.x_min + node.x_max)
+        # 扫屏区间：默认就是平台物理边界；`sweep_use_spawns` 打开时收到刷怪带
+        x_lo, x_hi = node.x_min, node.x_max
+        sp_rng = getattr(node, "spawn_x_range", None)
+        if self.sweep_use_spawns and sp_rng is not None:
+            x_lo = max(node.x_min, float(sp_rng[0]))
+            x_hi = min(node.x_max, float(sp_rng[1]))
+            if x_hi <= x_lo:
+                x_lo, x_hi = node.x_min, node.x_max
+        mid = 0.5 * (x_lo + x_hi)
         edge = self._edge_now()
-        lo_e, hi_e = node.x_min + edge, node.x_max - edge
+        lo_e, hi_e = x_lo + edge, x_hi - edge
         # 只在「还没定方向」时算一次远端 —— 每 tick 重算会用当前 x 判左右，
         # 人一过中线方向就反过来，在中间左右横跳永远到不了远端。
         if self._sweep_leg == 0 and self._sweep_x is None:
-            if ((node.x_max - node.x_min) < self.sweep_min_w
+            if ((x_hi - x_lo) < self.sweep_min_w
                     or (hi_e - lo_e) <= float(self.sweep_tol)):
                 # 窄台 / 射程把可扫段吃掉：不扫，直接回中心驻留
                 self._sweep_leg = 1                     # 窄台：不扫，直接回中心
@@ -715,13 +736,23 @@ class PlatformPatrolFSM:
             else:
                 # 走向离自己远的那一端，留 edge 边距（04 §5 边缘安全冗余；
                 # edge 跟着攻击距离走，见 _edge_now）
-                far = hi_e if (node.x_max - x) >= (x - node.x_min) else lo_e
+                far = hi_e if (x_hi - x) >= (x - x_lo) else lo_e
                 self._sweep_x = far
+        # 去远端的路上**同步**推进空台计时（2026-12-13 修 bug）。
+        # 原来只在「踩到远端那一拍」才调 `_empty_long_now`，而 `_begin_dwell` /
+        # `_advance_stop` 早把 `_empty_since` 清成 None → 首次调用必定返回 False →
+        # 于是 `扫到远端仍无同层目标` 成了永远走不到的死代码，每块宽台必定
+        # 「走到远端 → 走回中心 → 才开始计 0.9s」。用户 12-13 实机看到的
+        # 「站在中间明明右边没怪，还走到边缘再回来」就是这条。
+        # 现在每 tick 都推进：走到一半就已经连续 empty_sec 没目标 → 立刻收手换台，
+        # 连远端都不用走到（0.9s × 走速 70px/s ≈ 63px，比任何距离阈值都更早触发）。
+        # 顺序上先判「到没到远端」，到远端用另一条原因（扫到远端），这里只管半路。
         tx = self._sweep_x if self._sweep_x is not None else mid
         if abs(x - tx) <= self.sweep_tol:
             if self._sweep_leg == 0:
-                # 远端扫完：这一侧看过了，没怪就没必要再横穿回中心
-                if self._view_empty_long(ws):
+                # 到远端了：一路都没见过同层目标就别横穿回中心（05 §2.2 的中部
+                # 驻留是防被挤下去，空台走回去没有意义）
+                if self._empty_long_now(ws):
                     self._advance_stop("扫到远端仍无同层目标")
                     return self.phase
                 self._sweep_leg = 1                     # 有怪 → 回中心（防被挤下去）
@@ -730,6 +761,9 @@ class PlatformPatrolFSM:
                     return self._begin_dwell()
                 return PatrolPhase.POSITIONING          # 下一 tick 回中心
             return self._begin_dwell()
+        if self._sweep_leg == 0 and self._empty_long_now(ws):
+            self._advance_stop("扫屏途中连续 %.1fs 无同层目标" % self.empty_sec)
+            return self.phase
         step = max(-self.sweep_step, min(self.sweep_step, tx - x))
         self.owner.motion.walk_to_x(
             x + step, self.owner.get_player_x, tolerance=int(self.sweep_tol),
@@ -822,10 +856,12 @@ class PlatformPatrolFSM:
         except Exception:
             return False
 
-    def _view_empty_long(self, ws: WorldState) -> bool:
-        """视野里是否已经连续 empty_sec 没有同层目标（与 _dwelling 的秒切同一套计时）。
+    def _empty_long_now(self, ws: WorldState) -> bool:
+        """视野里是否已经连续 empty_sec 没有同层目标（与 `_dwelling` 的秒切同一套计时）。
 
-        扫屏到远端时用它决定「还要不要走回中心」：空台走回去没有意义。
+        扫屏途中每 tick 调用一次 —— 这一点是 2026-12-13 修 bug 的关键：
+        原来只在「到远端那一拍」调，而计时器刚被清空，首次调用必然 False，
+        于是「没怪也要走完全程再横穿回中心」。
         """
         now = time.perf_counter()
         if not self._no_same_floor_target(ws):
@@ -836,10 +872,38 @@ class PlatformPatrolFSM:
             return False
         return (now - self._empty_since) >= self.empty_sec
 
+    def _dwell_secs_for(self, pid: Optional[int]) -> float:
+        """按本台静态刷怪点数挑驻留上限（12 / 8 / 6，见 config.patrol.spawn_dwell）。
+
+        只影响「有怪时最多待多久」。空台仍是 `empty_sec`(0.9s) 秒切，
+        跟这里无关 —— 所以低产台不会因为 `low=6.0` 就多赖 6 秒。
+        """
+        node = self.owner.platform_node(pid) if pid is not None else None
+        n = int(getattr(node, "spawn_count", 0) or 0)
+        # n == 0 保持旧值 `dwell_max`：可能是「这张图根本没有 life/刷怪点信息」
+        # （`_bind_spawns` 一条都没挂上），那种情况下把 6 秒当成「低产」是瞎猜。
+        # 真正的低产台（1 个点）才用 `low`；0 点的台在 `full_skip_empty=True`
+        # 时压根不会被选作站点。
+        if n >= self.dwell_high_n:
+            return self.dwell_high
+        if n <= 0:
+            return self.dwell_max
+        if n <= self.dwell_low_n:
+            return self.dwell_low
+        return self.dwell_mid
+
     def _begin_dwell(self) -> PatrolPhase:
         self.owner.motion.release_dir()
-        self.dwell_until = time.perf_counter() + self.dwell_max
+        self._dwell_cur = self._dwell_secs_for(self.cur)
+        self.dwell_until = time.perf_counter() + self._dwell_cur
         self._empty_since = None
+        # 复测用：本台刷怪点数 + 本轮驻留上限（2s 限流，防「窄台→中心」重复打）
+        node = self.owner.platform_node(self.cur) if self.cur is not None else None
+        self._hold_or_log("dwell_%s" % self.cur,
+                          "[巡航] 驻留 P%s sp=%d → %.1fs（空台 %.1fs 秒切）"
+                          % (self.cur, int(getattr(node, "spawn_count", 0) or 0),
+                             self._dwell_cur, self.empty_sec),
+                          every=2.0)
         self.phase = PatrolPhase.DWELLING
         return self.phase
 
@@ -874,8 +938,8 @@ class PlatformPatrolFSM:
                 if not self._no_same_floor_target(ws):
                     self._hold_or_log("dwell_full_%s" % self.cur,
                                       "[巡航] 驻留满 %.1fs 但同层仍有目标（只记录，不续期）"
-                                      % self.dwell_max, every=3.0)
-                self._advance_stop("驻留满 %.1fs" % self.dwell_max)
+                                      % self._dwell_cur, every=3.0)
+                self._advance_stop("驻留满 %.1fs" % self._dwell_cur)
             else:
                 # 单站驻留到上限还没进展：也去扫另一端（有怪但打不到/追不到的死角）
                 self._empty_since = None

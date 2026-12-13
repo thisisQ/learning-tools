@@ -35,6 +35,12 @@ class PlatformNode:
     layer: int = 0
     foothold_ids: List[int] = field(default_factory=list)
     raw_lines: List[dict] = field(default_factory=list)
+    # 静态刷怪点（2026-12-13，见 `MapData.mob_spawns` 的授权说明）：
+    #   spawn_count   本台静态刷怪点个数 —— 只用于「值不值得停」与驻留时长分档；
+    #   spawn_x_range 这些点的 rx0~rx1 并集（夹到台面内）—— 仅当 `sweep_use_spawns`
+    #                 打开时用于收缩扫屏区间。**都不是「此刻有没有怪」的判据。**
+    spawn_count: int = 0
+    spawn_x_range: Optional[Tuple[float, float]] = None
 
     @property
     def length(self) -> float:
@@ -178,6 +184,64 @@ class PlatformGraph:
         # 粘滞要按 id 反查平台，每帧一次，别在 snap 里线性扫 35 个节点
         self._by_id = {p.id: p for p in self.platforms}
         self._gap = self._compute_gaps()
+        # 6. 挂静态刷怪点（必须在 _by_id 建好之后）
+        self._bind_spawns()
+
+    def _bind_spawns(self) -> None:
+        """把 `MapData.mob_spawns()` 挂到平台节点：先按 fh 精确匹配，未命中再用 (x, cy) 兜底。
+
+        101030404 实测 fh 命中 33/33，(x,cy) 兜底一次都没用上；兜底留着是为了
+        `fh=0` 或落在被剔除线段上的图（`merge` 可能吃掉原始线段，但 `foothold_ids`
+        保留了合并前的全部 id，所以正常情况下不会漏）。
+        """
+        fn = getattr(self.md, "mob_spawns", None)
+        spawns = fn() if callable(fn) else []
+        if not spawns or not self.platforms:
+            return
+        fh_to_pid: Dict[int, int] = {}
+        for p in self.platforms:
+            for fid in p.foothold_ids:
+                fh_to_pid[int(fid)] = p.id
+
+        ranges: Dict[int, List[float]] = {}
+        for sp in spawns:
+            pid = fh_to_pid.get(int(sp.get("fh", 0)))
+            if pid is None:
+                x, cy = float(sp.get("x", 0.0)), float(sp.get("cy", 0.0))
+                cands = [p for p in self.platforms
+                         if p.covers(x, margin=8.0)
+                         and abs(cy - p.surface_y_at(x)) <= 40.0]
+                if cands:
+                    pid = min(cands, key=lambda p: abs(cy - p.surface_y_at(x))).id
+            if pid is None or pid not in self._by_id:
+                continue
+            p = self._by_id[pid]
+            p.spawn_count += 1
+            # rx0/rx1 再并上 x 本身：个别图 rx 缺项会被填成 x，保证区间不退化
+            lo = max(p.x_min, min(float(sp["rx0"]), float(sp["rx1"]), float(sp["x"])))
+            hi = min(p.x_max, max(float(sp["rx0"]), float(sp["rx1"]), float(sp["x"])))
+            if pid not in ranges:
+                ranges[pid] = [lo, hi]
+            else:
+                ranges[pid][0] = min(ranges[pid][0], lo)
+                ranges[pid][1] = max(ranges[pid][1], hi)
+
+        for pid, (lo, hi) in ranges.items():
+            if hi > lo:
+                self._by_id[pid].spawn_x_range = (float(lo), float(hi))
+
+    def patrol_platform_ids(self, only_spawns: bool = False) -> List[int]:
+        """按 (y, x_min) 返回巡航平台 id；only_spawns 时滤掉无刷怪点平台。
+
+        全空回退全平台（`if sp:`）：`life` 缺失或整张图一个都没匹配上的图，
+        过滤后会变成空集合 —— 那比多停几个跳板台糟得多（人站着不动）。
+        """
+        ordered = sorted(self.platforms, key=lambda p: (p.y, p.x_min))
+        if only_spawns:
+            sp = [int(p.id) for p in ordered if p.spawn_count > 0]
+            if sp:
+                return sp
+        return [int(p.id) for p in ordered]
 
     def _compute_gaps(self) -> Dict[int, float]:
         """每块板到「水平有重叠的最近一层」的垂直间距。粘滞窗口用它封顶。

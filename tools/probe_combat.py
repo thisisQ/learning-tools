@@ -2563,14 +2563,19 @@ def _test_sweep_dwell(ck: Check) -> None:
     p.x = -420.0
     fsm.patrol.cur = pid
     fsm.patrol.phase = PatrolPhase.ARRIVED
-    fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
+    # 2026-12-13：扫屏途中现在会实时推进空台计时，一路无怪就**半途收手换台**
+    # （正是实机「走到边缘再折返」的修法）。这一段要测的仍是「走过去 → 回中心」，
+    # 所以喂一只同层怪，让空台计时作废。
+    _live = _tgt(is_in_attack_range=False, distance=300, center=(1000, 400))
+    _ws = WorldState(player_found=True, platform_id=pid, target=_live)
+    fsm.patrol.tick(_ws)
     far = []
     for _ in range(80):
         if fsm.patrol.phase is not PatrolPhase.POSITIONING:
             break
         if fsm.patrol._sweep_x is not None:
             far.append(fsm.patrol._sweep_x)
-        fsm.patrol.tick(WorldState(player_found=True, platform_id=pid))
+        fsm.patrol.tick(_ws)
     ck(bool(far) and abs(far[0] - (500.0 - edge)) < 1.0,
        "站在左端(x=-420) → 先扫右端 x_max-edge=%.0f（edge=射程 %.0f，不是死数 40）"
        % (500.0 - edge, edge), far[:1])
@@ -2885,11 +2890,117 @@ def selftest() -> int:
     _test_penalty(ck)
     _test_patrol(ck)
     _test_sweep_dwell(ck)
+    _test_spawn_filter(ck)
     _test_potion(ck)
     _test_patrol_align(ck)
     _test_no_floor_target(ck)
     _test_walk_gate(ck)
     return ck.report()
+
+
+def _test_spawn_filter(ck: Check) -> None:
+    """2026-12-13：静态刷怪点 → 选站过滤 / 驻留分档；扫屏途中空台直接收手。
+
+    只读诊断 101030404 的实测：`life` 33 条全 `type=m`、`fh` 命中 33/33、
+    24 个平台里只有 6 个有刷怪点（P1/P11/P12/P13/P14/P21）。
+    取数据的范围按用户授权钉死：只给「值不值得停」和「驻留多久」用，
+    不参与找怪/瞄准/寻路 —— 所以这里也只测这两件事 + 可选的扫屏收缩。
+    """
+    print("\n§7 静态刷怪点 → 选站 / 驻留分档 / 扫屏途中收手（2026-12-13）")
+    from core.platformgraph import PlatformGraph
+    from core.topology import TopologyGraph
+
+    def mk_md(spawns, fhs=None):
+        md = SimpleNamespace(
+            mapid=999003,
+            footholds=fhs or [
+                {"id": 11, "x1": -500, "y1": 400, "x2": -300, "y2": 400,
+                 "prev": 0, "next": 0},
+                {"id": 12, "x1": -100, "y1": 400, "x2": 100, "y2": 400,
+                 "prev": 0, "next": 0},
+                {"id": 13, "x1": 300, "y1": 400, "x2": 500, "y2": 400,
+                 "prev": 0, "next": 0},
+            ],
+            ladders=[])
+        md.mob_spawns = lambda: spawns
+        return md
+
+    # 9 点挂 fh=12（高产）、1 点挂 fh=11（低产）、fh=13 一个点都没有
+    spawns = ([{"id": 1, "fh": 12, "x": -20 + 4 * i, "y": 400, "cy": 400,
+                "rx0": -60.0, "rx1": 60.0} for i in range(9)]
+              + [{"id": 1, "fh": 11, "x": -450, "y": 400, "cy": 400,
+                  "rx0": -480.0, "rx1": -420.0}])
+    cfg = make_cfg()
+    pg = PlatformGraph(mk_md(spawns), cfg)
+    tg = TopologyGraph(pg, cfg)
+    by_fh = {}
+    for p in pg.platforms:
+        for fid in p.foothold_ids:
+            by_fh[fid] = p
+    hi_p, lo_p, zero_p = by_fh.get(12), by_fh.get(11), by_fh.get(13)
+    ck(hi_p is not None and hi_p.spawn_count == 9,
+       "fh 命中 → 高产台 spawn_count=9", getattr(hi_p, "spawn_count", None))
+    ck(lo_p is not None and lo_p.spawn_count == 1,
+       "fh 命中 → 低产台 spawn_count=1", getattr(lo_p, "spawn_count", None))
+    ck(zero_p is not None and zero_p.spawn_count == 0,
+       "没挂刷怪点的台 spawn_count=0", getattr(zero_p, "spawn_count", None))
+    ck(hi_p.spawn_x_range is not None and hi_p.spawn_x_range[0] >= hi_p.x_min
+       and hi_p.spawn_x_range[1] <= hi_p.x_max,
+       "spawn_x_range 夹在台面内", getattr(hi_p, "spawn_x_range", None))
+
+    # 选站过滤：only_spawns=True 只留有刷怪点的台；没数据时回退全平台
+    only = pg.patrol_platform_ids(only_spawns=True)
+    ck(len(only) == 2 and zero_p.id not in only,
+       "full_skip_empty → 24 台变「有刷怪点的台」，0 点台被剔", only)
+    ck(len(pg.patrol_platform_ids(only_spawns=False)) == len(pg.platforms),
+       "开关关闭 → 全平台一个不少", len(pg.platforms))
+    pg_empty = PlatformGraph(mk_md([]), cfg)
+    ck(len(pg_empty.patrol_platform_ids(only_spawns=True)) == len(pg_empty.platforms),
+       "整图没刷怪点数据 → 回退全平台（不会站着发呆）",
+       len(pg_empty.patrol_platform_ids(only_spawns=True)))
+
+    # 驻留分档：9 点 → high(12)、1 点 → low(6)、0 点 → dwell_max 不动
+    fsm, _b, _d, _p = _mk_fsm(topo=tg, patrol={"dwell_max": 8.0})
+    ck(abs(fsm.patrol._dwell_secs_for(hi_p.id) - 12.0) < 1e-6,
+       "9 点台 → 驻留 12s", fsm.patrol._dwell_secs_for(hi_p.id))
+    ck(abs(fsm.patrol._dwell_secs_for(lo_p.id) - 6.0) < 1e-6,
+       "1 点台 → 驻留 6s", fsm.patrol._dwell_secs_for(lo_p.id))
+    ck(abs(fsm.patrol._dwell_secs_for(zero_p.id) - 8.0) < 1e-6,
+       "0 点台 → 用 dwell_max（可能是整图没 life，不瞎猜低产）",
+       fsm.patrol._dwell_secs_for(zero_p.id))
+    ck(abs(fsm.patrol._dwell_secs_for(None) - 8.0) < 1e-6,
+       "定不到位 → 用 dwell_max", fsm.patrol._dwell_secs_for(None))
+
+    # 扫屏途中连续空台 → 半途收手换台（实机「走到边缘又折返」的修法）
+    wide_fh = [{"id": 21, "x1": -500, "y1": 400, "x2": 500, "y2": 400,
+                "prev": 0, "next": 0}]
+    md = SimpleNamespace(mapid=999004, footholds=wide_fh, ladders=[])
+    md.mob_spawns = lambda: []
+    pg2 = PlatformGraph(md, cfg)
+    tg2 = TopologyGraph(pg2, cfg)
+    pid = pg2.platforms[0].id
+    fsm2, _b2, _d2, p2 = _mk_fsm(topo=tg2, patrol={
+        "platforms": [pid, pid + 1], "sweep_min_w": 320.0, "sweep_edge": 40.0,
+        "sweep_tol": 18.0, "sweep_step": 150.0, "empty_sec": 0.02,
+        "dwell_max": 30.0})
+    logs: List[str] = []
+    fsm2.patrol.log = logs.append
+    fsm2.pos_getter = lambda pp=p2: (pp.x_now(), pp.y_now())
+    p2.x = -420.0
+    fsm2.patrol.cur = pid
+    fsm2.patrol.phase = PatrolPhase.ARRIVED
+    fsm2.patrol.tick(WorldState(player_found=True, platform_id=pid, target=None))
+    idx0 = fsm2.patrol.idx
+    for _ in range(120):
+        if fsm2.patrol.idx != idx0:
+            break
+        time.sleep(0.01)
+        fsm2.patrol.tick(WorldState(player_found=True, platform_id=pid, target=None))
+    ck(fsm2.patrol.idx == idx0 + 1 and fsm2.patrol._sweep_leg == 0,
+       "一路空台 → 走不到远端就换台（`_sweep_leg` 仍是 0）",
+       (fsm2.patrol.idx, fsm2.patrol._sweep_leg, round(p2.x, 1)))
+    ck(any("扫屏途中" in m for m in logs),
+       "换台原因写明「扫屏途中连续 …s 无同层目标」", logs[-1:])
 
 
 def _test_patrol_align(ck: Check) -> None:
