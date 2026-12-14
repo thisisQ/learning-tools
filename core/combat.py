@@ -101,7 +101,9 @@ _ATK_PROTECT_SEC = 0.0
 # 的怪，脚本追过去就停在台端 —— 而台端现在整段是 `hold_edge_break` 的红区，正好是
 # 「追到边缘被撞下去」的那条路。只追脚踩在台面上的怪，从根上少掉一种情形。
 # 代价：台外那几只不再主动追（以前能追到也是靠悬空判定位，本来就不稳）。
-APPROACH_PLATFORM_MARGIN = 0.0
+# 追怪时允许怪中心超出平台边界多少（世界 px）。0 = 中心偏出 1px 就不追，
+# 台边怪只要有半个身子探出去就永远够不着。10 覆盖半个身位（身体框 38 宽）。
+APPROACH_PLATFORM_MARGIN = 10.0
 
 # 扫屏走位的中断闸门里，「同层有没有可追目标」这一问隔多久重算一次。
 #
@@ -1517,6 +1519,11 @@ class CombatFSM:
         # 红区基准 = 当前技能射程 × 这个系数（2026-12-14 用户拍板 1.1）。
         # 改成跟着射程走之后，`edge_break` 退化成「取不到射程时的兜底值」。
         self.edge_reach_k = float(cb.get("hold_edge_reach_k", 1.1))
+        # 解除回撤距离 = 红区 × 这个系数（2026-12-14 用户拍板 1.3）。
+        # 写死 200 是 95 射程时代（brk 83）留下的值：那时间隔 117px，现在 brk 143
+        # 时间隔只有 57px，多退的 60px 全变成白走的路。1.3 → 143×1.3 = 186，
+        # 间隔 43px，比坐标实测抖动（卷轴模式 2~4px）宽一个量级，够防抖。
+        self.edge_resume_k = float(cb.get("hold_edge_resume_k", 1.3))
         if self.drift_resume >= self.drift_break:
             self.drift_resume = self.drift_break * 0.5
             self.log("[位置] hold_drift_resume(%.0f) ≥ break(%.0f)，无滞回，按 ½ 处理"
@@ -1537,8 +1544,18 @@ class CombatFSM:
         # `_retreat_from_edge` / `_pos_blocked` 的注释）：
         #   富余量 = 目标点比「安全线 resume」再往里站多少
         #   宽容   = 与 `walk_to_x(tolerance=...)` 同一个量
-        self.retreat_pad = 32.0
+        # 2026-12-14：富余量从 32 降到 12（= 宽容）。`_pos_blocked` 的解除条件
+        # 后来补上了 `- retreat_tol` 容差，32 就是纯多走的 20px —— 212px 的回撤
+        # 里有 10% 是白走的。
+        self.retreat_pad = 12.0
         self.retreat_tol = 12.0
+        # 上一拍回撤没到位时记下目标（2026-12-14）。下一拍遇到同一目标就先跳一步：
+        # 被怪顶着走实测只有 43px/s（1.5s 只走 65px），纯走路两拍都追不上。
+        self._retreat_miss_target = None
+        # 这一次「进红区 → 解除」的撤退序列里已经跳过没有（2026-12-14）。
+        # 只允许跳一次：跳完还没到位说明不是「被怪顶住」而是别的原因（窄台、
+        # 另一侧有墙），继续跳只会一路弹到平台另一头。
+        self._hop_used = False
         self._floor_last = None         # 掉层观测：(platform_id, y) 上一拍
         # 掉层日志的落差门限（2026-12-12）：原来是 16px（一格），可 101030404 这张图
         # **相邻台层距就是 32px**（实测 P1→P2 34、P2→P3 35、P5→P6 32）—— 也就是每次
@@ -2034,8 +2051,13 @@ class CombatFSM:
         return ws
 
     # ---------------------------------------------------------------- §5 状态分发
-    def _edge_guard(self, ws: WorldState) -> bool:
-        """临边/偏桩守卫的统一入口（2026-12-14）。返回 True = 已回撤，调用方必须 return。
+    def _edge_guard(self, ws: WorldState, strict: bool = False) -> bool:
+        """临边/偏桩守卫的统一入口（2026-12-14）。返回 True = 调用方必须 return。
+
+        `strict` 由**攻击态**传 True（2026-12-14）：站在红区里、但恰好解不出平台
+        （`node is None`，掉层瞬间 / 坐标坏帧）时，攻击态必须先松手退出，哪怕退不
+        了 —— 否则会继续在台边挥刀。而 `_t_patrol`/`_t_approach` 必须放行，否则
+        每拍被拦在门口，既不回撤也不巡逻、也不打怪，一直愣到 stuck 3.5s。
 
         原来这套判断只在 `_t_patrol` / `_t_approach` 的**盒里有怪**分支、以及
         `_t_attack` 里各写一遍，盒里没怪时一处都不判。实战掉层路径正是这样：
@@ -2056,8 +2078,13 @@ class CombatFSM:
         node = self.platform_node(self.platform_of(ws))
         if not self._pos_blocked(ws, node):
             return False
-        self._retreat_from_edge(ws, node)
-        return True
+        # 透传回撤结果（2026-12-14）：原来无条件 `return True`，而
+        # `_retreat_from_edge` 在 `node is None`（掉层瞬间 / 坐标解不出平台）时
+        # 什么都不做直接返回 False —— 于是 `_t_patrol` 第一行就被拦下，
+        # 既不回撤、也不打怪、也不巡逻，一直愣到 stuck 3.5s 才脱困。
+        if self._retreat_from_edge(ws, node):
+            return True
+        return bool(strict)
 
     def _t_patrol(self, ws: WorldState) -> None:
         # 位置安全门先行（2026-12-14）：**不管盒里有没有怪**都要判。
@@ -2868,6 +2895,8 @@ class CombatFSM:
         if self._pos_guard:
             if back:
                 self._pos_guard = False
+                # 退出危险区才允许下一次撤退再跳（2026-12-14）
+                self._hop_used = False
                 self.log("[位置] 回到安全区（%s），可以重新开打" % detail)
         elif out:
             self._pos_guard = True
@@ -2896,9 +2925,13 @@ class CombatFSM:
         整台永远是红区、永远不攻击（本图 24 个平台里 20 个窄于 300px）。
         0.30 / 0.45 保证「平台中心一定算安全」。
 
-        `rsm` 一起跟随（`max(edge_resume, brk × 1.35)`）：只抬 brk 不抬 rsm 时，
+        `rsm` 一起跟随（`brk × edge_resume_k`，默认 1.3）：只抬 brk 不抬 rsm 时，
         远程技能（reach 260 → brk 286）会出现 rsm 200 < brk，滞回被下面的兜底
         压成 2px，回撤一触发就反复重置、原地鬼畜。
+
+        **`edge_resume` 现在是兜底值，不再参与正常路径**（2026-12-14）：写死 200
+        是 brk 83 时代的值，brk 涨到 143 后间隔仍有 57px，但那 17px 富余全是白走
+        的路（回撤距离 212px 里 8%）。跟着 brk 走之后，射程再变也不会错位。
         """
         w = max(1.0, float(node.x_max) - float(node.x_min))
         try:
@@ -2908,7 +2941,10 @@ class CombatFSM:
         # 取不到射程（技能库缺失）才退回写死的 edge_break，正常路径不走这里
         base = reach * self.edge_reach_k if reach > 0.0 else self.edge_break
         brk = min(base, 0.30 * w)
-        rsm = min(max(self.edge_resume, brk * 1.35), 0.45 * w)
+        if reach > 0.0:
+            rsm = min(brk * self.edge_resume_k, 0.45 * w)
+        else:
+            rsm = min(max(self.edge_resume, brk * self.edge_resume_k), 0.45 * w)
         if rsm <= brk + 2.0:          # 极窄台（<20px）兜底，别让 break ≥ resume
             rsm = brk + 2.0
         return max(4.0, brk), rsm
@@ -2955,6 +2991,32 @@ class CombatFSM:
             else:
                 target, tag = float(node.x_max) - rsm - pad, "往右内侧"
             target = min(max(target, float(node.x_min) + 1.0), float(node.x_max) - 1.0)
+            # 上一拍没到位 → 这一拍起手先跑跳一步（2026-12-14 用户拍板）。
+            #
+            # 为什么不是单纯拉长超时：被怪顶着走实测只有 43px/s（日志 12:25:28
+            # 1.5s 只走 65px），把超时拉到 3.2s 等于原地多挨三四下撞；跑跳一次
+            # 横移 56~70px，还能躲开贴脸怪的一次冲撞。
+            #
+            # 三个前置条件都要满足：
+            #   ① 同一目标（±24px）—— 换了平台 / 换了边就别跳，方向可能是反的；
+            #   ② 还差 60px 以上 —— 快到了就老实走，别冲过头；
+            #   ③ 内侧还有 80px 富余 —— 跳完会再往前飞 60，另一侧边缘撞不得。
+            ti = round(target)
+            prev = self._retreat_miss_target
+            if (prev is not None and abs(ti - prev) <= 24.0
+                    and abs(target - px) >= 60.0):
+                far = float(node.x_max) if target > px else float(node.x_min)
+                room = abs(far - target)
+                if room >= 80.0 and not self._hop_used:
+                    self._hop_used = True
+                    self.log("[位置] 回撤跳一步（上一拍未到位，还差 %.0fpx）" % abs(target - px))
+                    self.motion.jump_step(
+                        "right" if target > px else "left",
+                        get_player_y=self.get_player_y,
+                        get_player_x=self.get_player_x)
+                    nx = self.get_player_x()
+                    if nx is not None:
+                        px = float(nx)
         t0 = time.perf_counter()
         ok = self.motion.walk_to_x(
             target, self.get_player_x,
@@ -2974,6 +3036,9 @@ class CombatFSM:
                        % (target, px, tag, brk, rsm, dt, "" if ok else " 未到位"),
                        every=1.0)
         self._watch_stuck(ws, want_move=True)
+        # 记下这一拍是否走到位，供下一拍决定要不要起手跳（见上面注释）。
+        # 跳出一次后就清标记，避免每拍都跳、一路弹跳出门。
+        self._retreat_miss_target = None if ok else round(target)
         return ok
 
     def _t_attack(self, ws: WorldState) -> None:
@@ -2987,7 +3052,7 @@ class CombatFSM:
         #     并且它带 `_TRANSIT_PHASES` 放行 —— 原来这块没判换层，跳台/爬绳中途被撞
         #     会调 `walk_to_x` 把换层动作打断。
         #     实测不会误判卡死：回撤单次上限 1.5s，而 `_watch_stuck` 的 `stuck_sec` 是 3.5s。
-        if self._edge_guard(ws):
+        if self._edge_guard(ws, strict=True):
             self.enter(BotState.PATROLLING)
             return
         # 0.5) **后摇里不做任何决策**（2026-12-11 用户拍板 2，删「刚出刀就退态」）。
@@ -3200,7 +3265,12 @@ class CombatFSM:
                                every=3.0)
             return
         self._watch_stuck(ws, want_move=True)
-        if self.state is BotState.APPROACHING and not ok:
+        # 走完一律回巡逻（2026-12-14）。原来只在 `not ok` 时退，`ok=True` 时留在
+        # APPROACHING —— 而目标点被 `_approach_margin` 夹在离台边 `brk+tol` 处，
+        # 怪要是站在台边（够不着），下一拍 `walk_to_x` 发现「已到位」立刻返回
+        # ok=True，于是每拍 0.00s 空转、一刀不出，直到 stuck 3.5s。
+        # 退出去让 `_t_patrol`/`_should_approach` 重新判，比死等在 APPROACHING 强。
+        if self.state is BotState.APPROACHING:
             self.enter(BotState.PATROLLING)
 
     def _approach_margin(self, ws: WorldState) -> int:

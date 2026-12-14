@@ -1691,17 +1691,22 @@ def _test_states(ck: Check) -> None:
     # 期望值跟着技能表算，换技能不会变成假失败。
     _reach4 = fsmP.attack_reach_x()
     _exp_b4 = min(_reach4 * fsmP.edge_reach_k, 0.30 * 400.0)
-    ck(abs(_bP4 - _exp_b4) < 0.01 and abs(_rP4 - 180.0) < 0.01,
-       "400 宽台生效 %.0f/180（红区=射程%.0f×%.1f，被 0.30×宽 收窄）"
-       % (_exp_b4, _reach4, fsmP.edge_reach_k), (_bP4, _rP4))
+    # resume 也改成跟随 break（2026-12-14）：brk × edge_resume_k，再被 0.45×宽 收窄。
+    # 写死 200 是 brk 83 时代的值，brk 143 时多退的 60px 全是白走的路。
+    _exp_r4 = min(_exp_b4 * fsmP.edge_resume_k, 0.45 * 400.0)
+    ck(abs(_bP4 - _exp_b4) < 0.01 and abs(_rP4 - _exp_r4) < 0.01,
+       "400 宽台生效 %.0f/%.0f（红区=射程%.0f×%.1f，resume=break×%.1f，都被 0.30/0.45×宽 收窄）"
+       % (_exp_b4, _exp_r4, _reach4, fsmP.edge_reach_k, fsmP.edge_resume_k),
+       (_bP4, _rP4))
     ck(fsmP._pos_blocked(_wg(10.0, pid=5)) is True,
        "距平台左边 10px < break %.0f → 松手（防被顶下平台）" % _bP4, fsmP._pos_guard)
     ck(fsmP._rel_cnt.get("plat_edge") == 1, "放键原因 plat_edge 进统计",
        dict(fsmP._rel_cnt))
     ck(fsmP._pos_blocked(_wg(100.0, pid=5)) is True,
-       "回到 100px（< resume 180）仍不安全 → 继续撤退（滞回）", fsmP._pos_guard)
+       "回到 100px（< resume %.0f）仍不安全 → 继续撤退（滞回）" % _exp_r4,
+       fsmP._pos_guard)
     ck(fsmP._pos_blocked(_wg(190.0, pid=5)) is False,
-       "回到 190px ≥ resume 180 → 解除", fsmP._pos_guard)
+       "回到 190px ≥ resume %.0f → 解除" % _exp_r4, fsmP._pos_guard)
 
     # 宽台「追怪↔回撤」抽搐回归 + full 模式临边保护（2026-12-14 用户实机报的）
     #   1187 宽台、近战 95：原来 break=150 而落点被 `_approach_margin` 封顶 60 →
@@ -1766,9 +1771,15 @@ def _test_states(ck: Check) -> None:
     okR = fsmR._retreat_from_edge(_wg(130.0, pid=9))
     ck(okR is True and bool(_calls), "临边后真的调走位回撤（不是只松手罚站）", _calls)
     _tx, _kw = _calls[-1]
-    ck(abs(_tx - 68.0) < 0.6,
-       "136 宽台靠右（离边 6px）→ 退到 右内侧 resume 61.2 + pad 6.8，目标≈68",
-       _tx)
+    # 期望值按公式现算（2026-12-14 改口径）：resume 跟随 break、pad 收敛到 tolerance。
+    # 136 台：break=0.30×136=40.8、resume=40.8×1.3=53.0、pad=min(12, 68-53.0)=12
+    # → 目标 = 136 - 53.0 - 12 = 71.0
+    _brk9, _rsm9 = fsmR._edge_limits(SimpleNamespace(x_min=0.0, x_max=136.0))
+    _pad9 = max(0.0, min(fsmR.retreat_pad, 68.0 - _rsm9))
+    _exp_t9 = 136.0 - _rsm9 - _pad9
+    ck(abs(_tx - _exp_t9) < 0.6,
+       "136 宽台靠右（离边 6px）→ 退到 右内侧 resume %.1f + pad %.1f，目标≈%.0f"
+       % (_rsm9, _pad9, _exp_t9), _tx)
     ck(_kw.get("interrupt") is None,
        "回撤 interrupt=None（盒里有怪也不许打断，否则一步都退不回去）", _kw)
     ck(_kw.get("platform_bounds") == (0.0, 136.0), "回撤带平台边界", _kw)
@@ -1791,10 +1802,58 @@ def _test_states(ck: Check) -> None:
     _qok = []
     fsmQ.motion.walk_to_x = lambda tx, *a, **k: (_qok.append(float(tx)), True)[1]
     ck(fsmQ._pos_blocked(_wg(6.0, pid=11)) is True,
-       "1187 宽台离边 6px < break 150 → 松手走位", fsmQ._pos_guard)
+       "1187 宽台离边 6px < break %.0f → 松手走位"
+       % fsmQ._edge_limits(_nQ)[0], fsmQ._pos_guard)
     fsmQ._retreat_from_edge(_wg(6.0, pid=11), _nQ)
-    ck(abs(_qok[-1] - 232.0) < 0.6,
-       "宽台回撤目标 = 边 + resume 200 + pad 32 = 232（不再压线）", _qok)
+    _exp_rQ, _exp_pQ = fsmQ._edge_limits(_nQ)[1], fsmQ.retreat_pad
+    ck(abs(_qok[-1] - (_exp_rQ + _exp_pQ)) < 0.6,
+       "宽台回撤目标 = 边 + resume %.0f + pad %.0f = %.0f（不再压线）"
+       % (_exp_rQ, _exp_pQ, _exp_rQ + _exp_pQ), _qok)
+
+    # 解不出平台时的两条出口（2026-12-14）：
+    #   原来 `_edge_guard` 无条件 return True，而 `_retreat_from_edge` 在 node None
+    #   时什么都不做直接 False —— `_t_patrol` 第一行就被拦，既不回撤也不巡逻，
+    #   一直愣到 stuck 3.5s。现在：攻击态必须退出（strict），巡逻放行。
+    fsmE2, _bE2, dE2, _pE2 = _mk_fsm(attack_mode="hold")
+    fsmE2.log = lambda s: None
+    fsmE2.mode = "platform"
+    fsmE2.anchor = None
+    fsmE2.topo = SimpleNamespace(_by_id={})
+    fsmE2._pos_guard = True                 # 已经在危险区里
+    _wsE = _wg(20.0, pid=99)                # 平台不存在 → platform_node 返回 None
+    ck(fsmE2._edge_guard(_wsE, strict=True) is True,
+       "解不出平台：攻击态仍必须退出（不许继续在台边挥刀）", None)
+    ck(fsmE2._edge_guard(_wsE, strict=False) is False,
+       "解不出平台：巡逻放行（否则 _t_patrol 每拍被拦、愣到 stuck）", None)
+
+    # 回撤跳一步（2026-12-14 用户拍板）：被怪顶住时实测只有 43px/s，
+    # 1.5s 走不完 200px，用跑跳（横移 56~70px）补，但一次撤退只跳一次。
+    fsmH, _bH, dH, _pH = _mk_fsm(attack_mode="hold")
+    fsmH.log = lambda s: None
+    fsmH.mode = "platform"
+    fsmH.anchor = None
+    _nH = SimpleNamespace(x_min=0.0, x_max=966.0)
+    fsmH.topo = SimpleNamespace(_by_id={13: _nH})
+    fsmH._atk_down = True
+    fsmH._atk_t0 = time.perf_counter()
+    _hops: list = []
+    fsmH.motion.jump_step = lambda d, **k: (_hops.append(d), True)[1]
+    fsmH.motion.walk_to_x = lambda tx, *a, **k: False    # 模拟被怪顶着走不到位
+    _brkH, _rsmH = fsmH._edge_limits(_nH)
+    _tH = _rsmH + fsmH.retreat_pad
+    ck(fsmH._retreat_from_edge(_wg(20.0, pid=13), _nH) is False,
+       "回撤没走到位 → 返回 False（供 _edge_guard 决定是否放行巡逻）", _hops)
+    ck(_hops == [], "第一次回撤不跳（还没有失败记录）", _hops)
+    ck(fsmH._retreat_miss_target == round(_tH),
+       "没到位时记下目标 %.0f 供下一拍判" % _tH, fsmH._retreat_miss_target)
+    fsmH._retreat_from_edge(_wg(20.0, pid=13), _nH)
+    ck(_hops == ["right"],
+       "同目标 + 还差 %.0fpx（≥60）→ 起手往内侧跳一步" % abs(_tH - 20.0), _hops)
+    fsmH._retreat_from_edge(_wg(20.0, pid=13), _nH)
+    ck(_hops == ["right"], "一次撤退序列只跳一次（防一路弹到平台另一头）", _hops)
+    fsmH._pos_guard = True
+    fsmH._pos_blocked(_wg(_rsmH + 30.0, pid=13), _nH)
+    ck(fsmH._hop_used is False, "回到安全区 → 跳跃额度复位", fsmH._hop_used)
 
     # 窄台把 pad 夹住 → 目标落在**平台中心**；walk 差 12px 停下也必须解除守卫
     fsmZ, _bZ, dZ, _pZ = _mk_fsm(attack_mode="hold")
