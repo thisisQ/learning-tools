@@ -1848,6 +1848,79 @@ def _test_states(ck: Check) -> None:
     ck(fsmW._pos_blocked(_wg(45.0, pid=12), _nW) is True,
        "传入 1187 宽台 → 按宽台判（margin 45 < 150 临边）", fsmW._pos_guard)
 
+    # ---- 临边守卫提到状态机入口（2026-12-14 用户复核第 1 条 + 第 2 条后半）
+    #
+    # 真实掉层路径：`ATTACKING` 挨一撞进红区 → `_t_attack` 判到 → `enter(PATROLLING)`
+    # → 下一拍怪已经出盒（被打死/被撞开）→ 原 `_t_patrol` 只在 `can_reach()` 分支里
+    # 判临边，直接跳过去追怪 / 原地 DWELLING，人留在红区里等下一撞。
+    # `_t_approach` 更糟：`can_reach()` 为 False 时直接 `walk_to_x` 追怪，全程不看 guard。
+    def _mk_g(pos: float, pid: int, x_max: float = 1187.0):
+        f, _b, _d, _p = _mk_fsm(attack_mode="hold")
+        f.log = lambda s: None
+        f.mode = "platform"
+        f.anchor = None
+        f.topo = SimpleNamespace(_by_id={pid: SimpleNamespace(x_min=0.0, x_max=x_max)})
+        calls = []
+        f.motion.walk_to_x = lambda tx, *a, **k: (calls.append(float(tx)), True)[1]
+        f._watch_stuck = lambda *a, **k: None
+        return f, calls
+
+    def _ws_at(x: float, pid: int, y: float = 0.0):
+        return WorldState(now=time.perf_counter(), world_pos=(float(x), y),
+                          player_xy=(160.0, 398.0), platform_id=pid,
+                          player_found=True)
+
+    _ws_nm = _ws_at(6.0, 21)
+    ck(_ws_nm.can_reach() is False, "前置：这拍盒里真的没怪", _ws_nm.can_reach())
+
+    fsmPT, _pt = _mk_g(6.0, 21)
+    _pt_tick = []
+    fsmPT.patrol.tick = lambda ws: _pt_tick.append(1)
+    fsmPT.patrol.phase = PatrolPhase.OBSERVE
+    fsmPT._t_patrol(_ws_nm)
+    ck(bool(_pt), "_t_patrol 盒里没怪也回撤（原来跳过 → 站在红区等下一撞）", _pt)
+    ck(not _pt_tick, "回撤那一拍不许再让巡逻 tick 把人拉走", _pt_tick)
+
+    fsmAP, _ap = _mk_g(6.0, 21)
+    fsmAP.patrol.phase = PatrolPhase.OBSERVE
+    fsmAP._t_approach(_ws_nm)
+    ck(bool(_ap), "_t_approach 盒里没怪也回撤（原来带着 guard 去追怪，越追越靠边）", _ap)
+
+    fsmAK, _ak = _mk_g(6.0, 21)
+    fsmAK.attack_cd_until = 0.0
+    fsmAK._t_attack(_ws_nm)
+    ck(bool(_ak), "_t_attack 判到临边当拍就回撤（原来等下一拍，抢不回那 1 帧）", _ak)
+    ck(fsmAK.state is BotState.PATROLLING, "当拍回撤后仍退回 PATROLLING", fsmAK.state)
+
+    # 换层阶段必须放行：`walk_to_x` 会把跳台/爬绳打断
+    fsmTG, _tg = _mk_g(6.0, 21)
+    fsmTG.patrol.phase = PatrolPhase.EXECUTE
+    ck(fsmTG._edge_guard(_ws_nm) is False and not _tg,
+       "换层阶段（EXECUTE）不判临边，免得把跳台打断", (fsmTG.patrol.phase, _tg))
+
+    # 掉层遥测：撤退中（guard=1）掉层必须留证据，计划内走位仍不吵
+    def _mk_f(pid_seq):
+        f, _c = _mk_g(0.0, 21)
+        logs = []
+        f.log = logs.append
+        f.state = BotState.PATROLLING
+        return f, logs
+
+    fsmFD, _fdlog = _mk_f(None)
+    fsmFD._pos_guard = True
+    fsmFD._watch_floor(_ws_at(0.0, 31))
+    fsmFD._watch_floor(_ws_at(300.0, 32, y=200.0))
+    ck(any("疑似掉层" in s for s in _fdlog),
+       "撤退中（guard=1）掉层必须留日志（原来被 PATROLLING 直接吞掉）", _fdlog)
+
+    fsmFN, _fnlog = _mk_f(None)
+    fsmFN._pos_guard = False
+    fsmFN._retreat_t = -1e9
+    fsmFN._watch_floor(_ws_at(0.0, 31))
+    fsmFN._watch_floor(_ws_at(300.0, 32, y=200.0))
+    ck(not any("疑似掉层" in s for s in _fnlog),
+       "计划内巡逻下台仍不记（不制造噪声）", _fnlog)
+
     # 回撤日志 1s 限流（卡死那 27 分钟 747 条全是这一句，把现场冲干净了）
     fsmL, _bL, dL, _pL = _mk_fsm(attack_mode="hold")
     _llogs: list = []
