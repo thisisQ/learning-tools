@@ -661,11 +661,37 @@ class MobTracker:
                     eff += self.side_pen
             return float(c.density) * self.density_w - eff
 
+        # ---- 盒内选边：身后怪明显更多时优先转身（2026-12-14 用户要求）
+        #
+        # 原来 `reach` 把「前盒」和「只需转身」拆成 0 / 1 两档且是**硬档位** ——
+        # 前盒只要有 1 只，身后回身盒里扎堆好几只也永远轮不到，人只会朝怪少的那边砍。
+        # 现在先数两边的数量，身后要**多出 2 只**才把档位对调：
+        #   · 差 1 只就翻脸，怪一走位（1:2 → 2:1）就来回转身，每次转身都断一套连招；
+        #   · 前盒一只都没有（n_front == 0）时不动档位，原排序自然选回身盒那只 ——
+        #     不需要额外兜底分支，`prefer_rear` 恒 False 时 rear 档仍是 1 档。
+        # 前盒与回身盒**天然互斥**：`snapshot()` 里 `needs_turn` 只在 `not in_range`
+        # 时才计算，所以两边直接数，不会有怪被算两次。
+        # 数量只统计**新鲜候选**（`cands` 已过 require_fresh + 同层 + 平台过滤），
+        # 拿全量 `tracks` 会把尸体和上层平台的怪算进「对面有多少」。
+        n_front = sum(1 for c in cands if c.is_in_attack_range)
+        n_rear = sum(1 for c in cands if c.needs_turn)
+        prefer_rear = (n_front > 0 and n_rear >= n_front + 2)
+        if prefer_rear:
+            st["rear_win"] = 1
+            st["n_front"] = n_front
+            st["n_rear"] = n_rear
+
         def key(c: MonsterTarget):
             # 02 §6.2：能直接打 > 只需转身 > 其它。**这一档永远是第一优先** ——
             # 密度只在同档候选之间分胜负，否则「远处 3 只扎堆」会压过「前盒里 1 只」，
             # 变成明明能打却转头去追，主动造空挥。
-            reach = 0 if c.is_in_attack_range else (1 if c.needs_turn else 2)
+            # 唯一的例外是上面那条「身后多 2 只」：此时把两档对调，让转身分支胜出。
+            if c.is_in_attack_range:
+                reach = 1 if prefer_rear else 0
+            elif c.needs_turn:
+                reach = 0 if prefer_rear else 1
+            else:
+                reach = 2
             return (reach, -_score(c))
 
         best = min(cands, key=key)
@@ -687,6 +713,14 @@ class MobTracker:
                     continue
                 if (not (c.is_in_attack_range or c.needs_turn)
                         and (best.is_in_attack_range or best.needs_turn)):
+                    st["drop"] = 1
+                    break
+                # **档位逆转让位**（2026-12-14）：身后怪已经多到把档位对调，
+                # 锁着的前盒那只必须让出来。不能指望下面的「分数让位」——
+                # `_score()` 里身后目标恒吃 `side_pen +150`，rear 的分数永远
+                # 低于前盒，`preempt` 这条路走不通；不加这条，转身要等锁过期
+                # （`hold_sec`）才发生，等于改了 key 也没用。
+                if prefer_rear and c.is_in_attack_range and best.needs_turn:
                     st["drop"] = 1
                     break
                 if (best.track_id != c.track_id

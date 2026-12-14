@@ -2793,7 +2793,11 @@ class CombatFSM:
             out, back = d > self.drift_break, d <= self.drift_resume
             reason, detail = "out_of_anchor", "偏离桩位 %.0fpx" % d
             brk, rsm = self.drift_break, self.drift_resume
-        elif self.mode == "platform":
+        elif self.mode in ("platform", "full"):
+            # 2026-12-14：`full` 模式原来落到下面的 `else: return False` —— 全图模式
+            # 等于完全关掉了临边保护，宽台上照样会被怪顶出平台掉下去。全图模式本来
+            # 就是逐平台巡逻，`platform_of()` / `platform_node()` 与平台模式同源，
+            # 下游 `_retreat_from_edge()` 也不卡 `mode`，这里放开即可共用同一套保护。
             node = node if node is not None else self.platform_node(self.platform_of(ws))
             if node is None:
                 return self._pos_guard
@@ -2824,11 +2828,30 @@ class CombatFSM:
         本图 24 个平台里 20 个窄于 300px，中心离边 ≤ 145px —— 按 150 判「临边」
         等于那些台**永远不安全、永远不攻击**，比掉下去更糟。
         0.30 / 0.45 两个系数保证「平台中心一定算安全」，而 1187px 以上那种真会
-        掉下去的大台仍然跑满 150/200（实测算例：54→16/24，136→41/61，1187→150/200）。
+        掉下去的大台才会跑满 150/200 的宽度上限（实测算例：54→16/24，136→41/61）。
+        注意宽度只是**第一道**上限，hold 模式下还会被射程再压一次，所以 1187 宽台
+        实际是 83/200，不是 150/200 —— 见下面的第二道。
+
+        **红区还要再被当前技能射程压一道**（2026-12-14，抽搐根因）：
+        宽台 `brk=150`、近战 `reach_x=95` —— 站不进 150 就打不到台边那只怪，于是
+        「追到 60 → 撞红区 → 退回 232 → 够不着又追」来回抽搐。贴射程的落点才是
+        唯一同时满足「站得住」和「打得到」的位置，所以 hold 模式下红区最多压到
+        `reach - retreat_tol`（留出 `walk_to_x` 的停止容差，免得落在线上算越界）。
+        下限取原值一半：百裂拳这种 74 射程的技能不能把人贴到悬崖上。
+
+        只压 `brk`、不压 `rsm`：`rsm` 只在**真触发**回撤时决定退多深，退深一点只是
+        多走两步；而 `_approach_margin` 停在 `brk + retreat_tol`，不会再把落点送进
+        红区，抽搐不会重现。
         """
         w = max(1.0, float(node.x_max) - float(node.x_min))
         brk = min(self.edge_break, 0.30 * w)
         rsm = min(self.edge_resume, 0.45 * w)
+        try:
+            reach = float(self.attack_reach_x())
+        except Exception:
+            reach = 0.0
+        if reach > 0.0 and self.attack_mode == "hold":
+            brk = max(min(brk, reach - self.retreat_tol), 0.5 * brk)
         if rsm <= brk + 2.0:          # 极窄台（<20px）兜底，别让 break ≥ resume
             rsm = brk + 2.0
         return max(4.0, brk), rsm
@@ -3128,11 +3151,20 @@ class CombatFSM:
         追过去的落点本身就是危险点。
         **不动全局 `walk.safe_margin`**：`motion.climb_ladder` 读全局值夹起跳线，
         全局改大会把窄台斜跳夹死（P4 110px 台踩过这个坑）。
+
+        **hold 模式取消 60 封顶**（2026-12-14）：红区已被射程压到 `brk`（见
+        `_edge_limits`），这里若还封顶 60，落点 60 < brk → 每追一次就撞一次红区，
+        正是「追怪↔回撤」抽搐的那一半原因。改成 `brk + retreat_tol`：
+        `walk_to_x` 离目标 12px 就算到位，目标压在 `brk` 上时会停到 `brk-12`
+        又越界，加一个容差正好抵消。tap 模式不按 hold 打，保持原封顶。
         """
         node = self.platform_node(self.platform_of(ws))
         if node is None:
             return 25
-        return int(min(self._edge_limits(node)[0], 60.0))
+        brk = self._edge_limits(node)[0]
+        if self.attack_mode == "hold":
+            return int(brk + self.retreat_tol)
+        return int(min(brk, 60.0))
 
     def _t_attack_only(self, ws: WorldState) -> None:
         """原地炮台：不巡逻，只打贴脸的怪。"""

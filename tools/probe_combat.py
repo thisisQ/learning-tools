@@ -1050,6 +1050,49 @@ def _test_states(ck: Check) -> None:
     except Exception as e:                                  # noqa: BLE001
         ck(False, "tracker inf 距离用例没跑起来: %s" % e)
 
+    # ⑥ 朝向：身后怪多 2 只才转身（2026-12-14 用户要求）
+    #    原来 `reach` 档位是硬的：前盒只要有 1 只，身后回身盒里扎堆的怪永远轮不到，
+    #    人只会朝怪少的那边砍。现在 `n_rear >= n_front + 2` 才把两档对调 ——
+    #    差 1 只就翻脸的话，怪一走位（1:2 → 2:1）就来回转身，每次转身都断一套连招。
+    #    前盒一只都没有时不动档位，原排序自然选回身盒，不需要额外分支。
+    try:
+        from core.matcher import Detection
+        from core.tracker import MobTracker
+        FR = (740.0, 360.0, 1000.0, 520.0)      # 前盒（人朝右）
+        RR = (300.0, 360.0, 640.0, 520.0)       # 回身盒
+        F1 = (800, 380, 34, 34)                 # 前盒里那只的框
+        R1 = (500, 380, 34, 34)                 # 回身盒里那只的框
+
+        def _pick(n_front, n_rear, tk=None):
+            tk = tk if tk is not None else MobTracker({})
+            boxes = [F1] * n_front + [R1] * n_rear
+            dets = [Detection(mob_id=100101, name="m%d" % i, box=b,
+                              score=0.9, corr=0.99, block="")
+                    for i, b in enumerate(boxes)]
+            tk.step(dets, ts=time.perf_counter(), full_scan=True)
+            return tk, tk.pick_target(player_pos=(700.0, 400.0), facing=1,
+                                      attack_rect=FR, rear_rect=RR,
+                                      include_out_of_range=True)
+
+        _tk, _p = _pick(1, 2)
+        ck(_p is not None and not _p.needs_turn,
+           "1 前 2 后 → 差 1 只不转身，继续打前盒", _p and (_p.needs_turn, _p.distance))
+        _tk, _p = _pick(1, 3)
+        ck(_p is not None and _p.needs_turn,
+           "1 前 3 后 → 差 2 只，切回身盒优先", _p and (_p.needs_turn, _p.distance))
+        _tk, _p = _pick(0, 1)
+        ck(_p is not None and _p.needs_turn,
+           "前面一只都没有、身后 1 只 → 兜底仍会转身", _p and (_p.needs_turn, _p.distance))
+        # Hold 锁的档位逆转让位：不加这条，转身要等 `hold_sec` 过期才发生，
+        # 而 `_score()` 里身后目标恒吃 side_pen +150，走「分数让位」永远轮不到。
+        _tk, _p1 = _pick(1, 2)
+        _tk2, _p2 = _pick(1, 3, tk=_tk)
+        ck(_p1 is not None and not _p1.needs_turn and _p2 is not None and _p2.needs_turn,
+           "锁着前盒时身后涨到 3 只 → 让位转身（不吃 hold 锁）",
+           (_p1 and _p1.needs_turn, _p2 and _p2.needs_turn))
+    except Exception as e:                                  # noqa: BLE001
+        ck(False, "朝向用例没跑起来: %s" % e)
+
     # 15) 自身误检过滤（2026-12-11 下午，用户穿白装的实机录像）
     #     连续录 100s / 500 帧：与玩家框 IoU≥0.35 的检测 68 次，最高分 0.939，
     #     看图确认框住的正是用户自己的白衣服身体（蓝蜗牛42/花蘑菇14/木妖4…）。
@@ -1642,16 +1685,51 @@ def _test_states(ck: Check) -> None:
     fsmP._atk_t0 = time.perf_counter()
     dP.clear()
     _bP4, _rP4 = fsmP._edge_limits(SimpleNamespace(x_min=0.0, x_max=400.0))
-    ck(abs(_bP4 - 120.0) < 0.01 and abs(_rP4 - 180.0) < 0.01,
-       "400 宽台生效 120/180（150/200 被宽度收住）", (_bP4, _rP4))
+    # 2026-12-14：break 还要被**当前技能射程**压一道。宽台上近战 reach=95 而
+    # break=150，站不进 150 就打不到台边那只怪 → 追怪↔回撤来回抽搐。所以
+    # break = max(min(宽度上限, reach - 容差), 原值一半)。400 台上 0.30×宽=120
+    # 先被 reach-12 压到 83。期望值跟着技能表算，换技能不会变成假失败。
+    _reach4 = fsmP.attack_reach_x()
+    _exp_b4 = max(min(120.0, _reach4 - fsmP.retreat_tol), 60.0)
+    ck(abs(_bP4 - _exp_b4) < 0.01 and abs(_rP4 - 180.0) < 0.01,
+       "400 宽台生效 %.0f/180（宽度先收，break 再被射程 reach=%.0f 压到 reach-12）"
+       % (_exp_b4, _reach4), (_bP4, _rP4))
     ck(fsmP._pos_blocked(_wg(10.0, pid=5)) is True,
-       "距平台左边 10px < break 120 → 松手（防被顶下平台）", fsmP._pos_guard)
+       "距平台左边 10px < break %.0f → 松手（防被顶下平台）" % _bP4, fsmP._pos_guard)
     ck(fsmP._rel_cnt.get("plat_edge") == 1, "放键原因 plat_edge 进统计",
        dict(fsmP._rel_cnt))
     ck(fsmP._pos_blocked(_wg(100.0, pid=5)) is True,
        "回到 100px（< resume 180）仍不安全 → 继续撤退（滞回）", fsmP._pos_guard)
     ck(fsmP._pos_blocked(_wg(190.0, pid=5)) is False,
        "回到 190px ≥ resume 180 → 解除", fsmP._pos_guard)
+
+    # 宽台「追怪↔回撤」抽搐回归 + full 模式临边保护（2026-12-14 用户实机报的）
+    #   1187 宽台、近战 95：原来 break=150 而落点被 `_approach_margin` 封顶 60 →
+    #   追到 60 撞红区 → 退回 232 → 够不着又追回去，每趟白走 172px。
+    #   现在 break 被压到 reach-12，落点 = break + 容差，正好停在红区外。
+    #   顺带覆盖 `full` 模式 —— 原来那里落到 `else: return False`，全图等于没保护。
+    fsmW, _bW, dW, _pW = _mk_fsm(attack_mode="hold")
+    fsmW.log = lambda s: None
+    fsmW.mode = "full"
+    fsmW.anchor = None
+    _wide = SimpleNamespace(x_min=-500.0, x_max=687.0)      # 1187 宽
+    _wpid = 7
+    fsmW.topo = SimpleNamespace(_by_id={_wpid: _wide})
+    _bw, _rw = fsmW._edge_limits(_wide)
+    _exp_bw = max(min(150.0, 0.30 * 1187.0, fsmW.attack_reach_x() - fsmW.retreat_tol),
+                  0.5 * min(150.0, 0.30 * 1187.0))
+    ck(abs(_bw - _exp_bw) < 0.01,
+       "1187 宽台 break 被射程压到 %.0f（原 150，resume 仍 %.0f）" % (_bw, _rw),
+       (_bw, _rw))
+    ck(fsmW._pos_blocked(_wg(-500.0 + 10.0, pid=_wpid)) is True,
+       "全图模式（full）也进临边保护（原来直接 return False）", fsmW._pos_guard)
+    ck(fsmW._pos_blocked(_wg(-500.0 + 232.0, pid=_wpid)) is False,
+       "回撤到 232（≥ resume-容差）→ 解除守卫", fsmW._pos_guard)
+    _mw = fsmW._approach_margin(_wg(-500.0 + 400.0, pid=_wpid))
+    ck(abs(_mw - (_bw + fsmW.retreat_tol)) <= 1.0,
+       "追怪落点 = break + 容差 = %.0f（不再被 60 封顶）" % _mw, _mw)
+    ck(fsmW._pos_blocked(_wg(-500.0 + _mw, pid=_wpid)) is False,
+       "落在安全边距上不再触发临边 → 抽搐消失", fsmW._pos_guard)
 
     # 窄台不许被判「永远临边」（2026-12-12 加）：54px 台中心离边只有 27px，
     # 硬套 break=150 就是「永远不安全、永远不攻击」—— 比掉下去更糟。

@@ -497,14 +497,23 @@ class MapPeek(QWidget):
     def set_player(self, xy) -> None:
         self.thumb.set_player(xy)
 
-    def set_state(self, wpos, pid, snap, snap_dy) -> None:
-        """每帧喂一次。只改文字 + 触发重绘，不做任何换算。"""
+    def set_state(self, wpos, pid, snap, snap_dy, bias: float = 0.0) -> None:
+        """每帧喂一次。只改文字 + 触发重绘，不做任何换算。
+
+        `bias` = 黄点高出脚底的世界像素（`WorldCoord.bias_world`）。`wpos` 是
+        **黄点口径**（`PlatformGraph.snap()` 保持黄点语义），而缩略图上的平台折线
+        画的是**脚底面** —— 不补这一下，人物青点会悬在平台线上方一个身位
+        （实测这张图 bias≈109px，用户 2026-12-14 看到「人物点悬空」就是它）。
+        只影响画点：`lbl_xy` 仍显示黄点原始读数（标定/对账用的是这个口径）。
+        """
         if wpos is None:
             self.lbl_xy.setText("-")
             self.thumb.set_player(None)
         else:
             self.lbl_xy.setText("%.0f, %.0f" % (float(wpos[0]), float(wpos[1])))
-            self.thumb.set_player((float(wpos[0]), float(wpos[1])))
+            # 屏幕 y 向下：脚底 = 黄点 y + bias
+            self.thumb.set_player((float(wpos[0]),
+                                   float(wpos[1]) + float(bias or 0.0)))
         self._v["plat"].setText("P%s" % pid if pid is not None else "-")
         self._v["snap"].setText(
             "%s%s" % (snap or "-",
@@ -2038,6 +2047,9 @@ class VisionWorker(QThread):
                     "proc": res.proc_time_ms,
                     "snap": (getattr(wpos, "snap", None) if wpos is not None else None),
                     "snap_dy": (getattr(wpos, "snap_dy", None) if wpos is not None else None),
+                    # 黄点高出脚底的世界像素：缩略图画点要补它（见 MapPeek.set_state）
+                    "bias": (float(getattr(wpos, "bias_world", 0.0) or 0.0)
+                             if wpos is not None else 0.0),
                 }
                 self.frame_ready.emit(img, state)
 
@@ -3250,6 +3262,9 @@ class HudWindow(QMainWindow):
             "proc": res.proc_time_ms,
             "snap": (getattr(wp, "snap", None) if wp is not None else None),
             "snap_dy": (getattr(wp, "snap_dy", None) if wp is not None else None),
+            # 黄点高出脚底的世界像素：缩略图画点要补它（见 MapPeek.set_state）
+            "bias": (float(getattr(wp, "bias_world", 0.0) or 0.0)
+                     if wp is not None else 0.0),
             "state": (self.eng.fsm.describe() if self.eng.fsm is not None else ""),
             "motion": (self.eng.motion.describe() if self.eng.motion is not None else ""),
             "exp": v.cache.get("exp"),
@@ -3644,7 +3659,8 @@ class HudWindow(QMainWindow):
         # 首页地图实况是唯一那张图（2026-12-10 合并后 platform 与 peek 同一对象），
         # 人物点由 set_state 内部喂，不再按页签条件补喂。
         self.peek.set_state(st.get("wpos"), st.get("platform"),
-                            st.get("snap"), st.get("snap_dy"))
+                            st.get("snap"), st.get("snap_dy"),
+                            float(st.get("bias") or 0.0))
 
 
 def _ensure_streams() -> None:
