@@ -148,6 +148,28 @@ class WorldCoord:
         self._verify_score = 1.0
         self._verify_t = 0.0
         self.log = None                    # 可选：引擎注入，只在偏移兜底时打一行
+
+        # ---- 卷轴视口定位（2026-12-14，实机逼出来的）----
+        # 小地图视口**不是**整图缩进面板，而是整图 canvas 上的一个 1:1 窗口：
+        # forest3 实测 canvas 122x246、视口 93x112，matchTemplate 在 scale=1.00
+        # 得 0.4909，各向异性缩放只有 0.1189、等比放大 0.2544。旧口径把视口当整图，
+        # 纵向差 100~250 世界 px —— 后果不是「差一点」，是整条链断掉：
+        #   raw_y 偏 → bias 兜底的候选窗口 [dt_min, max_offset] 全空 → bias 恒 0
+        #   → solve() 的 unknown_bias 把 sr 置 None → platform_id 恒 None
+        #   → combat._pos_blocked 的 `node is None` 直接 return → **临边回撤永不触发**
+        # 实机证据：10:51~11:18 森林迷宫III 那局 4 次「起始 bias=0.0」、0 次「偏移 →」，
+        # 而 08:14 东部岩山Ⅴ 有「偏移 0→52」 —— 区别就是前者是竖长卷轴图。
+        self._canvas_sobel: Optional[np.ndarray] = None
+        self._canvas_size: Tuple[int, int] = (0, 0)          # 去黑边后 (gw, gh)
+        self._canvas_trim: Tuple[float, float] = (0.0, 0.0)  # 绘制区 (ty, 有效高)
+        self._last_off: Optional[Tuple[int, int]] = None
+        self._off_log_t = -99.0
+        self._scroll_search_pad = int(c.get("scroll_search_pad", 24))
+        # 定位门槛与 verify_min 分开。verify_min 回答「这张 canvas 是不是当前地图」；
+        # locate_min 回答「这个匹配位置能不能用」。forest3 实测 0.4909，跟 0.45 只差
+        # 0.04，共用一个门槛的话光照/对话框一变就整段丢坐标，比不修更糟。
+        self.locate_min = float(c.get("locate_min", 0.30))
+        self._prep_canvas()
         # ---- 失配帧守卫 / 跳变诊断（2026-12-12 实机逼出来的）----
         # 101030404 实测 `[位置] 疑似掉层 P2→P11 y 1267→2095`，而这张图 world_h=1738、
         # center_y≈869 —— y=2095 要求 norm_y≈1.7，黄点已经跑到内框外 70%，是彻底的
@@ -196,6 +218,12 @@ class WorldCoord:
         # 它同时是「bias 已知」的判据：bias_world < dot_offset_min 就说明这张图的
         # bias 还没标定出来，此后的 snap 结果一概不可信（见 solve）。
         self.dot_offset_min = float(s.get("dot_offset_min_world", 30.0))
+        # 黄点「画在脚底」的图（bias≈0）是**合法**的，不是没标定。
+        # 森林迷宫III 实测：卷轴坐标修好之后 wy=377，平台面 375，残差 -2.4。
+        # 原来 dot_offset_min=30 把它判成「未知 bias」→ solve() 强制把吸附结果
+        # 作废 → platform_id 恒 None → 临边回撤永不触发。所以需要一条独立的
+        # 「零 bias 可信」通道：站稳 + 普通吸附成立 + 残差在 ±6 内。
+        self.bias_zero_tol = float(s.get("bias_zero_tol_world", 6.0))
         self.max_offset = float(s.get("max_offset_world", 130.0))
         self._bias_logged = False
         # 连续失配计时（_bias_ok 之后给兜底开逃生门用）
@@ -237,6 +265,142 @@ class WorldCoord:
         """只给显示用：偏移换算成画布像素。"""
         r = self.ratio_y
         return self.bias_world / r if r > 0 else 0.0
+
+    # ------------------------------------------------------------ 卷轴视口定位
+    def _prep_canvas(self) -> None:
+        """预处理 md.canvas：裁纯黑 padding，缓存有效尺寸与 Sobel 图（建图时一次）。
+
+        Sobel 必须缓存：canvas 122x246 的梯度每帧重算约 0.6ms，15Hz 下白烧 1% CPU，
+        而这张图在整局里不变。
+        """
+        cv_img = getattr(self.md, "canvas", None) if self.md is not None else None
+        if cv_img is None or getattr(cv_img, "size", 0) == 0:
+            return
+        try:
+            g = cv_img if cv_img.ndim == 2 else cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
+            nz = g > 10
+            if nz.any():
+                rs = np.where(nz.any(axis=1))[0]
+                cs = np.where(nz.any(axis=0))[0]
+                g = g[rs.min():rs.max() + 1, cs.min():cs.max() + 1]
+            if g.shape[0] < 8 or g.shape[1] < 8:
+                return
+            self._canvas_sobel = _sobel(g).astype(np.float32)
+            self._canvas_size = (int(g.shape[1]), int(g.shape[0]))
+            self._canvas_trim = self._fit_canvas_trim(g)
+        except cv2.error:
+            self._canvas_sobel = None
+            self._canvas_size = (0, 0)
+            self._canvas_trim = (0.0, 0.0)
+
+    def _fit_canvas_trim(self, g: np.ndarray) -> Tuple[float, float]:
+        """标定 canvas 绘制区：返回 (ty, eff_h)，让 (r - ty)/eff_h 对齐 world 归一化。
+
+        为什么需要（这是纯 offset 解不掉的那一层）：canvas png 顶部/底部带装饰带，
+        `g > 10` 去黑边切不掉。forest3 实测顶部多出约 26 行，直接拿 gh=246 换算，
+        wy 会偏 230 世界 px —— 正好大到让 bias 兜底一个候选都排不出来。扣掉后
+        wy 从 499 变 268，平台 375 给出 bias≈106，一步落进合法区间。
+
+        做法：canvas 行剖面找「地形带」峰，用 foothold 主平台层的 y 去拟合
+            (r - tx) / eff_h = (y + center_y) / world_h
+        枚举峰对 × 层对求 (eff_h, ty)，取「所有层到最近峰的行距中位数」最小者。
+        残差 > 3 行就整体放弃、退回 (0, gh)：拟合错了会把人按到错的层，
+        比不标定更坏（这条与 platformgraph 的「错的 foothold 比不吸附更坑」同口径）。
+        """
+        gh, gw = g.shape[:2]
+        md = self.md
+        if md is None or float(getattr(md, "world_h", 0) or 0) <= 0:
+            return (0.0, float(gh))
+        fh = getattr(md, "footholds", None) or []
+        layers = sorted({round(float(f["y1"])) for f in fh
+                         if abs(float(f["x2"]) - float(f["x1"])) > 20})
+        if len(layers) < 3:
+            return (0.0, float(gh))
+        prof = (g > 45).mean(axis=1)
+        peaks = []
+        for y in range(1, gh - 1):
+            if prof[y] >= prof[y - 1] and prof[y] >= prof[y + 1] and prof[y] > 0.04:
+                if peaks and y - peaks[-1] < 6:
+                    if prof[y] > prof[peaks[-1]]:
+                        peaks[-1] = y
+                    continue
+                peaks.append(y)
+        if len(peaks) < 4:
+            return (0.0, float(gh))
+        wh = float(md.world_h)
+        cy0 = float(getattr(md, "center_y", 0) or 0)
+        n, m = len(layers), len(peaks)
+        best = None
+        for i in range(m):
+            for j in range(i + 1, m):
+                r1, r2 = peaks[i], peaks[j]
+                for a in range(n):
+                    for b in range(a + 1, n):
+                        u1 = (layers[a] + cy0) / wh
+                        u2 = (layers[b] + cy0) / wh
+                        if u2 - u1 < 1e-6:
+                            continue
+                        k = (r2 - r1) / (u2 - u1)
+                        # 先验必须紧。放开到 0.55~1.35*gh 时，横长图（东部岩山Ⅴ
+                        # 128 行被压成 70 行、射手训练场Ⅰ 压成 106 行）会过拟合：
+                        # 层少、峰稀，随便凑两个峰就能把残差压到 3 行以内，但映射
+                        # 已经完全错了。canvas 本身就是小地图，装饰带不会占到 12%。
+                        if not (0.88 * gh <= k <= 1.02 * gh):
+                            continue
+                        ty = r1 - k * u1
+                        if not (-0.02 * gh <= ty <= 0.12 * gh):
+                            continue
+                        ds = sorted(min(abs(ty + k * (y + cy0) / wh - p) for p in peaks)
+                                    for y in layers)
+                        med = ds[len(ds) // 2]
+                        if best is None or med < best[0]:
+                            best = (med, ty, k)
+        if best is None or best[0] > 3.0:
+            return (0.0, float(gh))
+        # 有效高不能超过 canvas 本身（超过了说明拟合在 extrapolate，不可信）
+        eff_h = min(float(gh) - max(0.0, best[1]), float(best[2]))
+        if eff_h < 0.5 * gh:
+            return (0.0, float(gh))
+        return (max(0.0, float(best[1])), eff_h)
+
+    def _locate_viewport(self, inner_bgr: np.ndarray):
+        """在卷轴 canvas 里定位当前视口左上角。返回 (score, (ox, oy)|None, gw, gh)。"""
+        gw, gh = self._canvas_size
+        if (self._canvas_sobel is None or inner_bgr is None
+                or getattr(inner_bgr, "size", 0) == 0):
+            return 0.0, None, gw, gh
+        hv = inner_bgr if inner_bgr.ndim == 2 else cv2.cvtColor(inner_bgr, cv2.COLOR_BGR2GRAY)
+        vh, vw = hv.shape[:2]
+        if vh < 8 or vw < 8 or gh < vh or gw < vw:
+            return 0.0, None, gw, gh
+        try:
+            sv = _sobel(hv).astype(np.float32)
+            # 1) 有上帧偏移就先在局部窗搜：既省耗时，也防「重复纹理/对称平台」让
+            #    匹配点一帧飞到地图另一头（全图匹配在两块长得一样的平台上必然挑分高的）。
+            if self._last_off is not None:
+                px, py = self._last_off
+                pad = self._scroll_search_pad
+                x0, y0 = max(0, px - pad), max(0, py - pad)
+                x1 = min(gw, px + vw + pad)
+                y1 = min(gh, py + vh + pad)
+                sub = self._canvas_sobel[y0:y1, x0:x1]
+                if sub.shape[0] >= vh and sub.shape[1] >= vw:
+                    r = cv2.matchTemplate(sub, sv, cv2.TM_CCOEFF_NORMED)
+                    _, mv, _, ml = cv2.minMaxLoc(r)
+                    sc = float(np.nan_to_num(mv, nan=0.0))
+                    if sc >= self.locate_min:
+                        off = (x0 + int(ml[0]), y0 + int(ml[1]))
+                        self._last_off = off
+                        return sc, off, gw, gh
+            # 2) 首帧 / 局部失配：回退整张 canvas 重搜
+            r = cv2.matchTemplate(self._canvas_sobel, sv, cv2.TM_CCOEFF_NORMED)
+            _, mv, _, ml = cv2.minMaxLoc(r)
+            sc = float(np.nan_to_num(mv, nan=0.0))
+            off = (int(ml[0]), int(ml[1]))
+            self._last_off = off if sc >= self.locate_min else None
+            return sc, off, gw, gh
+        except cv2.error:
+            return 0.0, None, gw, gh
 
     # ------------------------------------------------------------ canvas 可信度
     def verify_canvas(self, inner_bgr: np.ndarray, canvas: np.ndarray = None) -> float:
@@ -321,6 +485,8 @@ class WorldCoord:
         # raw，会把「换图造成的跳变」当成「人在动」，白等一个窗口。
         self._trace.clear()
         self._stable_ok = False
+        # 卷轴偏移属于「这张图上的这个位置」，换图后留着会让局部窗卡在旧坐标
+        self._last_off = None
         # 粘滞的 last_pid 属于「这张图的这个位置」，换图后必须清：
         # 新图的 P5 可能是完全另一块地形，留着旧 id 会把人锁在天知道哪一层。
         self._hold_pid = None
@@ -400,6 +566,9 @@ class WorldCoord:
             # 观测每跨一格都超过门槛 → correct() 判「跳变」→ x 硬跳 + 速度清零，
             # 实机表现就是每走 16px 顿一下、读数往回退 4~6px。
             box = getattr(res, "inner_box", None)
+            # 卷轴下标定尺必须按**整图有效宽**：黄点动 1 视口像素 = 动 1 canvas 像素
+            # = world_w/gw 世界像素。仍按视口宽算会偏大（forest3 16.05 vs 12.24），
+            # 观测每跨一格都被 correct() 判成「跳变」→ 走一步顿一下、读数往回退。
             if box and box[2] > 0 and md_w > 0:
                 self.motion.quantum = md_w / float(box[2])
             self.motion.predict(t)
@@ -455,7 +624,16 @@ class WorldCoord:
             #     它来自 P2 那个假吸附），人掉到 P1 差 42，兜底一次都不跑，
             #     20 次「解不出当前平台」。瞬时读偏 2 格只持续一两帧，过不了这道门。
             unknown_bias = bias < self.dot_offset_min - 1e-6
-            if unknown_bias and not (sr is not None and sr.mode == "ladder"):
+            # 零 bias 图的放行条件必须三个同时成立，缺一个都会误吸附：
+            #   站稳（否则读数是跳跃/落地瞬间的）、普通吸附成立、残差在 tol 内。
+            zero_bias_ok = (unknown_bias and sr is not None and sr.snapped
+                            and self._stable_ok
+                            and abs(float(sr.dy)) <= self.bias_zero_tol)
+            if zero_bias_ok:
+                # 残差落在 ±tol 说明「黄点就在平台面上」本身就是真值，不是没标定。
+                self.bias_world = 0.0
+                self.bias_zero_hits = getattr(self, "bias_zero_hits", 0) + 1
+            elif unknown_bias and not (sr is not None and sr.mode == "ladder"):
                 # bias 不可信时宁可不判层，也不要把人按到错层上（错的层会带着
                 # A* 从错起点规划、往假平台的边界走、一脚踩空掉下去）。
                 # 绳吸附例外：它给的是「x 锁绳轴 + 人在绳上」，这两个判断不依赖
@@ -480,7 +658,7 @@ class WorldCoord:
                     # 黄点画在角色身上，偏移有物理上限（≈角色身高）。
                     # 超出这个范围只可能是「人在空中/正在坠落」时脚底根本不贴
                     # 平台面，这种候选不能采纳 —— 否则会把人按到随便哪一层去。
-                    if not (self.dot_offset_min <= cand <= self.max_offset):
+                    if not (-self.bias_zero_tol <= cand <= self.max_offset):
                         continue
                     cands.append((cand, "平台%d" % p.id, abs(p.y - raw_y)))
                 # 主键：离当前 bias 的距离（保守优先）；次键：平台离黄点的高度差
@@ -533,7 +711,7 @@ class WorldCoord:
                 # 量化步长，门限写 16 会把正常的一格样本（16.09 > 16）误拒；
                 # 25 是遗迹之墓4 阶梯木板的最小层距，吸错一层的残差必须拦在门外。
                 # calibrator 自己的 max_dev 是 48，比 32（污染值）还宽，光靠它挡不住。
-                if not (self.dot_offset_min <= res <= self.max_offset):
+                if not (-self.bias_zero_tol <= res <= self.max_offset):
                     pass
                 elif self._bias_ok and abs(res - self.bias_world) > self.bias_locked_tol:
                     pass
@@ -588,8 +766,56 @@ class WorldCoord:
             return None
         nx = 0.0 if nx < 0.0 else (1.0 if nx > 1.0 else nx)
         ny = 0.0 if ny < 0.0 else (1.0 if ny > 1.0 else ny)
-        # 数据不可信时不许吸附：错的 foothold 比不吸附更坑。canvas 校验保留，
-        # 它在这里的职责只是「这张 canvas 和当前画面是不是同一张图」。
+        # ---- 卷轴：视口只是 canvas 上的一个 1:1 窗口，必须还原 (ox, oy) ----
+        gw, gh = self._canvas_size
+        box = getattr(res, "inner_box", None)
+        # 只认**纵向**卷轴，且要明显（超过 1.3 倍）。横向不卷：森林迷宫III 实测
+        # 黄点在视口内大幅移动（cx 39.5→46.5→51.5）而匹配出的 ox 几乎不动（0→1），
+        # 说明横向是「整宽压进面板」、只有上下滚动。把横向也当卷轴会把 x 带偏
+        # 185px（射手训练场Ⅰ gw=173/bw=144，x 多缩 16%），本来能吸附的图反而废掉。
+        # 1.3 倍这个门槛同时也把「只差十几像素的装饰边」挡在外面：
+        # 射手训练场Ⅰ 128/118=1.08、东部岩山Ⅴ 128/108=1.19 都走原来的 direct。
+        is_scroll = (self._canvas_sobel is not None and frame is not None
+                     and box is not None and box[2] >= 8 and box[3] >= 8
+                     and gw >= box[2] and gh >= box[3] * 1.3)
+        if is_scroll:
+            bx, by, bw, bh = box
+            H, W = frame.shape[:2]
+            img = frame[max(0, by):min(H, by + bh), max(0, bx):min(W, bx + bw)]
+            sc, off, gw, gh = self._locate_viewport(img)
+            if off is None or sc < self.locate_min:
+                # 定位不上就**不伪造坐标**：宁可这一帧 confident=False 让吸附停摆，
+                # 也不要拿「视口当整图」的错坐标去吸平台 —— 错的层会带着 A* 从错
+                # 起点规划、往假平台边界走、一脚踩空。
+                wx = nx * md.world_w - md.center_x
+                wy = ny * md.world_h - md.center_y
+                return (wx, wy, "scroll", False, None, sc)
+            ox, oy = off
+            dot = getattr(res, "subpixel_pos", None)
+            if dot is not None:
+                cx, cy = float(dot[0]), float(dot[1])
+            else:
+                cx, cy = nx * bw, ny * bh
+            ty, eff_h = self._canvas_trim
+            if eff_h <= 0:
+                ty, eff_h = 0.0, float(gh)
+            # 横向沿用 direct 口径（整宽压进面板），纵向才做卷轴逆解
+            nx_full = nx
+            ny_full = min(1.0, max(0.0, (oy + cy - ty) / eff_h))
+            wx = nx_full * md.world_w - md.center_x
+            wy = ny_full * md.world_h - md.center_y
+            if self.log is not None:
+                t_d = float(getattr(res, "timestamp", 0.0) or 0.0)
+                if t_d - self._off_log_t >= 2.0:
+                    self._off_log_t = t_d
+                    self.log("[坐标] 卷轴 off=(%d,%d) 分%.2f canvas=%dx%d 绘制 ty=%.0f h=%.0f"
+                             " | dot=(%.1f,%.1f) wy=%.0f（旧口径 %.0f）"
+                             % (ox, oy, sc, gw, gh, ty, eff_h, cx, cy,
+                                wy, ny * md.world_h - md.center_y))
+            self._note_jitter(wx, wy, res)
+            return (wx, wy, "scroll", sc >= self.verify_min, (float(ox), float(oy)), sc)
+
+        # 非卷轴图（整图缩进视口）仍走原来的 direct 逻辑
         sc = self._canvas_verified(res, frame)
         wx = nx * md.world_w - md.center_x
         wy = ny * md.world_h - md.center_y

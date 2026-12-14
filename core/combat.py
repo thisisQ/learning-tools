@@ -2840,6 +2840,17 @@ class CombatFSM:
             # 下游 `_retreat_from_edge()` 也不卡 `mode`，这里放开即可共用同一套保护。
             node = node if node is not None else self.platform_node(self.platform_of(ws))
             if node is None:
+                # 这里原来是完全静默的：坐标解不出平台时日志一条都没有，排查
+                # 「回撤 0 次」只能靠反推 bias 兜底有没有跑过。加限流日志（5s）。
+                _t = float(getattr(ws, "t", 0.0) or 0.0)
+                if _t - getattr(self, "_node_miss_t", -99.0) >= 5.0:
+                    self._node_miss_t = _t
+                    wp = getattr(ws, "world_pos", None)
+                    self.log("[位置] 临边判定跳过：解不出当前平台"
+                             "（pid=%s pos=%s 吸附=%s）"
+                             % (None if ws is None else ws.platform_id,
+                                "无" if wp is None else "(%.0f,%.0f)" % (wp[0], wp[1]),
+                                "-" if ws is None else str(getattr(ws, "snap", "-"))))
                 return self._pos_guard
             brk, rsm = self._edge_limits(node)
             margin = min(px - float(node.x_min), float(node.x_max) - px)
