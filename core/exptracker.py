@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
-"""底部状态栏 EXP 百分比读数（2026-12-14 新增）。
+"""底部状态栏 EXP 数值读数（2026-12-14 新增，同日改用具体经验值）。
+
+读的是 `32379[23.35%]` 里**括号前那个经验值**，不是百分比。百分比只有
+0.01% 的显示精度，换算回经验还得知道「本级总经验」—— 客户端不给（只给
+进度条），只能猜；具体经验值本身就是绝对量，直接做差即可。
 
 ## 为什么这里上 OCR，而 `core/hpbar.py` 写着「不要有人回头再加 OCR」
 
 那句结论只针对**血条/蓝条**：它们有现成的填充段，量像素比 OCR 稳一个量级。
-EXP 也有黄条，但黄条 1px = 0.62%（槽宽约 162px）：
-算 5 分钟效率时，0.9% 的变化量只有 **1.5px**，眨眼就淹在抗锯齿和闪烁里；
-而文字 `[xx.xx%]` 是 0.01% 精度，**相差 62 倍**。所以：
+EXP 也有黄条，但黄条 1px ≈ 0.62%（槽宽约 162px）：算 5 分钟效率时，
+0.9% 的变化量只有 **1.5px**，眨眼就淹在抗锯齿和闪烁里；而文字行里的
+经验值是 1 点精度，**相差几十倍**。所以：
 EXP 走 OCR，血/蓝继续走像素，两套互不推翻。
 
 ## 标定（2026-12-14 09:47 抓 `冒险岛怀旧服` 客户区 1366×768 一帧，逐列扫白字）
@@ -31,11 +35,13 @@ EXP 走 OCR，血/蓝继续走像素，两套互不推翻。
 
   · 每 `period` 秒（默认 3s）才提交一次，队列 `maxsize=1` 满就丢 —— 绝不拖主循环。
   · **连续 2 拍一致才落账**：OCR 偶发把 `8` 认成 `3` 或吞掉小数点，单拍就记账会永久污染累计。
-  · 单拍涨幅 > `jump_max`（默认 5 个百分点）先挂起，下一拍仍一致才采纳。
-  · 非升级的倒退（`cur < last`）直接丢，不记账。
-  · 升级跨零：`last > level_hi` 且 `cur < level_lo`，且连续 2 拍确认 →
-    `delta = (100 - last) + cur`，并 +1 升级计数。
-  · `active=False`（暂停/测谎挂起）时**只更新当前值，不累计时长、不累计 +%、不进滑窗**
+  · 单拍涨幅 > `jump_max`（默认 50000 经验）先挂起，下一拍仍接近才采纳。
+  · 非升级的倒退（`cur < last`）直接丢，不记账（经验是整数，-0.5 的容差
+    等价于「只要退就丢」）。
+  · 升级：`cur < last * 0.5`（经验条清零）。连续 2 拍确认时还要求两拍
+    数值相互接近（±2%，至少 50 点）—— 防 OCR 吞一位也被当成升级。
+    升级那一段的增量不可知（分母跨了等级），`delta` 记 0，只 +1 升级计数。
+  · `active=False`（暂停/测谎挂起）时**只更新当前值，不累计时长、不累计经验、不进滑窗**
     —— 效率的分母必须是"真的在刷"的时间。
   · 两拍间隔 > `gap_s`（默认 10s）= 断档（测谎挂起期间根本没 submit / 窗口最小化 /
     机器休眠 / worker 卡住）：当前读数当新基线，**分子分母一起丢**。
@@ -56,8 +62,10 @@ import numpy as np
 # (x0, y0, x1, y1) —— 客户区比例，见模块注释里的实测值
 EXP_ROI = (0.61201, 0.95182, 0.66764, 0.97005)
 
-# `[23.35%]` / `(23.35%)` / `[23.35/]`（% 被认成 / 是常态）/ 全角
-_RE_PCT = re.compile(r"[\[\(（]?\s*(\d{1,3}(?:[.,]\d{1,2})?)\s*[%％/]")
+# 括号前的具体经验值：`32379[23.35%]` → 32379。
+# 只认「数字 + 千分位 + 紧跟左括号」，不碰百分号那半边 —— 它会被 OCR
+# 认成 `/`、被小数点污染，而且 0.01% 的显示精度本来就不够做差。
+_RE_EXP = re.compile(r"(\d[\d,]*)\s*[\[\(（]")
 
 # 滑窗长度（秒）：近 5 分钟效率
 WIN_SEC = 300.0
@@ -92,23 +100,25 @@ def _prep(roi: np.ndarray, upscale: float, thresh: int) -> np.ndarray:
     return 255 - im
 
 
-def parse_pct(text: str) -> Optional[float]:
-    """从 OCR 文本里抠百分比。越界/空 一律 None。
+def parse_exp(text: str) -> Optional[float]:
+    """从 OCR 文本里抠括号前的经验数值。读不到 一律 None。
 
-    先做 NFKC：全角 `３３．３３％` 会被 Python 的 `\\d` 直接匹配成 `33`，
-    小数点却认不出来 → 静默变成 33.0（差 0.33 个点，够把效率算歪）。
+    先做 NFKC：全角数字/逗号不归一的话，`１２，３４５` 只会剩下 `12`。
+    逗号是**千分位**，转 float 前要剥掉（`1,234,567` → 1234567）。
+    OCR 偶尔把千分位点成 `.`，所以 `.` 也一起当千分位处理 —— 经验是整数，
+    这里不存在真正的小数点。
     """
     if not text:
         return None
     text = unicodedata.normalize("NFKC", str(text))
-    m = _RE_PCT.search(text.replace("，", ".").replace(",", "."))
+    m = _RE_EXP.search(text.replace("，", ",").replace(".", ","))
     if not m:
         return None
     try:
-        v = float(m.group(1))
+        v = float(m.group(1).replace(",", ""))
     except ValueError:
         return None
-    if not (0.0 <= v <= 100.0):
+    if v < 0.0:
         return None
     return v
 
@@ -140,7 +150,7 @@ def read_exp(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
     if not res:
         return None, ""
     text = " ".join(str(x[1]) for x in res)
-    return parse_pct(text), text
+    return parse_exp(text), text
 
 
 class ExpTracker:
@@ -152,9 +162,9 @@ class ExpTracker:
         self.period = max(0.5, float(e.get("period", 3.0)))
         self.upscale = float(e.get("upscale", 2.0))
         self.thresh = int(e.get("bin_thresh", 180))
-        self.jump_max = max(0.5, float(e.get("jump_max", 5.0)))
-        self.level_hi = float(e.get("level_hi", 90.0))
-        self.level_lo = float(e.get("level_lo", 15.0))
+        # 单拍涨幅上限（经验）。经验是整数，5 万点的单拍跳变只可能是升级
+        # 或者打死了精英怪，两者都该走「连续 2 拍确认」。
+        self.jump_max = max(100.0, float(e.get("jump_max", 50000.0)))
         # 断档阈值（秒）：两次成功读数间隔超过它，就认为中间那段"没在看"
         # （测谎挂起 / 窗口最小化 / 机器休眠 / worker 卡住），重建基线。
         # 正常 period=3s，队列满丢帧最多推迟到 6.4s，10s 留 1.5 倍余量。
@@ -232,8 +242,12 @@ class ExpTracker:
             rate = (self._gain / self._active_s * 3600.0) if self._active_s > 1.0 else 0.0
             win_rate = self._win_rate_locked()
             hour_rate = self._win_rate_locked(HOUR_SEC)
-            eta = ((100.0 - self._cur) / rate) if (self._cur is not None and rate > 0.01) else None
+            # ETA 已废（2026-12-14）：算它要知道「本级经验上限」，客户端只给
+            # 进度百分比、不给总量 —— 拿百分比和具体经验值硬拼等于编数。
+            eta = None
             return {
+                # **key 仍叫 pct，语义是「当前经验数值」**（2026-12-14 改口径）。
+                # 不改名是为了不动 hud 那 7 处引用；改动面越小越不容易漏。
                 "pct": self._cur,
                 "gain": self._gain,
                 "rate": rate,
@@ -332,7 +346,7 @@ class ExpTracker:
             # **不能只在挂起时补一拍 submit(active=False)**：挂起期间 ROI 里是测谎
             # 小游戏的画面，会把垃圾读数写进 `_cur`；而且只推 `_last_t` 也治不了根
             # —— 分子（跨断档的真实增长）还在，分母却变干净 → 效率虚高。
-            # 这里分子分母一起丢：当前读数当新基线，该段既不计 +% 也不计时长。
+            # 这里分子分母一起丢：当前读数当新基线，该段既不计经验也不计时长。
             if dt > self.gap_s:
                 self._n_gap += 1
                 self._cur, self._last_t = val, now
@@ -340,33 +354,39 @@ class ExpTracker:
                 self._win.append((now, self._gain, self._active_s))
                 if now - self._gap_log_t >= 30.0:
                     self._gap_log_t = now
-                    self.log("[经验] 断档 %.0fs，读数重建基线 %.2f%%（该段不计入效率，"
+                    self.log("[经验] 断档 %.0fs，读数重建基线 %.0f（该段不计入效率，"
                              "累计断档 %d 次）" % (dt, val, self._n_gap))
                 return
 
-            # 升级跨零：上一拍高位、这一拍低位
-            levelup = (prev > self.level_hi and val < self.level_lo)
-            delta = (100.0 - prev) + val if levelup else (val - prev)
+            # 升级：经验条清零 → 这一拍不到上一拍的一半。旧口径是百分比才有的
+            # 「上一拍 >90% 且这一拍 <15%」，换成具体经验值后没有 0~100 这个域了。
+            # `val > 0` 是防 OCR 把整行读成 0：`prev>0 and 0 < prev*0.5` 恒真，
+            # 一拍 0 就能挂成升级候选（下面还有同向约束兜着，但源头就该拦住）。
+            levelup = (prev > 0 and val > 0 and val < prev * 0.5)
+            # 升级那一段的增量不可知（分母跨了等级），记 0 而不是硬凑。
+            delta = 0.0 if levelup else (val - prev)
 
-            # 非升级的倒退 = 读错（或换了角色，那要 reset）
-            if delta < -0.005 and not levelup:
+            # 非升级的倒退 = 读错（或换了角色，那要 reset）。
+            # 经验是整数，-0.5 的容差等价于「只要倒退就丢」。
+            if delta < -0.5 and not levelup:
                 self._n_reject += 1
-                self._warn_once("back", "[经验] 读数倒退 %.2f→%.2f，按误读丢弃" % (prev, val))
+                self._warn_once("back", "[经验] 读数倒退 %.0f→%.0f，按误读丢弃" % (prev, val))
                 return
-            # 疑似暴涨 / 升级跨零：都要连续 2 拍才落账。
-            # **确认口径不是"两拍数值一样"**：刷怪时 EXP 每 3s 本来就在涨，
-            # 真升级 96→8 的下一拍是 8.05、不是 8.00 —— 按相等比会永远确认不了
-            # （第一版就是这个错，自测里连挂两拍才显出来）。所以：
-            #   · 升级跨零：下一拍仍在低位区（< level_lo）就算确认；
-            #   · 疑似暴涨：下一拍与候选相差 ≤ 1.0 个百分点就算确认。
+            # 疑似暴涨 / 升级：都要连续 2 拍才落账。
+            # **升级的确认不能只看「又减半」**：OCR 吞一位（32379→3237）同样满足
+            # 减半，而吞位常常连续几拍都吞。所以再加一道同向约束 —— 两拍候选必须
+            # 落在同一个数附近（±2%，至少 50 点）。真升级是「归零后在新等级里重新
+            # 涨」，两拍差不过几十点；吞位是随机抖，回不到同一个值上。
+            # 暴涨沿用「两拍相差 ≤20%（至少 100 点）」。
             kind = "levelup" if levelup else ("jump" if delta > self.jump_max else "")
             if kind:
                 ok = False
                 if self._pending is not None and self._pending_kind == kind:
                     if kind == "levelup":
-                        ok = val < self.level_lo
+                        ok = (val < prev * 0.5
+                              and abs(val - self._pending) <= max(50.0, self._pending * 0.02))
                     else:
-                        ok = abs(self._pending - val) <= 1.0
+                        ok = abs(self._pending - val) <= max(100.0, val * 0.2)
                 if not ok:
                     self._pending, self._pending_kind = val, kind
                     self._n_reject += 1
@@ -378,12 +398,12 @@ class ExpTracker:
 
             if kind == "levelup":
                 self._levelups += 1
-                self.log("[经验] 升级 +1（%.2f%% → %.2f%%）" % (prev, val))
+                self.log("[经验] 升级 +1（%.0f → %.0f）" % (prev, val))
 
             self._cur = val
             self._last_t = now
             if not active:
-                # 暂停/测谎挂起：只更新当前值，时长与 +% 都不动
+                # 暂停/测谎挂起：只更新当前值，时长与经验都不动
                 return
             if delta > 0:
                 self._gain += delta

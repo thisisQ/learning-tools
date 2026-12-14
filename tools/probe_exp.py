@@ -29,7 +29,7 @@ sys.path.insert(0, ROOT)
 import cv2                                     # noqa: E402
 import numpy as np                             # noqa: E402
 
-from core.exptracker import EXP_ROI, parse_pct, read_exp, roi_px   # noqa: E402
+from core.exptracker import EXP_ROI, parse_exp, read_exp, roi_px   # noqa: E402
 
 # 预处理档位：(名字, upscale, thresh, 反相)
 VARIANTS = [
@@ -121,7 +121,7 @@ def cmd_frame(args) -> int:
         res, _ = ocr(img)
         dt = (time.perf_counter() - t0) * 1000
         text = " ".join(str(x[1]) for x in res) if res else ""
-        print("  %-14s %6.1fms  %-24r → %s" % (name, dt, text, parse_pct(text)))
+        print("  %-14s %6.1fms  %-24r → %s" % (name, dt, text, parse_exp(text)))
 
     v, raw = read_exp(frame)
     print("  read_exp（默认档）    %r → %s" % (raw, v))
@@ -170,36 +170,62 @@ def _selftest_accept() -> list:
     def ck(name, cond, detail=""):
         out.append((name, bool(cond), detail))
 
-    s = step(94.0)
-    ck("首拍建基线", s["pct"] == 94.0 and s["gain"] == 0.0)
-    s = step(96.0)
-    ck("正常小涨记账", abs(s["gain"] - 2.0) < 1e-6 and abs(s["active_s"] - 3.0) < 1e-6)
-    s = step(8.05)
-    ck("升级跨零首拍挂起", s["levelups"] == 0 and abs(s["gain"] - 2.0) < 1e-6)
-    s = step(8.10)
+    s = step(32379.0)
+    ck("首拍建基线", s["pct"] == 32379.0 and s["gain"] == 0.0)
+    s = step(34379.0)
+    ck("正常小涨记账", abs(s["gain"] - 2000.0) < 1e-6 and abs(s["active_s"] - 3.0) < 1e-6)
+
+    # 升级：经验条清零 → 不到上一拍一半。旧口径靠百分比 90/15 那条线。
+    s = step(1500.0)
+    ck("升级首拍挂起", s["levelups"] == 0 and abs(s["gain"] - 2000.0) < 1e-6)
+    s = step(1520.0)
     # 挂起那拍不更新 `_last_t`，这一拍会把 6s 一起补上 —— 那 3s 也是真在刷
-    ck("升级二拍确认", s["levelups"] == 1 and abs(s["gain"] - 14.10) < 1e-6
-       and abs(s["active_s"] - 9.0) < 1e-6, "delta=(100-96)+8.10，active 补 6s")
+    ck("升级二拍确认（两拍数值相近）",
+       s["levelups"] == 1 and abs(s["gain"] - 2000.0) < 1e-6
+       and abs(s["active_s"] - 9.0) < 1e-6, "delta 记 0，active 补 6s")
+
     # 断档：隔 20s 才回来（测谎挂起时 engine 整段跳过 submit 就是这个形态）
-    s = step(8.12, dt=20.0)
-    ck("断档重建基线", s["gap"] == 1 and abs(s["pct"] - 8.12) < 1e-6,
-       "pct=%.2f gap=%d" % (s["pct"], s["gap"]))
-    ck("断档不记时长", abs(s["active_s"] - 9.0) < 1e-6, "active_s=%.1f 应为 9.0" % s["active_s"])
-    ck("断档不记增长", abs(s["gain"] - 14.10) < 1e-6, "gain=%.2f 应仍 14.10" % s["gain"])
-    s = step(8.30)
-    ck("断档后恢复计时", abs(s["active_s"] - 12.0) < 1e-6 and abs(s["gain"] - 14.28) < 1e-6,
-       "active_s=%.1f gain=%.2f" % (s["active_s"], s["gain"]))
-    s = step(3.0)
-    ck("误读倒退丢弃", s["reject"] == 2 and abs(s["pct"] - 8.30) < 1e-6,
+    s = step(1540.0, dt=20.0)
+    ck("断档重建基线", s["gap"] == 1 and abs(s["pct"] - 1540.0) < 1e-6,
+       "pct=%.0f gap=%d" % (s["pct"], s["gap"]))
+    ck("断档不记时长", abs(s["active_s"] - 9.0) < 1e-6,
+       "active_s=%.1f 应为 9.0" % s["active_s"])
+    ck("断档不记增长", abs(s["gain"] - 2000.0) < 1e-6,
+       "gain=%.0f 应仍 2000" % s["gain"])
+    s = step(1740.0)
+    ck("断档后恢复计时", abs(s["active_s"] - 12.0) < 1e-6 and abs(s["gain"] - 2200.0) < 1e-6,
+       "active_s=%.1f gain=%.0f" % (s["active_s"], s["gain"]))
+
+    # 误读倒退：经验是整数，-0.5 的容差 = 只要退就丢
+    s = step(1000.0)
+    ck("误读倒退丢弃", s["reject"] == 2 and abs(s["pct"] - 1740.0) < 1e-6,
        "reject=%d（含升级挂起那 1 次）" % s["reject"])
-    s = step(8.40, active=False)
-    ck("暂停不累计", abs(s["gain"] - 14.28) < 1e-6 and abs(s["active_s"] - 12.0) < 1e-6
-       and abs(s["pct"] - 8.40) < 1e-6, "读数更新但不计时")
+
+    # OCR 吞一位：34379 → 3437 也满足「减半」。单拍被下面这一拍的倒退丢掉，
+    # 所以同向约束必须两拍都成立才确认 —— 这里验证单个吞位不会记成升级。
+    e2 = ExpTracker({"exp": {"period": 3.0}}, log=None)
+    t2 = [2000.0]
+
+    def step2(v, dt=3.0):
+        t2[0] += dt
+        e2._accept(v, str(v), True, t2[0])
+        return e2.snapshot()
+
+    step2(34379.0)
+    s2 = step2(3437.0)                     # 吞一位 → 恒满足减半，挂成候选
+    ck("吞位首拍挂起不落账", s2["levelups"] == 0 and abs(s2["gain"]) < 1e-6)
+    s2 = step2(3512.0)                     # 回到正常量级 → 大负数 → 按倒退丢弃
+    ck("吞位第二拍按倒退丢弃", s2["levelups"] == 0 and abs(s2["gain"]) < 1e-6,
+       "levelups=%d reject=%d" % (s2["levelups"], s2["reject"]))
+    e2.close()
+
+    s = step(1800.0, active=False)
+    ck("暂停不累计", abs(s["gain"] - 2200.0) < 1e-6 and abs(s["active_s"] - 12.0) < 1e-6
+       and abs(s["pct"] - 1800.0) < 1e-6, "读数更新但不计时")
     e.reset()
     s = e.snapshot()
     ck("reset 清零", s["gain"] == 0.0 and s["active_s"] == 0.0 and s["gap"] == 0
-       and abs(s["pct"] - 8.40) < 1e-6)
-    e.close()
+       and abs(s["pct"] - 1800.0) < 1e-6)
     return out
 
 
@@ -228,12 +254,13 @@ def _selftest_window() -> list:
     def ck(name, cond, detail=""):
         out.append((name, bool(cond), detail))
 
-    feed(10.0)                        # 基线
-    for _ in range(20):               # 60s 真刷怪：每拍 +0.10%
-        feed(round(e.value + 0.1, 4))
+    feed(10000.0)                     # 基线
+    for _ in range(20):               # 60s 真刷怪：每拍 +1000 经验
+        feed(e.value + 1000.0)
     s = e.snapshot()
-    ck("刷 60s 累计 2.00%", abs(s["gain"] - 2.0) < 1e-6 and abs(s["active_s"] - 60.0) < 1e-6,
-       "gain=%.2f active=%.0fs" % (s["gain"], s["active_s"]))
+    ck("刷 60s 累计 20000", abs(s["gain"] - 20000.0) < 1e-6
+       and abs(s["active_s"] - 60.0) < 1e-6,
+       "gain=%.0f active=%.0fs" % (s["gain"], s["active_s"]))
 
     for _ in range(40):               # 120s 暂停：读数不动，照常 submit(active=False)
         feed(e.value, active=False)
@@ -242,26 +269,32 @@ def _selftest_window() -> list:
        "active=%.0fs gap=%d" % (s["active_s"], s["gap"]))
 
     for _ in range(20):               # 再刷 60s
-        feed(round(e.value + 0.1, 4))
+        feed(e.value + 1000.0)
     s = e.snapshot()
-    ck("近 5 分速率按有效时长算", 118.0 <= s["win_rate"] <= 122.0,
-       "win_rate=%.1f%%/h（旧口径会算成 60.0）" % s["win_rate"])
-    ck("每小时速率同口径", 118.0 <= s["hour_rate"] <= 122.0,
-       "hour_rate=%.1f%%/h" % s["hour_rate"])
+    ck("近 5 分速率按有效时长算", 1180000.0 <= s["win_rate"] <= 1220000.0,
+       "win_rate=%.0f 经验/h（旧口径会算成 600000）" % s["win_rate"])
+    ck("每小时速率同口径", 1180000.0 <= s["hour_rate"] <= 1220000.0,
+       "hour_rate=%.0f 经验/h" % s["hour_rate"])
     e.close()
     return out
 
 
 def cmd_selftest(args) -> int:
+    # 解析只认「括号前的经验值」。百分比那半边有 0.01% 的显示精度，
+    # 换算回经验要猜本级总量，而具体经验值本身就是绝对量。
     cases = [
-        ("32379[23.35%]", 23.35), ("32379[23.35/]", 23.35), ("[23.35%]", 23.35),
-        ("(9.05%)", 9.05), ("［３３．３３％］", 33.33), ("[23.354]", None),
-        ("", None), ("[]", None), ("[123.45%]", None), ("100.00%", 100.0),
-        ("0.02%", 0.02), ("[5,25%]", 5.25), ("[5.2%]", 5.2),
+        ("32379[23.35%]", 32379.0), ("32379[23.35/]", 32379.0),
+        ("32379 [23.35%]", 32379.0), ("1,234,567[52.33%]", 1234567.0),
+        ("1.234.567[52.33%]", 1234567.0),      # OCR 用点当千分位
+        ("\uff11\uff12\uff13\uff14\uff15\uff3b\uff15\uff12\uff0e\uff13\uff13\uff05\uff3d", 12345.0),
+        ("EXP 88273[78.10%]", 88273.0), ("0[0.00%]", 0.0),
+        ("[23.35%]", None),         # 没有前置数字
+        ("32379", None),            # 丢了左括号就整拍作废
+        ("", None), ("[]", None),
     ]
     bad = 0
     for text, want in cases:
-        got = parse_pct(text)
+        got = parse_exp(text)
         ok = (abs(got - want) < 1e-6) if (got is not None and want is not None) else (got is want)
         if not ok:
             bad += 1

@@ -163,11 +163,8 @@ def make_cfg(**kw) -> dict:
     # 自测不能跟着用户当前选的模式走：config.json 里 patrol.mode 一旦是 hold，
     # 逼近/跨层这类平台模式的断言会连带变红（实测用户切定点后 3 条误报）。
     cfg.setdefault("patrol", {})["mode"] = "platform"
-    # 同理：`attack_mode` 实跑默认是 hold（2026-12-12 用户拍板），但 §5.2 那批
-    # 「转身 → 出刀」的断言写的是 tap 的按键序列（原子 PRESS）。这里钉死 tap 作
-    # 自测基线，hold 分支由 §5.3 显式传 `attack_mode="hold"` —— 两套语义分开验，
-    # 不要让默认值变化去污染另一套用例。
-    cfg.setdefault("combat", {})["attack_mode"] = "tap"
+    # 2026-12-14 删掉 tap 之后不再需要钉 `attack_mode`：全仓库只剩 hold 一条
+    # 路径，配置里连这个字段都删了，`_mk_fsm(attack_mode=...)` 传进来也无人读。
     for k, v in kw.items():
         if k == "patrol":
             cfg["patrol"].update(v or {})
@@ -649,11 +646,11 @@ def _test_states(ck: Check) -> None:
     d.clear()
     fsm.attack_cd_until = 0.0
     fsm.tick()
-    ck(("tap", "ctrl") in d.seq(), "ATTACKING 里发攻击键")
-    n1 = len([e for e in d.events if e[1] == "tap" and e[2] == "ctrl"])
+    ck(("down", "ctrl") in d.seq(), "ATTACKING 里按住攻击键")
+    n1 = len([e for e in d.events if e[1] == "down" and e[2] == "ctrl"])
     fsm.tick()
-    n2 = len([e for e in d.events if e[1] == "tap" and e[2] == "ctrl"])
-    ck(n2 == n1, "后摇冷却内不重复出手（%d → %d）" % (n1, n2))
+    n2 = len([e for e in d.events if e[1] == "down" and e[2] == "ctrl"])
+    ck(n2 == n1, "按住期间不重复按下攻击键（%d → %d）" % (n1, n2))
 
     # 3) 怪在身后 → 先转身
     d.clear()
@@ -663,25 +660,26 @@ def _test_states(ck: Check) -> None:
     fsm.tick()
     seq = d.seq()
     i_turn = seq.index(("tap", "left")) if ("tap", "left") in seq else -1
-    i_hit = seq.index(("tap", "ctrl")) if ("tap", "ctrl") in seq else -1
-    ck(0 <= i_turn < i_hit, "怪在身后先点方向转身再出手", (seq[:4], i_turn, i_hit))
+    i_hit = seq.index(("down", "ctrl")) if ("down", "ctrl") in seq else -1
+    # hold 下已按住时换向 = 「当拍只松键，等这一刀播完再转再按」（详见 §5.3）。
+    # tap 那套「当拍转身 + 出刀」已经不存在了。
+    ck(i_turn < 0 and i_hit < 0 and ("up", "ctrl") in seq,
+       "怪在身后 + 已按住：当拍只松键，转身等这一刀播完", (seq[:4], i_turn, i_hit))
 
     # 4) 怪消失（2026-12-11 第 2 条改语义）：**后摇内不重判**。
     #    刚打完一刀、目标就消失 → 保持 ATTACKING 发呆，不发键、不退态；
     #    后摇一过目标仍无 → 立刻回 PATROLLING。补刀驻留已删，绝不补刀。
     box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
                            target=None, player_found=True)
-    # 刻意**不清** attack_cd_until：上一步刚出过刀，冷却还在
-    ck(time.perf_counter() < fsm.attack_cd_until, "前置：此刻确实在后摇里")
+    # hold 没有「后摇冻结」：目标消失当拍就松手退态（hold_miss_n=1）。
+    # 但换向/背身放弃会压 `attack_cd_until` 等这一刀播完 —— 那是真实存在的门，
+    # 先清掉它，验的才是「盒里没怪就退」这件事本身。
+    fsm.attack_cd_until = 0.0
     d.clear()
     fsm.tick()
-    ck(fsm.state is BotState.ATTACKING,
-       "后摇内目标消失 → 不动（不提前退态、不重新判）", fsm.state)
-    ck(("tap", "ctrl") not in d.seq(), "后摇内不许补刀")
-    fsm.attack_cd_until = 0.0
-    fsm.tick()
     ck(fsm.state is BotState.PATROLLING,
-       "后摇一过目标仍无 → 回 PATROLLING", fsm.state)
+       "目标消失 → 当拍回 PATROLLING（hold 不等后摇）", fsm.state)
+    ck(fsm._atk_down is False, "退态前已放掉攻击键", fsm._atk_down)
 
     # 5) 同层远处怪 → APPROACHING
     d.clear()
@@ -875,7 +873,7 @@ def _test_states(ck: Check) -> None:
     dH.clear()
     fsmH.tick()
     ck(fsmH.state is BotState.ATTACKING, "前盒内 → 保持 ATTACKING", fsmH.state)
-    ck(("tap", "ctrl") in dH.seq(), "前盒内那一拍出手", dH.seq()[:3])
+    ck(("down", "ctrl") in dH.seq(), "前盒内那一拍按住攻击键", dH.seq()[:3])
     # 2026-12-11 起正常刀不逐刀写日志（60s 汇总一条），本刀几何记在 `_hit_last`。
     ck(" 前 " in getattr(fsmH, "_hit_last", ""),
        "出手要记录本刀几何（_hit_last，供 60s 汇总/排查）",
@@ -887,8 +885,8 @@ def _test_states(ck: Check) -> None:
     dH.clear()
     fsmH.tick()
     ck(fsmH.state is BotState.ATTACKING, "回身盒内 → 也认「能打」（不算出框）", fsmH.state)
-    ck(("tap", "left") in dH.seq() and ("tap", "ctrl") in dH.seq(),
-       "回身盒目标：先转身再出手", dH.seq()[:4])
+    ck(dH.seq() == [("up", "ctrl")],
+       "回身盒 + 已按住：当拍只松键，转身等这一刀播完", dH.seq()[:4])
 
     # ③ 两盒外 → 立刻退出，且日志与闸门同源（溢出拿两个盒里更近的那个算）
     fsmH.attack_cd_until = 0.0
@@ -903,19 +901,19 @@ def _test_states(ck: Check) -> None:
     ck(bool(hit) and "溢出 x240" in hit[0],
        "出框日志的溢出 = 回身盒 440 − 锚 200（与闸门同一个公式）", hit[:1])
 
-    # ④ 后摇冻结（第 2 条）：出刀之后、冷却期间目标跑出盒 → 什么都不做
+    # ④ 已按住时目标跑出两盒 → 当拍松手（hold_miss_n=1，2026-12-12 用户要求
+    #    「怪死 / 盒内无怪立即松开」）。tap 那套「后摇冻结」在 hold 下不存在。
     fsmH.state = BotState.ATTACKING      # ③ 退到了 APPROACHING，先拉回来
     fsmH.attack_cd_until = 0.0
     boxH["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120))
     fsmH.tick()
-    ck(time.perf_counter() < fsmH.attack_cd_until, "前置：刚出过刀、还在后摇")
+    ck(fsmH._atk_down is True, "前置：起手后确实按着", fsmH._atk_down)
     boxH["ws"] = _ws_h(_tgt(anchor=(200, 440), distance=520))
     dH.clear()
     logs_h.clear()
     fsmH.tick()
-    ck(fsmH.state is BotState.ATTACKING, "后摇内目标跑远 → 也不退态", fsmH.state)
-    ck(not dH.seq(), "后摇内一个键都不发", dH.seq()[:3])
-    ck(not any("[打击] 出框" in s for s in logs_h), "后摇内不写「出框」噪音")
+    ck(fsmH._atk_down is False, "出盒当拍即松手（不残留按住）", dH.seq()[:4])
+    ck(("up", "ctrl") in dH.seq(), "松手发的是攻击键 KU", dH.seq()[:4])
 
     # ⑤ 转身键发不出去 → 放弃这一刀（第 6 条），不许背身空挥
     fsmF, boxF, dF, _pF = _mk_fsm()
@@ -952,16 +950,17 @@ def _test_states(ck: Check) -> None:
        "前盒出手记录带 侧/锚/溢出（当拍几何）", line[:1])
     ck(fsmG._last_hit_track == 7, "打中后记下这一刀的 track_id", fsmG._last_hit_track)
 
-    # ② 回身盒出手：记录写「后」，track_id 跟着更新
+    # ② 回身盒 + 已按住 → hold 走「换向重按」分支，当拍不会重新起手
+    #    （`_hit_last` 只在起手时写）。所以这里验「断按重来」，出刀几何在 ① 已验。
     fsmG.attack_cd_until = 0.0
     logs_g.clear()
     boxG["ws"] = _ws_h(_tgt(anchor=(600, 440), distance=100, track_id=8,
                             relative_direction="left", needs_turn=True))
     dG.clear()
+    _brk0 = fsmG._atk_breaks
     fsmG.tick()
-    line = [fsmG._hit_last] if fsmG._hit_last else []
-    ck(bool(line) and " 后 " in line[0], "回身盒出手记录写「后」", line[:1])
-    ck(fsmG._last_hit_track == 8, "换了目标后 _last_hit_track 跟着更新")
+    ck(fsmG._atk_breaks == _brk0 + 1,
+       "回身盒目标：按住期间换向 → 断按重来一次", (fsmG._atk_breaks, dG.seq()[:4]))
 
     # ③ 退出时锁的已是别的目标 → 只写「换目标」，不产出「出框」
     fsmG.attack_cd_until = 0.0
@@ -1044,7 +1043,7 @@ def _test_states(ck: Check) -> None:
                                       anchor=(820, 440)))
     _d.clear()
     _f.tick()
-    ck(("tap", "ctrl") in _d.seq(), "定位回来 → 同一拍就能恢复出手", _d.seq()[:3])
+    ck(("down", "ctrl") in _d.seq(), "定位回来 → 同一拍就能恢复出手", _d.seq()[:3])
     # ⑤ tracker：玩家没定位时 distance 给 inf，别再伪造「怪踩在脚下」
     try:
         from core.matcher import Detection
@@ -1193,6 +1192,13 @@ def _test_states(ck: Check) -> None:
     #          人其实还朝旧方向 → 背对怪挥空气。
     print("\n§5.2 出手顺序（冷却 / 转身 / 锁朝向）")
 
+    # 2026-12-14 删掉 tap 之后，这一节只留**与出手方式无关**的不变量。
+    # 原来还有一批「同向连击省掉转身 / 朝向事实超过 TTL 强制转身」的用例，
+    # 测的是已删除的 `_strike`（每刀一个原子 PRESS + 因果链省转身）。hold 是
+    # 按住不放、客户端自己连砍，脚本侧根本没有「下一刀要不要转身」这件事，
+    # 那批断言连同机制一起删了。换向那一整套（松键 → 等这一刀播完 → 再转 →
+    # 再按住）在 §5.3 里验。
+
     locks: List[str] = []
     fsmS, boxS, dS, _pS = _mk_fsm()
     fsmS.log = lambda s: None
@@ -1206,7 +1212,7 @@ def _test_states(ck: Check) -> None:
     ck(locks == [], "冷却期内不调 lock_facing（假朝向就是把这里锁出来的）", locks)
     ck(("tap", "left") not in dS.seq(),
        "冷却期内不发转身键（僵直期这次转身必被吞）", dS.seq()[:4])
-    ck(("tap", "ctrl") not in dS.seq(), "冷却期内不出刀", dS.seq()[:4])
+    ck(("down", "ctrl") not in dS.seq(), "冷却期内不按攻击键", dS.seq()[:4])
 
     logsU: List[str] = []
     locks2: List[str] = []
@@ -1219,10 +1225,12 @@ def _test_states(ck: Check) -> None:
                           relative_direction="left"), facing=1)
     dU.clear()
     fsmU.tick()
-    taps = [e[2] for e in dU.events if e[1] == "tap"]
-    ck(taps[:2] == ["left", "ctrl"],
-       "过冷却：先转身再出刀（顺序不能反）", taps[:3])
-    ck(locks2 == ["left"], "锁朝向在出手之后调（不预告下一次转身）", locks2)
+    seqU = dU.seq()
+    i_face = next((k for k, e in enumerate(seqU) if e == ("tap", "left")), -1)
+    i_down = next((k for k, e in enumerate(seqU) if e == ("down", "ctrl")), -1)
+    ck(i_face >= 0 and i_down > i_face,
+       "起手顺序：先转身、再按住攻击键（顺序不能反）", seqU[:4])
+    ck(locks2 == ["left"], "锁朝向在起手之后调（不预告下一次转身）", locks2)
     ck("观测" in getattr(fsmU, "_hit_last", ""),
        "出手记录带观测年龄（分辨打的是活怪还是尸体）",
        [getattr(fsmU, "_hit_last", "")])
@@ -1231,80 +1239,39 @@ def _test_states(ck: Check) -> None:
     ck(fsmU.turn_wait >= 0.06, "turn_wait 至少 60ms（0.04 不够客户端翻完身）",
        fsmU.turn_wait)
 
-    # 13.1) 首刀 / 换向那刀**无条件转身**（2026-12-11 用户拍板 1）
-    #       旧代码是 `have = ...; if want != have: face()` —— have 是**读出来**的。
-    #       视觉一旦把当前朝向判反，want == have 成立就一个转身键都不发，
-    #       人物还在旧方向 → 背身挥空。现在 `face()` 幂等，每刀都发。
-    #       2026-12-12 起「每刀」收窄为「同向连击之外每刀」，判据换成动作史
-    #       （见 13.2）；本用例 `_faced` 还是 None，仍属该发的那些刀。
+    # 首刀**无条件转身**（2026-12-11 用户拍板 1）：不能读 `ws.facing` 判「已经朝对」，
+    # 那读数是视觉信念，判反了就一个键不发 → 背身挥空。这里让「人已经朝左、
+    # 怪也在左」（want == 读到的朝向）仍然必须发 face。
     fsmX, boxX, dX, _pX = _mk_fsm()
     fsmX.log = lambda s: None
     fsmX.lock_facing = lambda want, sec: None
     fsmX.state = BotState.ATTACKING
     fsmX.attack_cd_until = 0.0
-    # 人「已经」朝左、怪也在左 → want == have，旧代码会跳过 face
     boxX["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
-                          relative_direction="left"), facing=-1)
+                          relative_direction="left"), facing=-1)   # 本来就朝左
     dX.clear()
     fsmX.tick()
-    tapsX = [e[2] for e in dX.events if e[1] == "tap"]
-    ck(tapsX[:2] == ["left", "ctrl"],
-       "want == 读到的朝向时也照样发转身键（不信读数，只信指令）", tapsX[:3])
+    ck(("tap", "left") in dX.seq(),
+       "want == 读到的朝向时也照样发转身键（不信读数，只信指令）", dX.seq()[:4])
+    ck(getattr(fsmX, "_faced", None) is not None and fsmX._faced[0] == "left",
+       "起手后记下朝向事实", getattr(fsmX, "_faced", None))
 
-    # 13.2) 同向连击跳过 face + turn_wait（2026-12-12 用户拍板 A）
-    #       判据是**动作史**不是读数：上一刀 `face(want)` 返回 True + 此后没出过
-    #       ATTACKING（`enter()` 清 `_faced`）→ 人物必然还朝 want。既然必然朝 want，
-    #       重发幂等的 face 是空操作，还白占固件队列 30ms（`PRESS` 是端侧执行，
-    #       attack 要排队等它做完才按下），`turn_wait` 那 70ms 更不必等。
-    fsmY, boxY, dY, _pY = _mk_fsm()
-    fsmY.log = lambda s: None
-    fsmY.lock_facing = lambda want, sec: None
-    fsmY.state = BotState.ATTACKING
-    fsmY.attack_cd_until = 0.0
-    boxY["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
-                          relative_direction="left"), facing=1)
-    dY.clear()
-    fsmY.tick()
-    ck(getattr(fsmY, "_faced", None) is not None and fsmY._faced[0] == "left",
-       "第一刀（真转身）后记下朝向事实", getattr(fsmY, "_faced", None))
-
-    fsmY.attack_cd_until = 0.0          # 只跳过冷却，状态和目标都不动
-    dY.clear()
+    # 续命那一拍只刷 `KD`，不重发 face：按住期间每拍都 face 会白占固件队列 30ms，
+    # 而且方向键在攻击动作里本来就无效（客户端直接吞）。
+    dX.clear()
+    fsmX.attack_cd_until = 0.0
     _t0 = time.perf_counter()
-    fsmY.tick()
+    fsmX.tick()
     _dt = time.perf_counter() - _t0
-    tapsY = [e[2] for e in dY.events if e[1] == "tap"]
-    ck(tapsY == ["ctrl"], "同向连击不再发转身键（省掉固件队列 30ms）", tapsY)
-    ck(_dt < fsmY.turn_wait * 0.9,
-       "同向连击不再等 turn_wait（这一拍不许有 70ms 睡眠）", "%.1fms" % (_dt * 1000))
+    ck([e[2] for e in dX.events if e[1] == "tap"] == [],
+       "按住期间续命不重发转身键", dX.seq()[:4])
+    ck(_dt < fsmX.turn_wait * 0.9,
+       "续命那一拍不等 turn_wait（起手才等）", "%.1fms" % (_dt * 1000))
 
-    # 换方向 → 照旧真转身（省时必须只落在同向刀上）。用 _ws_h 的 FRONT 盒：
-    # anchor 在朝右前盒里 → 当拍可打，所以这一刀真的会走到 face()，不是被盒判定挡掉。
-    fsmY.attack_cd_until = 0.0
-    boxY["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120,
-                            relative_direction="right"), facing=1)
-    dY.clear()
-    fsmY.tick()
-    tapsY = [e[2] for e in dY.events if e[1] == "tap"]
-    ck(tapsY[:2] == ["right", "ctrl"], "换方向 → 先转身再出刀（不漏省）", tapsY[:3])
-    ck(fsmY._faced is not None and fsmY._faced[0] == "right",
-       "换向后朝向事实跟着更新", getattr(fsmY, "_faced", None))
-
-    # 离开攻击态 → 事实作废（走位 / 跳 / 爬都可能改朝向）
-    fsmY.enter(BotState.PATROLLING)
-    ck(getattr(fsmY, "_faced", None) is None,
-       "离开 ATTACKING 即清朝向事实", getattr(fsmY, "_faced", None))
-
-    # TTL 到期 → 强制真转身（防「事实错了却永远骗下去」）
-    fsmY.state = BotState.ATTACKING
-    fsmY.attack_cd_until = 0.0
-    fsmY._faced = ("left", time.perf_counter() - 2.0)
-    boxY["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
-                          relative_direction="left"), facing=1)
-    dY.clear()
-    fsmY.tick()
-    tapsY = [e[2] for e in dY.events if e[1] == "tap"]
-    ck(tapsY[:2] == ["left", "ctrl"], "朝向事实超过 TTL → 强制真转身", tapsY[:3])
+    # 离开攻击态 → 朝向事实作废（走位 / 跳 / 爬都可能改朝向）
+    fsmX.enter(BotState.PATROLLING)
+    ck(getattr(fsmX, "_faced", None) is None,
+       "离开 ATTACKING 即清朝向事实", getattr(fsmX, "_faced", None))
 
     # 14) 长按连击（2026-12-12，`attack_mode="hold"`，文档外补丁）
     #     这里只验**按键序列**与状态标记；「客户端按住会不会自己连砍」只能实机
@@ -1328,7 +1295,7 @@ def _test_states(ck: Check) -> None:
         return f, b, d
 
     fsmK, boxK, dK = _mk_hold()
-    ck(fsmK.attack_mode == "hold", "attack_mode 读成 hold", fsmK.attack_mode)
+    ck(not hasattr(fsmK, "attack_mode"), "attack_mode 开关已删，只剩 hold")
     ck(fsmK._atk_down is False, "一开始没有按着攻击键", fsmK._atk_down)
     boxK["ws"] = _ws(_tgt(is_in_attack_range=True, anchor=(400, 440), distance=120,
                           relative_direction="left"), facing=1)
@@ -1623,13 +1590,12 @@ def _test_states(ck: Check) -> None:
     # 实跑默认必须是 hold（2026-12-12 用户拍板：拟人优先，真人打怪就是按住不放）。
     # 注意这断言读 **DEFAULTS**，不经过 make_cfg（后者为自测基线钉死 tap）。
     from core import config as _C
-    ck(_C.DEFAULTS["combat"]["attack_mode"] == "hold",
-       "配置默认 attack_mode = hold（拟人优先）",
-       _C.DEFAULTS["combat"]["attack_mode"])
-    ck(fsmZ.attack_mode == "tap", "自测基线仍是 tap（两套用例分开验）", fsmZ.attack_mode)
-    ck(("tap", "ctrl") in dZ.seq() and ("down", "ctrl") not in dZ.seq()
-       and fsmZ._atk_down is False,
-       "tap 模式照旧走原子 PRESS，不留下按住状态", dZ.seq())
+    # 2026-12-14 删掉 tap 后没有「两套语义」：开关字段整个不存在了。
+    ck(not hasattr(fsmZ, "attack_mode"),
+       "CombatFSM 上不再有 attack_mode 字段（只剩 hold 一条路径）")
+    ck(("tap", "ctrl") not in dZ.seq() and ("down", "ctrl") in dZ.seq()
+       and fsmZ._atk_down is True,
+       "只剩 hold：按住攻击键、并留下按住状态", dZ.seq())
 
     # ---- hold 的实跑默认值（2026-12-12 用户要求「怪死/盒内无怪立即松」）----
     fsmV, _bV, _dV, _pV = _mk_fsm(attack_mode="hold")

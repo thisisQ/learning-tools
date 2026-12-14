@@ -42,28 +42,12 @@ _PLAYER_HALF_H = 27.5
 # 退回随机一侧（一级脱困后面本来就要随机跳一下换高度）。
 _FLEE_MIN_DX = 8.0
 
-# 「同向连击」的朝向事实最多信多久（2026-12-12）。
-#
-# 判据不是读 `ws.facing` —— 那个值在 2026-12-12 档 1 之前，于 `facing_lock_sec` 内
-# 就是**我们刚发的键**的回显（`lock_facing()` 直接改写 `current_facing`），锁外才
-# 交给视觉（毒模板恒 left）。用它判同向是自证循环，正是 2026-12-11 拍板 1 否掉的
-# 那条路径。（档 1 已经把回显这条删干净了：lock 只写 `cmd_facing`。但下面的结论
-# 不依赖它 —— 因果链自记与视觉读数无关，两条路都不碰 `ws.facing`。）
-#
-# 实际用的是因果链自记：上一刀 `face(want)` **返回 True** + 此后**没出过 ATTACKING**
-# （走位/跳/爬只发生在 APPROACHING/PATROLLING，`enter()` 里清标记）→ 人物必然朝 want。
-# 既然必然朝 want，再发一次幂等的 `face()` 是纯空操作（还白占固件队列 30ms 的转向
-# 占用，attack 被推迟按下），`turn_wait` 那 70ms 更是不用等。
-#
-# TTL 只当保险：万一游戏里有我们没建模的转向机制，「同向」判定最多骗这么久，
-# 1.5s ≈ 4 刀（attack_delay 0.35）就会到期，强制走一次真转身把事实重新钉住。
-_FACE_FACT_TTL = 1.5
 
 # ---- 长按连击（2026-12-12，文档外补丁，用户拍板 4）-----------------------
-# 05 §5.2 只写了「瞬时 tap 攻击」。hold 是新增路径，由 `combat.attack_mode`
-# 开关选择，**默认 hold**（2026-12-12 用户拍板：拟人优先 —— 真人打怪就是按住不放）。
+# 05 §5.2 只写了「瞬时 tap 攻击」。hold 是 2026-12-12 加的路径，**2026-12-14 起
+# tap 已整个删除，只剩 hold 一条**（用户拍板：拟人优先 —— 真人打怪就是按住不放）。
 #
-# 为什么值得做：tap 模式下 `attack_delay` 是我们**猜**的技能后摇（0.35），
+# 为什么值得做：删掉的那套 tap 要自己猜技能后摇（`attack_delay` 0.35），
 # 换武器/攻速变化就失效，而且每 0.35s 敲一下键本身就不像人。hold 把节奏交还
 # 客户端，脚本侧 0ms 干预，也不再需要知道任何攻速参数。
 #
@@ -1442,14 +1426,13 @@ class CombatFSM:
         # WorldCoord.suppress_ladder() 里那串「174 < 175」的死锁推演。
         self.rope_off = rope_off
 
-        self.attack_delay = float(cb.get("attack_delay", 0.35))
         self.lock_sec = float(cb.get("facing_lock_sec", 0.45))
         # 转身后等多久再按攻击键（2026-12-10）。原来写死 0.04s：`face()` 只是
         # `tap(方向键, hold=turn_tap)`，客户端还要播转身动作，40ms 经常没翻完
         # 就吃到了攻击键 —— 表现是「明明转了却没转」「背对着怪打」。0.07 给足
         # 两帧 @30fps 的余量，代价是每刀多 30ms（只在需要转身时）。
         # 2026-12-12：**只有真需要转身的那一刀才付这 70ms**。同向连击（占一场
-        # 85%+ 的刀数）走 `_FACE_FACT_TTL` 那条因果链，直接出手。
+        # 85%+ 的刀数）走 `_faced` 那条因果链，直接出手。
         self.turn_wait = float(cb.get("turn_wait", 0.07))
         # ---- 补刀驻留（attack_hold_sec / _atk_alive_until）**已删**（2026-12-11）
         # 那是为 3Hz 慢批兜「打一下就走开」写的：窗口内目标断档/贴边出盒也继续挥。
@@ -1459,20 +1442,14 @@ class CombatFSM:
         self._strikes = 0               # 出手计数（[出手] 汇总用）
         # 同向连击（2026-12-12）：`(want, ts)` = 上一刀**确认转身后**的朝向事实。
         #
-        # 谁写：`_strike` 里 `face()` 返回 True 且 `turn_wait` 等完之后。
+        # 谁写：`_hold_tick` 起手时 `face()` 返回 True 且 `turn_wait` 等完之后。
         # 谁清：`enter()` 在「离开 ATTACKING」时清 —— 那一刻起可能走位/跳/爬，
         #       朝向不再可推。这条清理比记一条「走位事件」更省：走位只发生在
         #       非攻击态，状态边界天然覆盖全部路径（含脱困、暂停、换目标）。
-        # 为什么不用 `ws.facing`：见 `_FACE_FACT_TTL` 上方注释（锁期自证循环）。
+        # 为什么不用 `ws.facing`：那个值是「我们刚发的键」的回显，判同向是自证循环。
         self._faced: Optional[Tuple[str, float]] = None
-        self._turn_skips = 0            # 自上次汇总以来「省掉转身」的刀数（观测判据用）
-        # ---- 长按连击状态（2026-12-12）。全部只在 `attack_mode == "hold"` 下有意义，
-        # tap 模式下恒为「未按 / 0」，但放键出口 `_release_attack()` 两模式共用。
-        self.attack_mode = str(cb.get("attack_mode", "hold") or "hold").strip().lower()
-        if self.attack_mode not in ("tap", "hold"):
-            # 配置写错不许静默降级成某个行为：这里回落 hold（= 配置默认值），并留一行日志。
-            self.attack_mode = "hold"
-            self.log("[出手] combat.attack_mode 不是 tap/hold，按 hold 处理")
+        # ---- 长按连击状态（2026-12-12）。2026-12-14 删掉 tap 后这里就是唯一路径，
+        # `_release_attack()` 是状态机的总出口（怪已死 / 出盒 / 退态都走它）。
         # 三个 hold 旋钮（默认值见模块常量，两处数字必须同源）：
         #   · hold_refresh_sec  —— 看门狗续命周期
         #   · hold_miss_frames  —— 连续几拍盒内无怪才松（1 = 当拍就松）
@@ -1841,7 +1818,7 @@ class CombatFSM:
                                     or self.state is BotState.ATTACKING):
             self._last_hit_track = None
             # 出了攻击态就可能走位/跳/爬（这些动作都会改朝向），朝向事实立即作废。
-            # 只在这一处清，别写进 `_strike`：同一段 ATTACKING 内的连续刀必须能续上。
+            # 只在这一处清，别写进 `_hold_tick`：同一段 ATTACKING 内的连续刀必须能续上。
             self._faced = None
             # 离开攻击态必须放掉攻击键（2026-12-12）。这里是 hold 模式的主要出口：
             # 怪死了 `t is None`、出框改追 APPROACHING、进 UNSTUCK 全都经由本函数。
@@ -1992,7 +1969,7 @@ class CombatFSM:
             # 要等最多 0.45s 才重按，观感就是「喝口药站一下」（2026-12-13 用户观察）。
             # 清零续命计时，让**下一拍（25ms）**立刻补一次幂等 `KD`。
             # 只清计时，不改 `_atk_down`：键本来就没松（松了会被 `_release_attack` 记）。
-            if self.attack_mode == "hold" and self._atk_down:
+            if self._atk_down:
                 self._atk_kd_t = 0.0
             return                              # 一拍最多喝一种，HP 已优先
 
@@ -2071,8 +2048,6 @@ class CombatFSM:
         `walk_to_x` 会把换层动作打断；跳跃的落点本来就在台边。
         **tap 模式放行**：那套打法不靠按住键，`_pos_blocked` 自己也直接返回 False。
         """
-        if self.attack_mode != "hold":
-            return False
         if self.patrol.phase in _TRANSIT_PHASES:
             return False
         node = self.platform_node(self.platform_of(ws))
@@ -2430,104 +2405,9 @@ class CombatFSM:
     def _dir_of(self, t) -> str:
         return "right" if getattr(t, "relative_direction", "right") == "right" else "left"
 
-    def _strike(self, ws: WorldState, t, want: str) -> bool:
-        """出手：**冷却判断 →（必要时）转身 → 攻击 → 锁朝向**，顺序是硬要求。
-
-        第一版顺序把 `face()` / `lock_facing()` 写在冷却判断**前面**，用户实测
-        「怪在背面也打」，链路是三步：
-
-          ① 上一刀还在僵直/冷却时进来，先发了 `face(want)` —— 游戏正在播攻击
-             动作，这次转身键被吞掉，人物实际没转；
-          ② 紧跟着的 `lock_facing(want)` 把视觉朝向**直接改写**成 want
-             （当时的 mainview.FacingEngine.lock → `current_facing = facing`，
-             且锁定期内 `arbitrate()` 一律返回它），
-             ——这条回显 2026-12-12 档 1 已删：`lock()` 现在只写 `cmd_facing`；
-          ③ 下一拍 `ws.facing` 报的就是 want → 判定「已经在正确方向」→ 跳过
-             `face()` 直接 `attack()`，人其实还朝旧方向 → 背对着怪挥空气。
-
-        2026-12-11：冷却期直接返回，**一个朝向相关的键都不发**；真到出手那一拍
-        才转身、等 `turn_wait` 让客户端翻过来、再攻击，最后才锁朝向。
-
-        2026-12-12（用户拍板 A）：第 ③ 步的病根是**判据读 `ws.facing`**，不是
-        「跳过转身」这件事本身。现在同向连击跳过 face + turn_wait，判据换成
-        自己的动作史（`_faced`：上一刀 face 成功 + 此后没出过 ATTACKING），
-        不经过任何视觉读数 —— 详见下方分支注释与 `_FACE_FACT_TTL`。
-        """
-        now = time.perf_counter()
-        if now < self.attack_cd_until:
-            return False
-        # **同向连击跳过转身**（2026-12-12 用户拍板 A）。
-        #
-        # 被否掉的旧写法是 `have = "right" if ws.facing >= 0 else "left"; if want != have: face()`：
-        # 它把「朝向对不对」押在 `ws.facing` 读数上，而那个值在当年 `facing_lock_sec` 内
-        # 就是**我们刚发的键的回显**（`lock_facing()` 直接改写 `current_facing`，
-        # 锁期 `arbitrate()` 一律返回锁值；该回显 2026-12-12 档 1 已删）；视觉判反 /
-        # 毒模板恒 left 时，一路判成「已经在正确方向」→ 一个键不发 → 背身挥空。
-        # 这是自证循环，必须拆掉。
-        #
-        # 现在的判据是**因果链自记**：上一刀 `face(want)` 返回 True（键真发出去了）
-        # + 此后没离开 ATTACKING（`enter()` 清标记；走位/跳/爬只发生在别的状态）
-        # → 人物必然还朝 want。不读任何视觉量，所以没有自证问题。
-        #
-        # 既然必然朝 want：重发幂等的 `face()` 是空操作，还白占固件队列 30ms
-        # （`PRESS` 是端侧执行，attack 要排在它后面才按下），`turn_wait` 也不必等。
-        # 两刀间隔 ~440ms → ~365ms（attack_delay 0.35 是硬底，见 config 注释）。
-        _f = self._faced
-        if _f is not None and _f[0] == want and now - _f[1] <= _FACE_FACT_TTL:
-            self._turn_skips += 1
-            # 事实有效期内不再刷新 ts 是**故意**的：刷新会让 TTL 永远不到期，
-            # 一旦朝向事实错了就无限骗下去。让它按「最后一次真转身」计时归零。
-        else:
-            # **face() 返回 False（键没发出去）→ 本刀直接放弃**（2026-12-11 用户拍板 6）。
-            # 原来这里失败了照样 `attack()`：人物还朝旧方向，那一刀 100% 背身挥空。
-            # 既然「必然打不中」，不如什么都不打，等下一拍（冷却只压 0.05s，
-            # 不影响下一拍立刻重试；比按满 attack_delay 更积极）。
-            if not self.motion.face(want):
-                self._faced = None      # 键没发出去，手里的事实不再可信
-                self._strikes += 1
-                self.log("[出手] #%d 轨迹%s 转身键发送失败，本刀放弃（不背身挥空）"
-                         % (self._strikes, getattr(t, "track_id", "-") or "-"))
-                self.attack_cd_until = time.perf_counter() + 0.05
-                return False
-            time.sleep(self.turn_wait)
-            self._faced = (want, time.perf_counter())
-        # 出手前最后一眼：**按攻击键的这一瞬**怪还在不在盒里（2026-12-11）。
-        # 判定在 `turn_wait` 之前，键在其后 70ms 才按下去 —— 这中间人走两步、怪跑一步，
-        # 都可能让这一刀擦着盒边挥出去。日志要写这一瞬，不写 70ms 前的好消息。
-        # （2026-12-12：同向连击没有这 70ms，判定时刻就是攻击键发出时刻。）
-        side, ox, oy = self._box_side(ws, t)
-        self.motion.attack()
-        self._last_hit_track = getattr(t, "track_id", None)
-        self.attack_cd_until = time.perf_counter() + self.attack_delay
-        if self.lock_facing is not None:
-            try:
-                self.lock_facing(want, self.lock_sec)
-            except Exception:
-                pass
-        self._strikes += 1
-        # 观测年龄要留下来：`attack_max_age` 就是「多旧的观测还允许挥刀」，
-        # 没有它就分不清「这一刀打的是活怪」还是「对着外推的位置挥」。
-        age = ("-" if t is None else
-               "%.2fs前" % max(0.0, now - float(getattr(t, "last_update_ts", now))))
-        _dist = int(float(getattr(t, "distance", 0.0) or 0.0))
-        # 2026-12-11 用户要求精简：正常刀**不逐刀打**，只累计 + 记住最近一刀，
-        # 每 60s 汇总一条。一局 4802 条逐刀日志里 99% 几何正常，真正要看的是
-        # 「转身键发送失败」那种异常（上面分支照旧逐条打）；汇总行的「最近」
-        # 段保留当拍锚点/溢出/观测年龄，需要核对某刀时翻得到。
-        self._hit_last = ("#%d 轨迹%s 距%d %s 锚(%d,%d) 溢出x%.0f y%.0f 观测%s 朝%s"
-                          % (self._strikes, getattr(t, "track_id", "-") or "-",
-                             _dist, side, anchor_of(t)[0], anchor_of(t)[1], ox, oy, age,
-                             "右" if want == "right" else "左"))
-        self._hit_n += 1
-        self._hit_dsum += _dist
-        self._hit_side[0 if want == "right" else 1] += 1
-        self._report_hits(time.perf_counter())
-        return True
-
     def _report_hits(self, now: float) -> None:
-        """60s 出手汇总。两模式各一行，计数口径不同，别混着看。
+        """60s 出手汇总（2026-12-14 删掉 tap 后只剩 hold 一套口径）。
 
-        tap：`%d刀` = 真正按下去的攻击键次数，`同向%d` = 其中省掉转身的刀数。
         hold：`起手%d` = 按住动作的次数（一次按住可能管客户端连砍十几刀），
               `断按%d` = 由于换向而松手重按的次数，`缺帧退态%d` = 因「连续 N 拍
               不在盒里」而退态的次数（判 `_ATK_MISS_N` 够不够），
@@ -2537,48 +2417,35 @@ class CombatFSM:
         if now - self._hit_report_t < 60.0:
             return
         self._hit_report_t = now
-        if self.attack_mode == "hold":
-            held = self._atk_held_sum + (
-                max(0.0, now - self._atk_t0) if self._atk_down else 0.0)
-            self._atk_held_sum = 0.0
-            if self._atk_down:
-                # 正在按着：窗口从这里重新起算，否则下一窗口会把同一段重复累加。
-                self._atk_t0 = now
-            # 「按住占比」是 hold 的命脉：它接近 100% 说明一直按着让客户端连砍；
-            # 掉到 50% 以下说明一直在断按（锚点抖 / 位置守卫在反复触发）。
-            # 放键原因单列（2026-12-12 用户要求）：`怪已死` 高 = 正常打完了；
-            # `out_of_anchor` / `plat_edge` 高 = 一直被撞出安全区，攻击时间被走位吃掉。
-            _rel = " ".join("%s%d" % (k, v)
-                            for k, v in sorted(self._rel_cnt.items(), key=lambda x: -x[1])
-                            if v)
-            self.log("[出手] 60s hold 起手%d 断按%d 缺帧退态%d 按住%.1fs 均距%d"
-                     " | 吞键重转%d 背身放弃%d | 松手 %s | 回撤 %d 次 均%.2fs | 最近 %s"
-                     % (self._atk_starts, self._atk_breaks, self._atk_miss_exit, held,
-                        int(self._hit_dsum / max(1, self._hit_n)), self._atk_turn_fix,
-                        self._atk_abandon,
-                        _rel or "-",
-                        self._retreat_n,
-                        self._retreat_ms / max(1, self._retreat_n), self._hit_last))
-            self._atk_starts = 0
-            self._atk_breaks = 0
-            self._atk_miss_exit = 0
-            self._atk_turn_fix = 0
-            self._atk_abandon = 0
-            self._rel_cnt = {}
-            self._retreat_n = 0
-            self._retreat_ms = 0.0
-        else:
-            # 「同向」计数是 2026-12-12 这套改动的**判据体检**。读数要按 TTL 折算：
-            # TTL 1.5s ÷ 单刀 ~0.4s ≈ 每 4 刀强制真转身一次，所以同向率的**理论上限
-            # 就是 ~75%**（再掺上真实换边会更低，实测预期 60~75%）。
-            #   · 明显低于 50% → `_faced` 一直被 `enter()` 清掉（走位/状态抖动太频繁），
-            #     这次切换基本没拿到收益，要查状态抖动而不是这套判据；
-            #   · 高到 90%+ 却频繁背身空刀 → 朝向事实在骗人，立刻回滚。
-            self.log("[出手] 60s %d刀 同向%d 均距%d 朝右%d 朝左%d | 最近 %s"
-                     % (self._hit_n, self._turn_skips,
-                        int(self._hit_dsum / max(1, self._hit_n)),
-                        self._hit_side[0], self._hit_side[1], self._hit_last))
-            self._turn_skips = 0
+        held = self._atk_held_sum + (
+            max(0.0, now - self._atk_t0) if self._atk_down else 0.0)
+        self._atk_held_sum = 0.0
+        if self._atk_down:
+            # 正在按着：窗口从这里重新起算，否则下一窗口会把同一段重复累加。
+            self._atk_t0 = now
+        # 「按住占比」是 hold 的命脉：它接近 100% 说明一直按着让客户端连砍；
+        # 掉到 50% 以下说明一直在断按（锚点抖 / 位置守卫在反复触发）。
+        # 放键原因单列（2026-12-12 用户要求）：`怪已死` 高 = 正常打完了；
+        # `out_of_anchor` / `plat_edge` 高 = 一直被撞出安全区，攻击时间被走位吃掉。
+        _rel = " ".join("%s%d" % (k, v)
+                        for k, v in sorted(self._rel_cnt.items(), key=lambda x: -x[1])
+                        if v)
+        self.log("[出手] 60s hold 起手%d 断按%d 缺帧退态%d 按住%.1fs 均距%d"
+                 " | 吞键重转%d 背身放弃%d | 松手 %s | 回撤 %d 次 均%.2fs | 最近 %s"
+                 % (self._atk_starts, self._atk_breaks, self._atk_miss_exit, held,
+                    int(self._hit_dsum / max(1, self._hit_n)), self._atk_turn_fix,
+                    self._atk_abandon,
+                    _rel or "-",
+                    self._retreat_n,
+                    self._retreat_ms / max(1, self._retreat_n), self._hit_last))
+        self._atk_starts = 0
+        self._atk_breaks = 0
+        self._atk_miss_exit = 0
+        self._atk_turn_fix = 0
+        self._atk_abandon = 0
+        self._rel_cnt = {}
+        self._retreat_n = 0
+        self._retreat_ms = 0.0
         self._hit_n = 0
         self._hit_dsum = 0
         self._hit_side = [0, 0]
@@ -2667,7 +2534,7 @@ class CombatFSM:
         无限断下去。额度用尽后不在这里继续死磕，交给 `_hold_tick` 的「背身放弃」
         分支退态重进（`enter()` 会把额度复位）。
         """
-        if self.attack_mode != "hold" or not self._atk_down:
+        if not self._atk_down:
             return False
         if self._atk_turn_retry >= self.hold_turn_retry:
             return False
@@ -2690,8 +2557,8 @@ class CombatFSM:
     def _hold_tick(self, ws: WorldState, t, want: str) -> None:
         """长按模式的一拍：起手 / 维持续命 / 换向（等这一刀播完再重按）。
 
-        与 `_strike` 的分工：`_strike` 是「按一下就走」，这里是「按住，让客户端
-        自己连砍」。所以这里**没有 `attack_delay` 的等待** —— 脚本侧 0ms，节奏
+        2026-12-14 删掉 tap 的 `_strike` 之后这是唯一出手路径：按住，让客户端
+        自己连砍。所以这里**没有任何后摇等待** —— 脚本侧 0ms，节奏
         全归客户端；唯一的周期性动作是每 `hold_refresh`（默认 0.45s）补一枪 `KD`
         压看门狗。
 
@@ -2795,6 +2662,10 @@ class CombatFSM:
             self._atk_miss = 0
             self._strikes += 1
             self._atk_starts += 1
+            # 换目标检测（`_log_no_reach` 第 2377 行那段）靠这个轨迹号：
+            # 原来只在 `_strike` 里写，2026-12-14 删 tap 时漏搬过来 ——
+            # 不补的话「出框」永远是真空挥统计，换目标的假出框会全算进去。
+            self._last_hit_track = getattr(t, "track_id", None)
             # 观测：hold 的「一刀」= 一次起手，几何只在这里记一次。按住期间锚点
             # 漂移是常态，逐拍记会让 60s 汇总的「最近」永远是抖动值。
             side, ox, oy = self._box_side(ws, t)
@@ -2851,9 +2722,6 @@ class CombatFSM:
         `_retreat_from_edge` 必须拿**同一张平台**算阈值。各算一遍时实测会打架
         （16:19:53 按 91 宽台判临边，16:19:56 回撤却按 1187 宽台算目标）。
         """
-        if self.attack_mode != "hold":
-            self._pos_guard = False
-            return False
         if ws.world_pos is None:
             return self._pos_guard
         px = float(ws.world_pos[0])
@@ -3083,10 +2951,7 @@ class CombatFSM:
         if t is not None and ws.in_box_now(t):
             self._atk_miss = 0          # 回到盒里：缺帧计数清零（hold 去抖用）
             want = self._dir_of(t)
-            if self.attack_mode == "hold":
-                self._hold_tick(ws, t, want)
-            else:
-                self._strike(ws, t, want)
+            self._hold_tick(ws, t, want)
             return
         # 2) 不在盒里 / 目标断档 → 退出（05 §2：范围失守立刻退出）。
         #    驻留补刀已删（2026-12-11）：它只占 3% 的刀，却在「怪已死、锚点
@@ -3096,20 +2961,19 @@ class CombatFSM:
         #    2026-12-12 用户要求「怪死 / 盒内无怪立即松开」）。调大它是抗抖旋钮：
         #    hold 断一次要 KU + face(30ms) + turn_wait(70ms) + KD，锚点单帧抖动
         #    就会反复断 —— 实机遇到「怪没死就断按」把它改成 2~3（50~75ms）。
-        if self.attack_mode == "hold":
-            self._atk_miss += 1
-            if self._atk_miss < self.hold_miss_n:
-                return
-            # 起手保护窗（默认 0 = 不保护，与「立即松」一致）
-            if (self.hold_protect > 0.0 and self._atk_down
-                    and now - self._atk_t0 < self.hold_protect):
-                return
-            if self._atk_down:
-                self._atk_miss_exit += 1
-                # **先松键再退态**（2026-12-12）：`enter()` 里也会松，但那是通用出口，
-                # 而这里要的是「怪死的那一刻就松」，不能等 enter() 前面那堆日志/统计
-                # 走完，更不能因为某个分支提前 return 就把键留在按下状态。
-                self._release_attack("出盒" if t is not None else "怪已死")
+        self._atk_miss += 1
+        if self._atk_miss < self.hold_miss_n:
+            return
+        # 起手保护窗（默认 0 = 不保护，与「立即松」一致）
+        if (self.hold_protect > 0.0 and self._atk_down
+                and now - self._atk_t0 < self.hold_protect):
+            return
+        if self._atk_down:
+            self._atk_miss_exit += 1
+            # **先松键再退态**（2026-12-12）：`enter()` 里也会松，但那是通用出口，
+            # 而这里要的是「怪死的那一刻就松」，不能等 enter() 前面那堆日志/统计
+            # 走完，更不能因为某个分支提前 return 就把键留在按下状态。
+            self._release_attack("出盒" if t is not None else "怪已死")
         if t is None:
             self.enter(BotState.PATROLLING)
             return
@@ -3292,9 +3156,7 @@ class CombatFSM:
         if node is None:
             return 25
         brk = self._edge_limits(node)[0]
-        if self.attack_mode == "hold":
-            return int(brk + self.retreat_tol)
-        return int(min(brk, 60.0))
+        return int(brk + self.retreat_tol)
 
     def _t_attack_only(self, ws: WorldState) -> None:
         """原地炮台：不巡逻，只打贴脸的怪。"""

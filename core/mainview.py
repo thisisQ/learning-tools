@@ -61,7 +61,7 @@ _DIR_OF_NAME = {
 
 # 2026-12-12 档 2（彻底版，用户拍板）：攻击盒**直接吃视觉信念**，不再有
 # 「近期发过键就信指令」这条口径，所以原来那个 `_BOX_CMD_FAITH_SEC = 1.5`
-# 常量已删（它当年与 combat `_FACE_FACT_TTL` 对齐，一并作废）。
+# 常量已删（它当年与 combat 那个「朝向事实 TTL」对齐，一并作废）。
 
 
 
@@ -435,7 +435,7 @@ class FacingEngine:
     `_dir_of()`（怪锚 vs 人物 x 的几何量），转身判据是 `_faced` 因果链，都不读朝向。
     代价只是判反时怪被标 `needs_turn` → 每刀多付一次 `face()`（30ms tap + 70ms 等）。
 
-    `ws.facing` 现在不参与打怪：转身走 `_faced` 因果链 + `_FACE_FACT_TTL`，
+    `ws.facing` 现在不参与打怪：转身走 `_faced` 因果链（那条 TTL 2026-12-14 已删），
     脱困走 `_flee_dir()`，两个都不读它。它只影响 HUD / `[打击] 出框` 日志 /
     `pick_target` 的 `same_side` 第二关键字。
     """
