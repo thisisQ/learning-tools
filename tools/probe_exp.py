@@ -148,6 +148,61 @@ def cmd_dir(args) -> int:
     return 0
 
 
+def _selftest_accept() -> list:
+    """记账状态机自测（2026-12-14 从临时 heredoc 移进来，防回归）。
+
+    直接灌 `_accept()`，不碰 OCR / 线程 —— 这里验的是"该不该记账"，
+    与能不能读对是两个独立的失败面。
+    """
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from core.exptracker import ExpTracker
+
+    e = ExpTracker({"exp": {"period": 3.0}}, log=None)
+    t = [1000.0]
+    out = []
+
+    def step(v, dt=3.0, active=True):
+        t[0] += dt
+        e._accept(v, str(v), active, t[0])
+        return e.snapshot()
+
+    def ck(name, cond, detail=""):
+        out.append((name, bool(cond), detail))
+
+    s = step(94.0)
+    ck("首拍建基线", s["pct"] == 94.0 and s["gain"] == 0.0)
+    s = step(96.0)
+    ck("正常小涨记账", abs(s["gain"] - 2.0) < 1e-6 and abs(s["active_s"] - 3.0) < 1e-6)
+    s = step(8.05)
+    ck("升级跨零首拍挂起", s["levelups"] == 0 and abs(s["gain"] - 2.0) < 1e-6)
+    s = step(8.10)
+    # 挂起那拍不更新 `_last_t`，这一拍会把 6s 一起补上 —— 那 3s 也是真在刷
+    ck("升级二拍确认", s["levelups"] == 1 and abs(s["gain"] - 14.10) < 1e-6
+       and abs(s["active_s"] - 9.0) < 1e-6, "delta=(100-96)+8.10，active 补 6s")
+    # 断档：隔 20s 才回来（测谎挂起时 engine 整段跳过 submit 就是这个形态）
+    s = step(8.12, dt=20.0)
+    ck("断档重建基线", s["gap"] == 1 and abs(s["pct"] - 8.12) < 1e-6,
+       "pct=%.2f gap=%d" % (s["pct"], s["gap"]))
+    ck("断档不记时长", abs(s["active_s"] - 9.0) < 1e-6, "active_s=%.1f 应为 9.0" % s["active_s"])
+    ck("断档不记增长", abs(s["gain"] - 14.10) < 1e-6, "gain=%.2f 应仍 14.10" % s["gain"])
+    s = step(8.30)
+    ck("断档后恢复计时", abs(s["active_s"] - 12.0) < 1e-6 and abs(s["gain"] - 14.28) < 1e-6,
+       "active_s=%.1f gain=%.2f" % (s["active_s"], s["gain"]))
+    s = step(3.0)
+    ck("误读倒退丢弃", s["reject"] == 2 and abs(s["pct"] - 8.30) < 1e-6,
+       "reject=%d（含升级挂起那 1 次）" % s["reject"])
+    s = step(8.40, active=False)
+    ck("暂停不累计", abs(s["gain"] - 14.28) < 1e-6 and abs(s["active_s"] - 12.0) < 1e-6
+       and abs(s["pct"] - 8.40) < 1e-6, "读数更新但不计时")
+    e.reset()
+    s = e.snapshot()
+    ck("reset 清零", s["gain"] == 0.0 and s["active_s"] == 0.0 and s["gap"] == 0
+       and abs(s["pct"] - 8.40) < 1e-6)
+    e.close()
+    return out
+
+
 def cmd_selftest(args) -> int:
     cases = [
         ("32379[23.35%]", 23.35), ("32379[23.35/]", 23.35), ("[23.35%]", 23.35),
@@ -162,8 +217,17 @@ def cmd_selftest(args) -> int:
         if not ok:
             bad += 1
         print("  %-18r → %-7s 期望 %-7s %s" % (text, got, want, "ok" if ok else "FAIL"))
-    print("selftest %d/%d" % (len(cases) - bad, len(cases)))
-    return 0 if bad == 0 else 1
+    print("-- 正则 %d/%d" % (len(cases) - bad, len(cases)))
+
+    acc = _selftest_accept()
+    abad = 0
+    for name, ok, detail in acc:
+        if not ok:
+            abad += 1
+        print("  %-14s %-5s %s" % (name, "ok" if ok else "FAIL", detail))
+    print("-- 记账 %d/%d" % (len(acc) - abad, len(acc)))
+    print("selftest %d/%d" % (len(cases) + len(acc) - bad - abad, len(cases) + len(acc)))
+    return 0 if (bad + abad) == 0 else 1
 
 
 def main() -> int:

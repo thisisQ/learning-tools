@@ -37,6 +37,9 @@ EXP 走 OCR，血/蓝继续走像素，两套互不推翻。
     `delta = (100 - last) + cur`，并 +1 升级计数。
   · `active=False`（暂停/测谎挂起）时**只更新当前值，不累计时长、不累计 +%、不进滑窗**
     —— 效率的分母必须是"真的在刷"的时间。
+  · 两拍间隔 > `gap_s`（默认 10s）= 断档（测谎挂起期间根本没 submit / 窗口最小化 /
+    机器休眠 / worker 卡住）：当前读数当新基线，**分子分母一起丢**。
+    只丢时长会让效率虚高（跨断档的增长挤进 3s），只推时间戳则治不了根。
 """
 from __future__ import annotations
 
@@ -148,6 +151,10 @@ class ExpTracker:
         self.jump_max = max(0.5, float(e.get("jump_max", 5.0)))
         self.level_hi = float(e.get("level_hi", 90.0))
         self.level_lo = float(e.get("level_lo", 15.0))
+        # 断档阈值（秒）：两次成功读数间隔超过它，就认为中间那段"没在看"
+        # （测谎挂起 / 窗口最小化 / 机器休眠 / worker 卡住），重建基线。
+        # 正常 period=3s，队列满丢帧最多推迟到 6.4s，10s 留 1.5 倍余量。
+        self.gap_s = max(5.0, float(e.get("gap_s", 10.0)))
         self.enabled = bool(e.get("enable", True))
         self.log = log or (lambda *a, **k: None)
 
@@ -170,6 +177,8 @@ class ExpTracker:
         self._n_ocr = 0
         self._n_miss = 0
         self._n_reject = 0
+        self._n_gap = 0               # 断档次数（只做诊断，不进效率）
+        self._gap_log_t = 0.0         # 断档日志限流（30s 一条）
         self._warned = ""             # 同一类异常只报一次，避免 3s 一条刷屏
 
     # ------------------------------------------------------------------ 对外
@@ -198,6 +207,7 @@ class ExpTracker:
             self._gain = 0.0
             self._active_s = 0.0
             self._levelups = 0
+            self._n_gap = 0
             self._pending, self._pending_kind = None, ""
             self._win.clear()
             if self._cur is not None:
@@ -230,6 +240,7 @@ class ExpTracker:
                 "ocr": self._n_ocr,
                 "miss": self._n_miss,
                 "reject": self._n_reject,
+                "gap": self._n_gap,
             }
 
     # ------------------------------------------------------------------ 内部
@@ -295,6 +306,25 @@ class ExpTracker:
 
             prev = self._cur
             dt = max(1e-3, now - (self._last_t or now))
+
+            # 断档（2026-12-14 哈基米指出）：测谎挂起期间 `engine._loop` 整段跳过
+            # submit，`_last_t` 停在挂起前 —— 恢复后第一拍 dt 会把整段挂起时间
+            # 算进 `_active_s`，总效率被低估好几倍。
+            # **不能只在挂起时补一拍 submit(active=False)**：挂起期间 ROI 里是测谎
+            # 小游戏的画面，会把垃圾读数写进 `_cur`；而且只推 `_last_t` 也治不了根
+            # —— 分子（跨断档的真实增长）还在，分母却变干净 → 效率虚高。
+            # 这里分子分母一起丢：当前读数当新基线，该段既不计 +% 也不计时长。
+            if dt > self.gap_s:
+                self._n_gap += 1
+                self._cur, self._last_t = val, now
+                self._pending, self._pending_kind = None, ""
+                self._win.append((now, self._gain))
+                if now - self._gap_log_t >= 30.0:
+                    self._gap_log_t = now
+                    self.log("[经验] 断档 %.0fs，读数重建基线 %.2f%%（该段不计入效率，"
+                             "累计断档 %d 次）" % (dt, val, self._n_gap))
+                return
+
             # 升级跨零：上一拍高位、这一拍低位
             levelup = (prev > self.level_hi and val < self.level_lo)
             delta = (100.0 - prev) + val if levelup else (val - prev)

@@ -61,7 +61,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel,
 # 放大是为了给首页地图实况腾一行，同时**预览窗高度不缩水**（720 宽时预览是 590×332）。
 WIN_W = 980
 WIN_H = 1010
-WIN_MIN_W = 820       # 再窄状态页两列读数会被挤成三行
+WIN_MIN_W = 920       # 三栏最小需求：动作 382(钉死) + 读数 244 + 经验 200 + 间距 24 + 窗口边距 24
 WIN_MIN_H = 860       # 再矮 tabs(272)+地图(250)+日志(72) 就压掉预览窗
 VIEW_MIN_W = 320      # 预览最小宽度；实际尺寸随窗口自适应（见 _paint_view）
 VIEW_MAX_W = 1280     # 预览缩放上限：再大 QImage 转换就开始吃主线程
@@ -735,18 +735,107 @@ def _mark_text(a: dict) -> str:
     return "%s  x=%.0f y=%.0f" % (pid, a["x"], a["y"])
 
 
-class _DblLabel(QLabel):
-    """双击一下就发信号的 QLabel（2026-12-14）。
+def _fmt_eta(h) -> str:
+    """ETA 小时数 → 「1h23m」这种短格式（状态页右侧那 200px 放不下长文本）。"""
+    if not h or h <= 0:
+        return "-"
+    m = int(round(float(h) * 60.0))
+    if m < 60:
+        return "%dm" % m
+    if m < 6000:                      # 100 小时以内给 h+m，再长只给小时
+        return "%dh%02dm" % (m // 60, m % 60)
+    return "%.0fh" % (m / 60.0)
 
-    只给「经验」这一格用：EXP 累计/效率是长周期数字，换图或换人重测时得有个
-    能随手清零的入口，但状态页 2×6 十二格已经占满，塞不进按钮 —— 双击零成本。
+
+class _ExpPanel(QWidget):
+    """经验统计 6 行小表（2026-12-14）。
+
+    原来挤在状态页 2×6 网格的最后一格里，只能显示 `23.35% +3.40% 11.2%/h`，
+    近 5 分效率和 ETA 得悬停才看得到。改版后动作面板挪到最左、右侧腾出整块，
+    直接摆成小表 —— 挂机时扫一眼就全在。
+
+    整块双击 = 清零（`reset()`），换图/换人重测效率时不用重启。
+    `Ocr / 读不到 / 丢弃 / 断档` 这些细项仍在 tooltip 里，平时不占行。
     """
 
     double_clicked = Signal()
 
+    # (键, 行名) —— 顺序就是显示顺序
+    ROWS = (("pct", "当前"), ("gain", "本次累计"), ("rate", "总效率"),
+            ("win", "近5分"), ("eta", "预计升级"), ("active", "有效时长"))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(200)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(3)
+
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        t = QLabel("经验 EXP")
+        t.setStyleSheet("color:#9a9a9a;font-size:11px;")
+        head.addWidget(t)
+        hint = QLabel("双击清零")
+        hint.setStyleSheet("color:#6f6f6f;font-size:10px;")
+        head.addWidget(hint)
+        head.addStretch(1)
+        lay.addLayout(head)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(5)
+        self.val: Dict[str, QLabel] = {}
+        for r, (k, name) in enumerate(self.ROWS):
+            lab = QLabel(name)
+            lab.setStyleSheet("color:#777;")
+            lab.setFixedWidth(56)
+            v = QLabel("-")
+            v.setFont(QFont("Consolas", 10))
+            v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            v.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            grid.addWidget(lab, r, 0, Qt.AlignVCenter)
+            grid.addWidget(v, r, 1, Qt.AlignVCenter)
+            self.val[k] = v
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+        lay.addStretch(1)
+        self.setToolTip("双击清零累计（换图测效率用）")
+
     def mouseDoubleClickEvent(self, ev) -> None:  # noqa: N802 (Qt 命名)
         self.double_clicked.emit()
         super().mouseDoubleClickEvent(ev)
+
+    def set_state(self, e) -> None:
+        """把 `ExpTracker.snapshot()` 填进小表。`e` 为 None/未读到都不抛。"""
+        if not e:
+            for v in self.val.values():
+                v.setText("-")
+            return
+        pct = e.get("pct")
+        if pct is None:
+            self.val["pct"].setText("等待读数")
+        else:
+            self.val["pct"].setText("%.2f%%" % pct)
+        gain = float(e.get("gain") or 0.0)
+        lu = int(e.get("levelups") or 0)
+        self.val["gain"].setText("+%.2f%%%s" % (gain, (" ·升%d" % lu) if lu else ""))
+        self.val["rate"].setText("%.1f %%/h" % float(e.get("rate") or 0.0))
+        self.val["win"].setText("%.1f %%/h" % float(e.get("win_rate") or 0.0))
+        self.val["eta"].setText(_fmt_eta(e.get("eta_h")))
+        self.val["active"].setText("%.0f 分" % (float(e.get("active_s") or 0.0) / 60.0))
+        self.setToolTip("EXP %.2f%%（累计 +%.2f%%，升级 %d 次）\n"
+                        "总效率 %.2f%%/h · 近5分 %.2f%%/h · 预计升级 %s\n"
+                        "有效刷怪 %.0f 分钟\n"
+                        "OCR %d 次 / 读不到 %d / 丢弃 %d / 断档 %d\n"
+                        "原始：%s\n双击清零累计"
+                        % (float(pct or 0.0), gain, lu,
+                           float(e.get("rate") or 0.0), float(e.get("win_rate") or 0.0),
+                           _fmt_eta(e.get("eta_h")), float(e.get("active_s") or 0.0) / 60.0,
+                           int(e.get("ocr") or 0), int(e.get("miss") or 0),
+                           int(e.get("reject") or 0), int(e.get("gap") or 0),
+                           e.get("raw") or "-"))
 
 
 class _KeyGuard(QObject):
@@ -2011,7 +2100,6 @@ class HudWindow(QMainWindow):
         self._boot_slow = False              # 5s 后用尽 → 转每 5s 一次的慢速轮询（不放弃）
         self._boot_why = ""                  # 最近一次没收起来的原因（闸门用它，别说笼统话）
         self._probe_port = ""                # auto_detect 扫到的端口，重试时复用（否则每次 1.5s）
-        self._labels: Dict[str, QLabel] = {}
         self._view_img = None                # 最近一帧（原始像素），贴图时按控件尺寸缩放
         self._cur_map: Optional[int] = None
         self._combat_map: Optional[int] = None
@@ -2083,50 +2171,16 @@ class HudWindow(QMainWindow):
         self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.tabs.setMaximumHeight(TAB_H)
 
-        # --- 状态页（00 §1 调试仪表盘）
+        # --- 状态页（00 §1 调试仪表盘）：三栏 = 动作 / 核心读数 / 经验
+        # 2026-12-14 用户拍板改版：原来左边 12 格调试读数只留 6 项核心
+        # （地图/平台/朝向/状态/怪物/帧率），动作面板从最右挪到最左，
+        # 经验单独抽成右侧 6 行小表 —— 挂机时不用悬停就能看全。
         page_state = QWidget()
         hstate = QHBoxLayout(page_state)
         hstate.setContentsMargins(6, 6, 6, 6)
-        hstate.setSpacing(10)
+        hstate.setSpacing(12)
 
-        # 左：识别数值（2 列 × 6 行）。原 720 宽时可用 692，3 列要 727 塞不进，
-        # 所以定了 2 列；现在放宽到 980（可用 956）其实放得下 3 列，但没改 ——
-        # 2 列下值列自动变宽，读数更好看，没有改排版的必要。
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setVerticalSpacing(9)
-        rows = [
-            ("map", "地图"), ("platform", "平台"), ("wpos", "世界坐标"),
-            ("snap", "吸附"), ("facing", "朝向"), ("state", "状态"),
-            ("mobs", "怪物"), ("fps", "帧率"), ("ocr", "OCR"),
-            ("timing", "耗时"), ("vote", "证据"), ("exp", "经验"),
-        ]
-        per_col = 6
-        for i, (k, name) in enumerate(rows):
-            col = (i // per_col) * 2
-            row = i % per_col
-            lab = QLabel(name)
-            lab.setStyleSheet("color:#777;")
-            val = _DblLabel("-") if k == "exp" else QLabel("-")
-            val.setWordWrap(True)
-            # 水平 Ignored：让列宽只听 setColumnMinimumWidth 的，不被 QLabel 的
-            # minimumSizeHint（最长的不可断片段）反向撑开 —— 加了左列后每 1px 都得算
-            val.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            grid.addWidget(lab, row, col, Qt.AlignTop)
-            grid.addWidget(val, row, col + 1)
-            self._labels[k] = val
-        for c in range(0, 4, 2):
-            grid.setColumnMinimumWidth(c, 44)
-            grid.setColumnMinimumWidth(c + 1, 84)
-            grid.setColumnStretch(c + 1, 1)
-        grid.setHorizontalSpacing(8)
-        grid.setRowStretch(per_col, 1)
-        hstate.addLayout(grid, 1)
-        # 经验格双击清零：换图/换人重测效率时不用重启（2026-12-14 用户要求有入口）
-        self._labels["exp"].setToolTip("双击清零累计（换图测效率用）")
-        self._labels["exp"].double_clicked.connect(self._exp_reset)
-
-        # 右：自动动作（回血 / 回蓝 已接逻辑；4 个连发仍只有界面）
+        # 左：自动动作（回血 / 回蓝 已接逻辑；4 个连发仍只有界面）
         self.auto = AutoActionPanel()
         # 灌回配置必须在连信号**之前**：构造期 self.log 还没建出来，
         # setCurrentIndex 会立刻回调 _on_skill_changed → AttributeError。
@@ -2135,7 +2189,50 @@ class HudWindow(QMainWindow):
                              skill_id=str((self.cfg.get("skills") or {}).get("active") or ""))
         self.auto.skill_changed.connect(self._on_skill_changed)
         self.auto.wire_change(self._on_action_changed)
+        # 宽度钉死 sizeHint：默认 Preferred 在窗口变窄时会被压缩到 minimumSizeHint
+        # （实测 900 宽时只剩 202px，键框全挤在一起），而它里面有 7 列控件，压了就废。
+        # 要压就压中间的读数区（值列有 Ignored 策略，可以收）。
+        self.auto.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         hstate.addWidget(self.auto, 0)
+
+        # 中：核心读数（2 列 × 3 行）
+        # 删掉的 5 项不是没了：世界坐标/吸附在首页「地图实况」里还有，
+        # OCR/耗时/证据在 logs/run.log 里 —— 平时占地方，要用时翻日志即可。
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setVerticalSpacing(9)
+        rows = [
+            ("map", "地图"), ("platform", "平台"), ("facing", "朝向"),
+            ("state", "状态"), ("mobs", "怪物"), ("fps", "帧率"),
+        ]
+        per_col = 3
+        for i, (k, name) in enumerate(rows):
+            col = (i // per_col) * 2
+            row = i % per_col
+            lab = QLabel(name)
+            lab.setStyleSheet("color:#777;")
+            val = QLabel("-")
+            val.setWordWrap(True)
+            # 水平 Ignored：列宽只听下面 setColumnMinimumWidth 的，不被 QLabel 的
+            # minimumSizeHint（最长的不可断片段）反向撑开
+            val.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            grid.addWidget(lab, row, col, Qt.AlignTop)
+            grid.addWidget(val, row, col + 1)
+            setattr(self, "_lbl_" + k, val)
+        for c in range(0, 4, 2):
+            grid.setColumnMinimumWidth(c, 40)
+            grid.setColumnMinimumWidth(c + 1, 78)
+            grid.setColumnStretch(c + 1, 1)
+        grid.setHorizontalSpacing(8)
+        grid.setRowStretch(per_col, 1)
+        hstate.addLayout(grid, 0)
+
+        hstate.addStretch(1)
+
+        # 右：经验 6 行小表（整块双击 = 清零，换图测效率时不用重启）
+        self.exp_panel = _ExpPanel()
+        self.exp_panel.double_clicked.connect(self._exp_reset)
+        hstate.addWidget(self.exp_panel, 0)
         self.tabs.addTab(page_state, "状态")
 
         # --- 功能面板：只剩模板（地图/战斗 2026-12-10 挪到首页，用户要求去重）
@@ -3142,34 +3239,7 @@ class HudWindow(QMainWindow):
         self.on_frame(img, st)
 
     # ------------------------------------------------------------ EXP 经验（2026-12-14）
-    def _show_exp(self, e) -> None:
-        """状态页那格只放短文本，细项进 tooltip —— 第 6 行折行会把 272px 页签撑乱。"""
-        lab = self._labels.get("exp")
-        if lab is None:
-            return
-        if not e:
-            lab.setText("-")
-            return
-        pct = e.get("pct")
-        if pct is None:
-            lab.setText("等待读数")
-            lab.setToolTip("EXP 还没读到（OCR 每 3s 一拍）")
-            return
-        gain = float(e.get("gain") or 0.0)
-        rate = float(e.get("rate") or 0.0)
-        lab.setText("%.2f%% +%.2f%% %.1f%%/h" % (pct, gain, rate))
-        wr = float(e.get("win_rate") or 0.0)
-        eta = e.get("eta_h")
-        act = float(e.get("active_s") or 0.0)
-        lab.setToolTip("EXP %.2f%%（累计 +%.2f%%，升级 %d 次）\n"
-                       "总效率 %.2f%%/h · 近5分 %.2f%%/h\n"
-                       "有效刷怪 %.0f 分钟 · 预计升级 %s\n"
-                       "OCR %d 次 / 读不到 %d / 丢弃 %d\n原始：%s\n双击清零累计"
-                       % (pct, gain, int(e.get("levelups") or 0), rate, wr, act / 60.0,
-                          ("%.1f 小时" % eta) if eta else "-",
-                          int(e.get("ocr") or 0), int(e.get("miss") or 0),
-                          int(e.get("reject") or 0), e.get("raw") or "-"))
-
+    # 展示全部交给 `_ExpPanel.set_state()`（右侧 6 行小表 + tooltip 细项）
     def _exp_reset(self) -> None:
         v = getattr(self.eng, "vision", None) if self.eng is not None else None
         e = getattr(v, "exp", None) if v is not None else None
@@ -3531,30 +3601,15 @@ class HudWindow(QMainWindow):
 
         mid = st.get("mapid")
         name = st.get("mapname") or ""
-        how = st.get("maphow") or ""
-        self._labels["map"].setText("%s %s" % (mid if mid else "未识别", name))
+        self._lbl_map.setText("%s %s" % (mid if mid else "未识别", name))
         pl = st.get("platform")
-        self._labels["platform"].setText(str(pl) if pl is not None else "-")
-        wp = st.get("wpos")
-        self._labels["wpos"].setText("%d, %d" % wp if wp else "-")
-        snap = st.get("snap") or "-"
-        sdy = st.get("snap_dy")
-        self._labels["snap"].setText("%s%s" % (snap, ("  dy=%+.1f" % float(sdy)) if sdy is not None else ""))
-        self._labels["facing"].setText("%s%s" % (
+        self._lbl_platform.setText(str(pl) if pl is not None else "-")
+        self._lbl_facing.setText("%s%s" % (
             "右" if st.get("facing") == "right" else "左",
             "" if st.get("found") else "（未找到人物）"))
-        self._labels["mobs"].setText("%d 只" % int(st.get("mobs") or 0))
-        self._labels["fps"].setText("%.1f" % float(st.get("fps") or 0))
-        s = st.get("ocrstat") or {}
-        self._labels["ocr"].setText("%s · %d 次/漏 %d" %
-                                   (how or "-", int(s.get("run", 0)), int(s.get("miss", 0))))
-        self._labels["timing"].setText("%.0f ms" % float(st.get("proc") or 0))
-        self._show_exp(st.get("exp"))
-        vv = st.get("votes")
-        self._labels["vote"].setText("分 %.2f · 票 %s · 底色 %.2f" % (
-            float(st.get("score") or 0.0),
-            (str(vv) if vv is not None else "-"),
-            float(st.get("color") or 0.0)))
+        self._lbl_mobs.setText("%d 只" % int(st.get("mobs") or 0))
+        self._lbl_fps.setText("%.1f" % float(st.get("fps") or 0))
+        self.exp_panel.set_state(st.get("exp"))
         if mid and name:
             if getattr(self.eng, "paused", False):
                 mode = "已暂停"              # 热键状态必须一眼看见
@@ -3569,11 +3624,11 @@ class HudWindow(QMainWindow):
         # 战斗模式下显示状态机在干什么；识别阶段明确写「没接管」
         fsm_txt = st.get("state")
         if fsm_txt:
-            self._labels["state"].setText(fsm_txt)
+            self._lbl_state.setText(fsm_txt)
         elif self.eng is not None:
-            self._labels["state"].setText("已识别（未接管，不按键）")
+            self._lbl_state.setText("已识别（未接管，不按键）")
         else:
-            self._labels["state"].setText("只读（不接管，不按键）")
+            self._lbl_state.setText("只读（不接管，不按键）")
         # 首页地图实况是唯一那张图（2026-12-10 合并后 platform 与 peek 同一对象），
         # 人物点由 set_state 内部喂，不再按页签条件补喂。
         self.peek.set_state(st.get("wpos"), st.get("platform"),
