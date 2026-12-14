@@ -1974,6 +1974,10 @@ class HudWindow(QMainWindow):
         self._lie_next_t = 0.0               # 下一次检测时刻（5Hz 节流）
         self._lie_deadline = 0.0             # 等测谎结束的兜底时刻
         self._lie_score = 0.0                # 最近一次匹配分，日志里好对账
+        # 测谎结束自动存回放（2026-12-14）：Alt+F10 只能发一次。_poll_lie 是 5Hz，
+        # 一局如果同时撞上「桥接 END」和「确认框」两条出口，会连发两次把录屏软件的
+        # 回放存成两段。这里用进行中标记卡住，定时器到点自己清。
+        self._replay_pending = False
         # 进入接管时桥接收到的 end 序号快照（2026-12-13）。Bridge 的 `n_end` 只增
         # 不减，记快照就不会被「上一局的旧 end」骗到 —— 那会让接管刚开始就立刻恢复。
         self._lie_bridge_seq = 0
@@ -3208,6 +3212,71 @@ class HudWindow(QMainWindow):
         self.eng.set_lie_override(False)
         self.title.setText("战斗中（恢复中…）")
         self.on_log("[测谎] 结束（%s）：恢复打怪" % why)
+        # 结束方式不是「确认框」时留一张证据帧（2026-12-14）。历史日志里
+        # esc_min 最低 0.0568、从没落到真值 0.002，而模板/坐标都已核实与客户端
+        # 1:1 一致 —— 说不清是「确认框没弹」还是「弹了没认出来」。没有这张图，
+        # 下一轮还是只能靠人蹲在屏幕前抓。
+        self._lie_keep_frame(why)
+        self._maybe_save_replay(why)
+
+    def _lie_keep_frame(self, why: str) -> None:
+        """把结束那一刻的整帧存到 logs/，只在「不是确认框结束」时存一份。"""
+        if why.startswith("确认框"):
+            return
+        try:
+            vision = getattr(self.eng, "vision", None)
+            fr = getattr(vision, "frame", None) if vision is not None else None
+            if fr is None:
+                return
+            import cv2
+            path = os.path.join(os.path.dirname(self._run_log), "lie_no_confirm.png")
+            cv2.imwrite(path, fr)
+            self.on_log("[测谎] 结束帧已存 %s（本局未命中确认框，用于核 ROI/尺寸）"
+                        % os.path.basename(path))
+        except Exception as e:
+            self.on_log("[测谎] 存结束帧失败：%s" % e)
+
+    def _maybe_save_replay(self, why: str) -> None:
+        """测谎结束后补按 Alt+F10，让录屏软件保存回放（2026-12-14 用户要求）。
+
+        为什么延迟：确认框被 ESC 消掉要几拍，`_lie_resume` 这一刻画面里还挂着框，
+        立刻按会把半截结尾录进去。
+        """
+        lie = self.cfg.get("lie") or {}
+        if not lie.get("save_replay", True):
+            return
+        if self._replay_pending:
+            return
+        self._replay_pending = True
+        delay = int(lie.get("replay_delay_ms", 500) or 0)
+        QTimer.singleShot(max(0, delay), self._trigger_replay_save)
+
+    def _trigger_replay_save(self) -> None:
+        """真正发 Alt+F10。判定不过就跳过，绝不盲按。
+
+        为什么单独开线程：`combo` 里 gap+hold 加起来 ~140ms，放主线程会让界面
+        卡一下；串口写本身有锁，和打怪/桥接并发不会串包。
+        """
+        self._replay_pending = False
+        if not self._alive or self._driver is None:
+            return
+        if getattr(self.eng, "paused", False):
+            self.sig_log.emit("[回放] 当前已暂停（F10），跳过保存")
+            return
+        if not self._lie_is_foreground():
+            self.sig_log.emit("[回放] 游戏不在前台，跳过保存")
+            return
+        driver = self._driver
+
+        def _fire() -> None:
+            try:
+                # hold=0.05：录屏软件的热键判定窗口比游戏宽，20ms 内松开容易被漏
+                driver.combo(["alt", "f10"], gap=0.03, override=True, hold=0.05)
+                self.sig_log.emit("[回放] 已发 Alt+F10，请确认录屏软件存下了回放")
+            except Exception as e:
+                self.sig_log.emit("[回放] 发键失败：%s" % e)
+
+        threading.Thread(target=_fire, daemon=True, name="replay-save").start()
 
     def stop_vision(self) -> None:
         self._alive = False              # 先关门，再收线程：残留信号不会再把标题改回去

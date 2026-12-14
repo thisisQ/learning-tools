@@ -479,13 +479,19 @@ class InputDriver:
     tap_key = tap
 
     def combo(self, keys: Iterable[str], gap: float = 0.02,
-              override: bool = False) -> None:
+              override: bool = False, hold: float = 0.02) -> None:
+        """组合键：顺序按下 → 保持 `hold` → 逆序抬起。
+
+        `hold` 是**最后一个键按下到开始抬起**之间的静置时间。默认 0.02s 对游戏够用
+        （游戏是轮询键盘状态），但外部程序的热键判定窗口往往更宽：录屏软件存回放
+        的 Alt+F10 在 20ms 内松开可能被漏掉，所以调用方可以传 0.05（2026-12-14）。
+        """
         codes = [hid_of(k) for k in keys]
         for c in codes:
             self._send("KD %d" % c, override=override)
             if gap:
                 time.sleep(gap)
-        time.sleep(0.02)
+        time.sleep(max(0.0, float(hold)))
         for c in reversed(codes):
             self._send("KU %d" % c, override=override)
 

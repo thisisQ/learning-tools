@@ -6,6 +6,11 @@ logs/
 # 但 assets/skills.json 是代码依赖的**数据**（8KB，不含素材），要进仓库
 assets/*
 !assets/skills.json
+# 测谎结束确认框的「确认」按钮（39x18，与客户区 1:1）。这是**判据模板**不是素材：
+# core/liewatch.py / core/liebridge.py 都指向它，丢了测谎结束就再也认不出确认框。
+# 2026-12-14 从 D:\BeiDou_Shapes_v4_Release 搬进仓库（assets_spec.json 的
+# source_provenance 证实它就是从本客户端 prefab_92f0a4d0 解出来的）。
+!assets/btn_confirm_normal.png
 
 # Python
 __pycache__/

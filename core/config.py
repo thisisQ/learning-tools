@@ -575,6 +575,24 @@ DEFAULTS: dict = {
         # 来源是北斗仿真端 `D:\BeiDou_Shapes_v4_Release\shapes_sim_assets`，
         # 不是冒险岛解包资源。留空则用 core/lie.py 里的 DEFAULT_ASSETS。
         "assets_dir": "",
+
+        # 测谎结束确认框的「确认」按钮（39x18，与 1366x768 客户区 1:1）。
+        # 2026-12-14 从 D 盘搬进仓库：`assets_spec.json` 的 source_provenance
+        # 写着 client_dir=…/aa/w + prefab_bundle=prefab_92f0a4d0…，而它的
+        # `button_rect [242,125,39,18]` 与我从 prefab 的 RectTransform 读到的
+        # `size=(39,18) pos=(242,-125)` 分毫不差 —— 这张图就是从本客户端解的，
+        # 一直指向 D 盘只是「没入库」，不是「客户端换了」。
+        # 相对路径按仓库根解析（core/liebridge.py::_abs_tpl）。
+        # 提给 ConfirmWatcher 时优先读它，缺项才回落到 DEFAULT_ESC_TPL。
+        "esc_template": "assets/btn_confirm_normal.png",
+
+        # 测谎结束自动让录屏软件存回放（2026-12-14 用户要求）。
+        # 发的是 Alt+F10：Pico 是真实 HID 设备，系统和录屏软件都认；
+        # 而 hud 的暂停热键用 RegisterHotKey(F10, mod=0)，带 Alt 的 F10 修饰键
+        # 不匹配，**不会**误触发 `toggle_pause`（这条 2026-12-14 核实过）。
+        "save_replay": True,
+        # 延迟到确认框被 ESC 消掉之后再按，才能把完整结尾录进回放。
+        "replay_delay_ms": 500,
     },
 
     # ---------------- L4 巡逻与战斗（05） ----------------

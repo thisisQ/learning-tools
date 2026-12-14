@@ -31,10 +31,20 @@ from __future__ import annotations
 import os
 from typing import Optional, Tuple
 
+# 仓库根（`core/` 的上一级）。相对路径模板一律按它解析 —— config.json 里写
+# `assets/btn_confirm_normal.png` 这种相对写法也能找到，不依赖启动时的 cwd。
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 # 提示图：用户给的 `lie_1366.png`（桌面上「冒险岛资源」里的原图，不进仓库）
 LIE_TPL = r"C:\Users\43432\Desktop\冒险岛资源\ms\images\lie_1366.png"
-# 确认按钮：和桥接 `bridge_pico.py` 用的是同一张（保证两边口径一致）
-CONFIRM_TPL = r"D:\BeiDou_Shapes_v4_Release\shapes_sim_assets\btn_confirm_normal.png"
+# 确认按钮：39x18，与 1366x768 客户区 1:1。**已入库**（2026-12-14）。
+# 来源硬证据：D:\BeiDou_Shapes_v4_Release\shapes_sim_assets\assets_spec.json 的
+# source_provenance 写着 client_dir=…/Maplestory_Classic_Data/…/aa/w、
+# prefab_bundle=prefab_92f0a4d0…，即这张图是从**本客户端**解的；
+# 它的 button_rect [242,125,39,18] 与 prefab 里 UIButtonConfirm 的
+# RectTransform size=(39,18) pos=(242,-125) 分毫不差。
+# 以前指向 D 盘只是「没入库」，不是「客户端换了」——别再把这条当成待修 bug。
+CONFIRM_TPL = os.path.join(_ROOT, "assets", "btn_confirm_normal.png")
 
 LIE_THR = 0.78          # 半分辨率：空屏 0.48~0.51 / 命中 0.94~1.00
 LIE_SCALE = 0.5         # 提示图缩一半再比：11.7ms → 3.3ms，命中分只掉 0.06
@@ -52,7 +62,9 @@ def _cv2():
 
 
 def _tpl(path: str):
-    """读模板并缓存，返回 (灰度图, 掩膜 or None)。"""
+    """读模板并缓存，返回 (灰度图, 掩膜 or None)。相对路径按仓库根解析。"""
+    if path and not os.path.isabs(path):
+        path = os.path.join(_ROOT, path)
     hit = _cache.get(path)
     if hit is not None:
         return hit

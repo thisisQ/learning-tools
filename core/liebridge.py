@@ -20,6 +20,7 @@ from __future__ import annotations
 import ctypes
 import json
 import math
+import os
 import socket
 import sys
 import threading
@@ -44,9 +45,27 @@ user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 
-# 测谎结束确认框里的「确认」按钮素材。放在 BeiDou 资源目录里，不复制进仓库，
-# 避免以后素材更新了两处不同步。找不到就自动关闭该功能，不影响桥接本身。
-DEFAULT_ESC_TPL = r"D:/BeiDou_Shapes_v4_Release/shapes_sim_assets/btn_confirm_normal.png"
+# 仓库根（`core/` 的上一级）。config.json 里的相对路径模板按它解析。
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _abs_tpl(p: str) -> str:
+    """相对路径按仓库根解析。
+
+    `config.json` 里写的是 `assets/btn_confirm_normal.png`；运行时 cwd 不一定是
+    仓库根（双击 .lnk / 从别处起），所以不能直接丢给 `cv2.imdecode`。
+    """
+    if not p:
+        return p
+    return p if os.path.isabs(p) else os.path.join(_ROOT, p)
+
+
+# 测谎结束确认框里的「确认」按钮素材。**不再单独存一份**：直接复用
+# `liewatch.CONFIRM_TPL`，两处各自硬编码一份迟早会走偏（2026-12-14 统一）。
+# 2026-12-14 起模板已入库 `assets/btn_confirm_normal.png`，不再依赖
+# `D:\BeiDou_Shapes_v4_Release`（旧注释说「不复制进仓库」，那条已作废：
+# assets_spec.json 的 source_provenance 证明这张图本来就是本客户端解的）。
+DEFAULT_ESC_TPL = liewatch.CONFIRM_TPL
 
 
 def port_in_use(host: str = "127.0.0.1", port: int = 24910,
@@ -199,7 +218,7 @@ class ConfirmWatcher:
         self.verbose = verbose
 
         self._stop = threading.Event()
-        self.tpl_path = tpl_path
+        self.tpl_path = _abs_tpl(tpl_path)
         self._roi_key = None
         self._cap = None
 
