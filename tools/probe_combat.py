@@ -869,9 +869,9 @@ def _test_states(ck: Check) -> None:
     FRONT = (700.0, 356.0, 960.0, 456.0)      # 朝右前盒：reach_x=260
     REAR = (440.0, 356.0, 700.0, 456.0)       # 回身盒 = 转身之后的前盒
 
-    def _ws_h(tgt, facing=1):
+    def _ws_h(tgt, facing=1, vis=0):
         return WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
-                          world_pos=(100.0, 400.0), facing=facing,
+                          world_pos=(100.0, 400.0), facing=facing, facing_vis=vis,
                           attack_rect=FRONT, rear_rect=REAR,
                           target=tgt, player_found=True)
 
@@ -1258,9 +1258,9 @@ def _test_states(ck: Check) -> None:
     ck(fsmU.turn_wait >= 0.06, "turn_wait 至少 60ms（0.04 不够客户端翻完身）",
        fsmU.turn_wait)
 
-    # 首刀**无条件转身**（2026-12-11 用户拍板 1）：不能读 `ws.facing` 判「已经朝对」，
-    # 那读数是视觉信念，判反了就一个键不发 → 背身挥空。这里让「人已经朝左、
-    # 怪也在左」（want == 读到的朝向）仍然必须发 face。
+    # 首刀不能拿 `ws.facing` 判「已经朝对」（2026-12-11 用户拍板 1）：那只是**我们
+    # 刚发的键的回显**，判反了就一个键不发 → 背身挥空。这里让「人已经朝左、怪也在左」
+    # （want == `facing`）仍然必须发 face —— `facing_vis == 0`（视觉没确认过）时同理。
     fsmX, boxX, dX, _pX = _mk_fsm()
     fsmX.log = lambda s: None
     fsmX.lock_facing = lambda want, sec: None
@@ -1271,9 +1271,49 @@ def _test_states(ck: Check) -> None:
     dX.clear()
     fsmX.tick()
     ck(("tap", "left") in dX.seq(),
-       "want == 读到的朝向时也照样发转身键（不信读数，只信指令）", dX.seq()[:4])
+       "want == `facing` 回显时照样发转身键（回显不作判据）", dX.seq()[:4])
     ck(getattr(fsmX, "_faced", None) is not None and fsmX._faced[0] == "left",
        "起手后记下朝向事实", getattr(fsmX, "_faced", None))
+
+    # 视觉**已确认**同向时不再空按方向键（2026-12-14 用户实测「起手往前微幅移动」）：
+    # `face()` 点一下方向键，客户端收到必然往那边走 1~3px —— 已经朝对还要为这记
+    # 转身挪一下，外加白等 70ms。判据只认 `facing_vis`（视觉连续确认才写），
+    # 不认 `facing`（回显）。
+    fsmV, boxV, dV, _pV = _mk_fsm()
+    fsmV.log = lambda s: None
+    fsmV.lock_facing = lambda want, sec: None
+    fsmV.state = BotState.ATTACKING
+    fsmV.attack_cd_until = 0.0
+    boxV["ws"] = _ws_h(_tgt(is_in_attack_range=True, anchor=(820, 440), distance=120,
+                            relative_direction="right"), facing=1, vis=1)
+    dV.clear()
+    _t0 = time.perf_counter()
+    fsmV.tick()
+    _dtV = time.perf_counter() - _t0
+    ck(("tap", "right") not in dV.seq(),
+       "视觉已确认同向（facing_vis=1）→ 起手不发转身键（不再往前蹭 1~3px）",
+       dV.seq()[:4])
+    ck(("down", "ctrl") in dV.seq() and fsmV._atk_down is True,
+       "同向起手照样按住攻击键（省掉的是转身，不是这一刀）", dV.seq()[:4])
+    ck(fsmV._faced is not None and fsmV._faced[0] == "right",
+       "跳过转身也要记朝向事实（`_turn_wrong` 拿它计时判「转身被吞」）",
+       fsmV._faced)
+    ck(_dtV < fsmV.turn_wait * 0.9,
+       "同向起手不等 turn_wait（省 70ms）", "%.1fms" % (_dtV * 1000))
+
+    # 反方向 / 视觉哑火（facing_vis=0）仍必须发转身键 —— 上面 fsmX 那条已覆盖 0，
+    # 这里补「视觉确认在反方向」：want=right 但 vis=-1。
+    fsmW, boxW, dW, _pW = _mk_fsm()
+    fsmW.log = lambda s: None
+    fsmW.lock_facing = lambda want, sec: None
+    fsmW.state = BotState.ATTACKING
+    fsmW.attack_cd_until = 0.0
+    boxW["ws"] = _ws_h(_tgt(is_in_attack_range=True, anchor=(820, 440), distance=120,
+                            relative_direction="right"), facing=1, vis=-1)
+    dW.clear()
+    fsmW.tick()
+    ck(("tap", "right") in dW.seq(),
+       "视觉确认在反方向（facing_vis=-1）→ 照样发转身键", dW.seq()[:4])
 
     # 续命那一拍只刷 `KD`，不重发 face：按住期间每拍都 face 会白占固件队列 30ms，
     # 而且方向键在攻击动作里本来就无效（客户端直接吞）。

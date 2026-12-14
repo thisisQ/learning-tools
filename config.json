@@ -76,6 +76,10 @@
     "yolo_max_age": 0.6,
     "yolo_jump_max": 180.0
   },
+  "mot": {
+    "buffer_sec": 0.15,
+    "attack_max_age": 0.25
+  },
   "action": {
     "hp": {
       "on": false,

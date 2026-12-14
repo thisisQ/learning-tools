@@ -1444,7 +1444,8 @@ class CombatFSM:
         self._strikes = 0               # 出手计数（[出手] 汇总用）
         # 同向连击（2026-12-12）：`(want, ts)` = 上一刀**确认转身后**的朝向事实。
         #
-        # 谁写：`_hold_tick` 起手时 `face()` 返回 True 且 `turn_wait` 等完之后。
+        # 谁写：`_hold_tick` 起手时 —— 发了转身键就记「发键 + turn_wait 之后」，
+        #       视觉已确认同向、跳过转身时直接记出手那一刻（2026-12-14）。
         # 谁清：`enter()` 在「离开 ATTACKING」时清 —— 那一刻起可能走位/跳/爬，
         #       朝向不再可推。这条清理比记一条「走位事件」更省：走位只发生在
         #       非攻击态，状态边界天然覆盖全部路径（含脱困、暂停、换目标）。
@@ -2645,14 +2646,25 @@ class CombatFSM:
             return
         if not self._atk_down:
             # ---- 起手
-            if not self.motion.face(want):
-                self._faced = None
-                self._strikes += 1
-                self.log("[出手] #%d 轨迹%s 长按起手失败：转身键没发出去"
-                         % (self._strikes, getattr(t, "track_id", "-") or "-"))
-                self.attack_cd_until = time.perf_counter() + 0.05
-                return
-            time.sleep(self.turn_wait)
+            # 同向不再空按方向键（2026-12-14 用户实测「起手往前微幅移动」）：`face()`
+            # 就是点一下方向键，客户端收到必然往那边走 1~3px —— 明明已经朝对，还要
+            # 为这记转身付一次微位移（外加拿满 `turn_wait` 70ms）。
+            # `facing_vis` 是视觉**连续确认**后才写的（FacingEngine.visual_note 的
+            # `visual_stable` 帧数门），不是「我们刚发的键的回显」，可以当事实用。
+            # 只有方向相反、或视觉一次都没确认过（0）时才发转身键兜底。
+            want_dir = 1 if want == "right" else -1
+            vis = int(getattr(ws, "facing_vis", 0) or 0)
+            if vis != want_dir:
+                if not self.motion.face(want):
+                    self._faced = None
+                    self._strikes += 1
+                    self.log("[出手] #%d 轨迹%s 长按起手失败：转身键没发出去"
+                             % (self._strikes, getattr(t, "track_id", "-") or "-"))
+                    self.attack_cd_until = time.perf_counter() + 0.05
+                    return
+                time.sleep(self.turn_wait)
+            # `_faced` 两种情况都记：它是「这一刀起手时的朝向事实」，`_turn_wrong()`
+            # 拿它的时刻判「转身被吞」。跳过转身时不记会拿上一次的旧时刻去判。
             self._faced = (want, time.perf_counter())
             if not self.motion.attack_down():
                 self.log("[出手] 按住攻击键失败，本拍放弃")
