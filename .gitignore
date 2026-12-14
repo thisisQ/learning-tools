@@ -91,3 +91,6 @@ data/fixtures/lie_s2_figs/
 data/fixtures/*.jpg
 data/fixtures/*.png
 !data/fixtures/mm_104040000_*.png
+#   run_hud_*.bat —— 临时调试启动脚本（只给某一张图 force --map 用），
+#     不进仓库根目录。run_hud.bat / start.bat 是正式入口，不在此列。
+run_hud_*.bat
