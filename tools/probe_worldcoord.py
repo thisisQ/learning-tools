@@ -299,6 +299,45 @@ def main() -> int:
         ck(s_retry > wcv.verify_min and wcv._verified is True,
            "超过 1 秒重新校验，画面正常就恢复可信", (round(s_retry, 3), wcv._verified))
 
+    print("\n--- 4c. 零 bias 图：标定锁上后走路不再丢 platform_id（2026-12-14）---")
+    # 森林迷宫III 现场：黄点直接画在脚底，bias_world≈0（标定后 -2.4），恒小于
+    # dot_offset_min=30。旧写法 `unknown_bias = bias < 30` 让它**永远**成立 ——
+    # 人一站定走动，_stable_ok 变 False → zero_bias_ok 不成立 → 下面那条 elif
+    # 就把已经吸上的 sr 抹成 None → platform_id 恒 None → 临边回撤/层判定全废。
+    # 修法：unknown_bias 加 `not _bias_ok`（标定自证过就不再当未知）。
+    # 实测同一段走位：旧判据命中 1/30（第一帧后全丢），新判据 30/30。
+    md_z = mapdata.load(105040303)
+    if md_z is not None:
+        wcz = worldcoord.WorldCoord(md_z, cfg)
+        wcz.bias_world = 0.0              # 零 bias 图起手
+        t_z, wx_z = [1.0], [0.0]
+
+        def _feed_z(n, dx=0.0):
+            wp = None
+            for _ in range(n):
+                t_z[0] += 1.0 / 15.0
+                wx_z[0] += dx
+                wp = wcz.solve(TrackerResult(
+                    is_detected=True,
+                    norm_pos=((wx_z[0] + md_z.center_x) / md_z.world_w,
+                              (375.0 + md_z.center_y) / md_z.world_h),
+                    inner_box=(0, 0, VW, VH), timestamp=t_z[0]),
+                    frame=None, now=t_z[0])
+            return wp
+
+        wp_z = _feed_z(45)               # 站定 3 秒 > calibrator min_samples 24
+        ck(wcz._bias_ok, "站定 3s 后 bias 自证锁上", round(wcz.bias_world, 2))
+        ck(wp_z is not None and wp_z.platform_id == 4, "站定时吸附到 P4",
+           None if wp_z is None else (wp_z.snap, wp_z.platform_id))
+
+        pids_z = []
+        for _ in range(30):
+            wp_z = _feed_z(1, dx=4.0)    # 每帧 4px：0.8s 走 48px，破掉 stable
+            pids_z.append(None if wp_z is None else wp_z.platform_id)
+        hit_z = sum(1 for p in pids_z if p == 4)
+        ck(hit_z >= 28, "走路 2s 全程保留 platform_id", "%d/30" % hit_z)
+        ck(wcz._stable_ok is False, "确实在走动（不是靠站着蒙对）", wcz._stable_ok)
+
     print("\n--- 5. 越界守卫 + 跳变诊断（2026-12-12 实机逼出来的）---")
     # 101030404 实测 `[位置] 疑似掉层 P2→P11 y 1267→2095`，而 world_h=1738、
     # center_y≈869 —— y=2095 对应的 norm_y≈1.70，黄点已经跑到内框外 70%，

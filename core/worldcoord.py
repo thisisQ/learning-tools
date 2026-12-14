@@ -623,7 +623,15 @@ class WorldCoord:
             #     bias_rescue_sec —— 逃生门。14:42 那轮 bias 被锁死在 9（错的，
             #     它来自 P2 那个假吸附），人掉到 P1 差 42，兜底一次都不跑，
             #     20 次「解不出当前平台」。瞬时读偏 2 格只持续一两帧，过不了这道门。
-            unknown_bias = bias < self.dot_offset_min - 1e-6
+            # 2026-12-14：`_bias_ok` 一旦锁上，就说明本图 bias 已自证完成，
+            # 不再算「未知」。零 bias 图（森林迷宫III，黄点画在脚底）实测
+            # bias_world≈0 / 标定后 -2.4，恒小于 dot_offset_min=30 —— 旧写法让它
+            # **永远**是未知：人一站定走动，_stable_ok 变 False，zero_bias_ok 不成立，
+            # 下面那条 elif 就把已经吸上的 sr 抹成 None → platform_id 恒 None →
+            # 临边回撤 / 层判定全失效。加 `not self._bias_ok` 后：站定约 1.6s
+            # （min_samples=24）标定器采纳一次中位数即锁上，此后走路、跳平台都
+            # 保留 sr；换图 reset() 把 _bias_ok 清回 False，重新攒一轮。
+            unknown_bias = (not self._bias_ok) and (bias < self.dot_offset_min - 1e-6)
             # 零 bias 图的放行条件必须三个同时成立，缺一个都会误吸附：
             #   站稳（否则读数是跳跃/落地瞬间的）、普通吸附成立、残差在 tol 内。
             zero_bias_ok = (unknown_bias and sr is not None and sr.snapped
