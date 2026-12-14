@@ -63,9 +63,13 @@ import numpy as np
 EXP_ROI = (0.61201, 0.95182, 0.66764, 0.97005)
 
 # 括号前的具体经验值：`32379[23.35%]` → 32379。
-# 只认「数字 + 千分位 + 紧跟左括号」，不碰百分号那半边 —— 它会被 OCR
-# 认成 `/`、被小数点污染，而且 0.01% 的显示精度本来就不够做差。
-_RE_EXP = re.compile(r"(\d[\d,]*)\s*[\[\(（]")
+# **不再要求那个左括号存在**（2026-12-14 改）。状态栏里 `[` `]` 是**绿色**的，
+# 数字是白色，而 `_prep()` 按亮度 `bin_thresh=180` 二值化会把彩色括号整片洗掉
+# —— OCR 只吐出 `56127 32.22%`。旧正则硬性要求「数字紧跟 `[`/`(`/`（`」，
+# 于是实机**永远** None（HUD 一直是「等待读数」）。括号只是装饰，不该成为读数的前提。
+# 现在的判据：按出现顺序扫数字，跳过属于百分比的（尾部 6 字符内有 `%`），
+# 取第一个正数 —— 经验值永远印在百分比左边。
+_RE_NUM = re.compile(r"\d[\d,]*")
 
 # 滑窗长度（秒）：近 5 分钟效率
 WIN_SEC = 300.0
@@ -101,31 +105,38 @@ def _prep(roi: np.ndarray, upscale: float, thresh: int) -> np.ndarray:
 
 
 def parse_exp(text: str) -> Optional[float]:
-    """从 OCR 文本里抠括号前的经验数值。读不到 一律 None。
+    """从 OCR 文本里抠出经验数值。读不到 一律 None。
 
     先做 NFKC：全角数字/逗号不归一的话，`１２，３４５` 只会剩下 `12`。
-    逗号是**千分位**，转 float 前要剥掉（`1,234,567` → 1234567）。
-    OCR 偶尔把千分位点成 `.`，所以 `.` 也一起当千分位处理 —— 经验是整数，
-    这里不存在真正的小数点。
+    逗号是**千分位**，转 float 前要剥掉（`1,234,567` → 1234567）。OCR 偶尔把
+    千分位点成 `.`，所以 `.` 也一起当千分位 —— 经验是整数，这里没有真小数点；
+    百分比那半边（`32.22%`）反正会被 `%` 排除，不怕被当成数。
+
+    **取第一个不属于百分比的数字**，而不是「紧跟左括号」的那个：左括号会被
+    `_prep()` 的二值化洗掉（见 `_RE_NUM` 上方）。经验值永远印在百分比左边，
+    所以「第一个」就是它；万一连 `%` 也没读到（`56127 32.22`），也仍取左边那个。
+    `0` 不算读数 —— 只可能是杂点（真升级后那一瞬时也不差这一拍）。
     """
     if not text:
         return None
     text = unicodedata.normalize("NFKC", str(text))
-    m = _RE_EXP.search(text.replace("，", ",").replace(".", ","))
-    if not m:
-        return None
-    try:
-        v = float(m.group(1).replace(",", ""))
-    except ValueError:
-        return None
-    if v < 0.0:
-        return None
-    return v
+    text = text.replace("，", ",").replace(".", ",")
+    for m in _RE_NUM.finditer(text):
+        tail = text[m.end():m.end() + 6]
+        if "%" in tail or "％" in tail:
+            continue                     # 百分比里的整数/小数，不是经验
+        try:
+            v = float(m.group(0).strip(",").replace(",", ""))
+        except ValueError:
+            continue
+        if v > 0.0:
+            return v
+    return None
 
 
 def read_exp(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
              engine=None) -> Tuple[Optional[float], str]:
-    """读一帧里的 EXP 百分比，返回 `(value|None, raw_text)`。
+    """读一帧里的 EXP 数值，返回 `(value|None, raw_text)`。
 
     `engine` 可传入共享的 `RapidOCR` 实例（探针里反复调用时省掉 1~2s 的加载）。
     纯函数，不持有状态；线程与探针共用。
@@ -239,7 +250,6 @@ class ExpTracker:
 
     def snapshot(self) -> dict:
         with self._lock:
-            rate = (self._gain / self._active_s * 3600.0) if self._active_s > 1.0 else 0.0
             win_rate = self._win_rate_locked()
             hour_rate = self._win_rate_locked(HOUR_SEC)
             # ETA 已废（2026-12-14）：算它要知道「本级经验上限」，客户端只给
@@ -247,10 +257,9 @@ class ExpTracker:
             eta = None
             return {
                 # **key 仍叫 pct，语义是「当前经验数值」**（2026-12-14 改口径）。
-                # 不改名是为了不动 hud 那 7 处引用；改动面越小越不容易漏。
+                # 不改名是为了不动 hud 那边的引用；改动面越小越不容易漏。
                 "pct": self._cur,
                 "gain": self._gain,
-                "rate": rate,
                 "win_rate": win_rate,
                 "hour_rate": hour_rate,
                 "eta_h": eta,
@@ -327,10 +336,13 @@ class ExpTracker:
     def _accept(self, val: Optional[float], raw: str, active: bool, now: float) -> None:
         with self._lock:
             self._n_ocr += 1
+            # 先记原文（2026-12-14 用户要求）：读不到时 tooltip 里的「原始：」
+            # 也要能看到 OCR 到底吐了什么，否则「等待读数」根本无从下手。
+            if raw:
+                self._raw = raw
             if val is None:
                 self._n_miss += 1
                 return
-            self._raw = raw
             if self._cur is None:            # 首拍：只建基线，不记账
                 self._cur = val
                 self._last_t = now
@@ -342,7 +354,7 @@ class ExpTracker:
 
             # 断档（2026-12-14 哈基米指出）：测谎挂起期间 `engine._loop` 整段跳过
             # submit，`_last_t` 停在挂起前 —— 恢复后第一拍 dt 会把整段挂起时间
-            # 算进 `_active_s`，总效率被低估好几倍。
+            # 算进 `_active_s`，效率被低估好几倍。
             # **不能只在挂起时补一拍 submit(active=False)**：挂起期间 ROI 里是测谎
             # 小游戏的画面，会把垃圾读数写进 `_cur`；而且只推 `_last_t` 也治不了根
             # —— 分子（跨断档的真实增长）还在，分母却变干净 → 效率虚高。

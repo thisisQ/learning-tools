@@ -173,8 +173,8 @@ def game_is_foreground(geom: "ClientGeometry") -> bool:
 class ConfirmWatcher:
     """测谎结束的确认框：画面里出现「确认」按钮，就发一次 ESC 把它关掉。
 
-    判据来源（2026-12-10 实测）
-    --------------------------
+    判据来源（2026-12-10 合成图 / 2026-12-14 实机复测）
+    ---------------------------------------------------
     `shapes_sim_assets/assets_spec.json` 给了 confirm_dialog 289x152、
     button_rect [242,125,39,18]，按钮单独存为 btn_confirm_normal.png(39x18)。
     把对话框按 spec 合成到真实客户区中央后实测：
@@ -182,7 +182,13 @@ class ConfirmWatcher:
         有按钮： (780,433)  TM_SQDIFF_NORMED = 0.0017
         抹掉后： 全图最低   = 0.0992
 
-    58 倍间距，阈值 0.03 很安全（真值留 17 倍余量，噪声留 3.3 倍）。
+    **实机不是这个数。** 2026-12-14 13:33 抓到的结束帧里，按钮真实落点同样是
+    (781,433)，分数却是 **0.0416**（同帧次优 0.1400、全图 p5 0.190），历史
+    `esc_min` 还有 0.0568 —— 对比两张 39x18 图能看到**约 1 像素的整体错位**，
+    合成图是逐像素贴上去的，所以才有 0.0017。按合成图定的 0.03 因此一直漏判：
+    确认框明明弹了，一次 ESC 都没发。
+    2x/3x 上采样试过（0.0351，没救），高斯模糊能降到 0.02 但次优一起塌到
+    0.0355（分离度从 3.4x 掉到 1.7x），所以按实机重定阈值：**0.07**。
     注意不能用 TM_CCORR_NORMED：全图 p50 就有 0.89、max 0.9992，毫无区分度。
 
     **不分成败**：confirm_pass.png 和 confirm_fail.png 用的是同一个按钮素材，
@@ -205,7 +211,7 @@ class ConfirmWatcher:
     """
 
     def __init__(self, geom: "ClientGeometry", driver, tpl_path: str,
-                 dry_run: bool = False, thr: float = 0.03,
+                 dry_run: bool = False, thr: float = 0.07,
                  hz: float = 5.0, cooldown: float = 3.0,
                  peek: bool = False, verbose: bool = False) -> None:
         self.geom = geom

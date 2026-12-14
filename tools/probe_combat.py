@@ -671,14 +671,20 @@ def _test_states(ck: Check) -> None:
     #    后摇一过目标仍无 → 立刻回 PATROLLING。补刀驻留已删，绝不补刀。
     box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
                            target=None, player_found=True)
-    # hold 没有「后摇冻结」：目标消失当拍就松手退态（hold_miss_n=1）。
+    # hold 没有「后摇冻结」：目标消失后**连续 2 拍**盒里没怪才松手退态
+    # （`hold_miss_frames=2`，2026-12-14 用户拍板：单帧抖动不许断按）。
     # 但换向/背身放弃会压 `attack_cd_until` 等这一刀播完 —— 那是真实存在的门，
     # 先清掉它，验的才是「盒里没怪就退」这件事本身。
     fsm.attack_cd_until = 0.0
+    fsm._atk_miss = 0
     d.clear()
-    fsm.tick()
+    fsm.tick()                          # 第 1 拍：抖一下，不退
+    # 这里不查 `_atk_down`：上一条「怪在身后 + 已按住」刚松过键，本来就是 False。
+    ck(fsm.state is BotState.ATTACKING,
+       "目标消失第 1 拍：抗抖不退态", fsm.state)
+    fsm.tick()                          # 第 2 拍：仍没怪 → 退态
     ck(fsm.state is BotState.PATROLLING,
-       "目标消失 → 当拍回 PATROLLING（hold 不等后摇）", fsm.state)
+       "目标消失连续 2 拍 → 回 PATROLLING（hold 不等后摇）", fsm.state)
     ck(fsm._atk_down is False, "退态前已放掉攻击键", fsm._atk_down)
 
     # 5) 同层远处怪 → APPROACHING
@@ -827,17 +833,23 @@ def _test_states(ck: Check) -> None:
                             world_pos=(100.0, 400.0), facing=1,
                             target=_tgt(is_in_attack_range=False, distance=300,
                                         center=(1000, 400)), player_found=True)
+    fsmC._atk_miss = 0
     dC.clear()
-    fsmC.tick()
-    ck(fsmC.state is BotState.APPROACHING, "怪出框 → 转逼近（不再空挥）", fsmC.state)
-    ck(("tap", "ctrl") not in dC.seq(), "出框那一拍不许发攻击键", dC.seq()[:3])
+    fsmC.tick()                         # 第 1 拍：抖出框，不退
+    ck(fsmC.state is BotState.ATTACKING and ("tap", "ctrl") not in dC.seq(),
+       "出框第 1 拍：抗抖不退出、也不发攻击键", (fsmC.state, dC.seq()[:3]))
+    fsmC.tick()                         # 第 2 拍：仍出框 → 转逼近
+    ck(fsmC.state is BotState.APPROACHING, "连续 2 拍出框 → 转逼近（不再空挥）", fsmC.state)
+    ck(("tap", "ctrl") not in dC.seq(), "出框那两拍都不许发攻击键", dC.seq()[:3])
 
     fsmC.state = BotState.ATTACKING
+    fsmC._atk_miss = 0
     boxC["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 400.0),
                             world_pos=(100.0, 400.0), facing=1,
                             target=_tgt(is_in_attack_range=False, distance=300,
                                         center=(1000, 200)), player_found=True)
     fsmC.tick()
+    fsmC.tick()                         # hold_miss_frames=2：连续 2 拍
     ck(fsmC.state is BotState.PATROLLING,
        "出框且跨层（脚底差 200）→ 回巡逻，不追头顶怪", fsmC.state)
 
@@ -893,16 +905,18 @@ def _test_states(ck: Check) -> None:
     fsmH._reach_log_t = 0.0
     logs_h.clear()
     boxH["ws"] = _ws_h(_tgt(is_in_attack_range=True, anchor=(200, 440), distance=520))
+    fsmH._atk_miss = 0
     dH.clear()
     fsmH.tick()
-    ck(fsmH.state is not BotState.ATTACKING, "两盒外 → 立刻退出攻击态", fsmH.state)
+    fsmH.tick()                         # hold_miss_frames=2：连续 2 拍
+    ck(fsmH.state is not BotState.ATTACKING, "两盒外连续 2 拍 → 退出攻击态", fsmH.state)
     ck(("tap", "ctrl") not in dH.seq(), "出框那一拍不许发攻击键", dH.seq()[:3])
     hit = [s for s in logs_h if "[打击] 出框" in s]
     ck(bool(hit) and "溢出 x240" in hit[0],
        "出框日志的溢出 = 回身盒 440 − 锚 200（与闸门同一个公式）", hit[:1])
 
-    # ④ 已按住时目标跑出两盒 → 当拍松手（hold_miss_n=1，2026-12-12 用户要求
-    #    「怪死 / 盒内无怪立即松开」）。tap 那套「后摇冻结」在 hold 下不存在。
+    # ④ 已按住时目标跑出两盒 → **连续 2 拍**才松手（`hold_miss_frames=2`，
+    #    2026-12-14 用户拍板：单帧抖动不许断按）。tap 那套「后摇冻结」在 hold 下不存在。
     fsmH.state = BotState.ATTACKING      # ③ 退到了 APPROACHING，先拉回来
     fsmH.attack_cd_until = 0.0
     boxH["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120))
@@ -911,8 +925,10 @@ def _test_states(ck: Check) -> None:
     boxH["ws"] = _ws_h(_tgt(anchor=(200, 440), distance=520))
     dH.clear()
     logs_h.clear()
-    fsmH.tick()
-    ck(fsmH._atk_down is False, "出盒当拍即松手（不残留按住）", dH.seq()[:4])
+    fsmH.tick()                          # 第 1 拍：抖出去，仍按着
+    ck(fsmH._atk_down is True, "出盒第 1 拍：抗抖不松手", dH.seq()[:4])
+    fsmH.tick()                          # 第 2 拍：仍出盒 → 松手
+    ck(fsmH._atk_down is False, "连续 2 拍出盒 → 松手（不残留按住）", dH.seq()[:4])
     ck(("up", "ctrl") in dH.seq(), "松手发的是攻击键 KU", dH.seq()[:4])
 
     # ⑤ 转身键发不出去 → 放弃这一刀（第 6 条），不许背身空挥
@@ -967,8 +983,10 @@ def _test_states(ck: Check) -> None:
     fsmG._reach_log_t = 0.0
     logs_g.clear()
     boxG["ws"] = _ws_h(_tgt(anchor=(200, 440), distance=520, track_id=99))
+    fsmG._atk_miss = 0
     fsmG.tick()
-    ck(fsmG.state is not BotState.ATTACKING, "两盒外 → 退出攻击态", fsmG.state)
+    fsmG.tick()                         # hold_miss_frames=2：连续 2 拍
+    ck(fsmG.state is not BotState.ATTACKING, "两盒外连续 2 拍 → 退出攻击态", fsmG.state)
     ck(any("换目标" in s for s in logs_g), "换目标要单独标出来", logs_g[:2])
     ck(not any("[打击] 出框" in s for s in logs_g),
        "换目标不许再产出「出框」（假出框的根源）")
@@ -987,6 +1005,7 @@ def _test_states(ck: Check) -> None:
     logs_g2.clear()
     boxG2["ws"] = _ws_h(_tgt(anchor=(200, 440), distance=520, track_id=31))
     fsmG2.tick()
+    fsmG2.tick()                        # hold_miss_frames=2：连续 2 拍才退
     ck(any("[打击] 出框" in s for s in logs_g2),
        "同一目标真出盒 → 仍写「出框」（这条才是真空挥证据）", logs_g2[:1])
 
@@ -1597,15 +1616,16 @@ def _test_states(ck: Check) -> None:
        and fsmZ._atk_down is True,
        "只剩 hold：按住攻击键、并留下按住状态", dZ.seq())
 
-    # ---- hold 的实跑默认值（2026-12-12 用户要求「怪死/盒内无怪立即松」）----
+    # ---- hold 的实跑默认值（2026-12-14 用户拍板：miss 2 抗单帧抖动）----
     fsmV, _bV, _dV, _pV = _mk_fsm(attack_mode="hold")
-    ck(fsmV.hold_miss_n == 1, "默认 hold_miss_frames=1（当拍就松，不拖）",
+    ck(fsmV.hold_miss_n == 2, "默认 hold_miss_frames=2（兜住单帧抖动，50ms）",
        fsmV.hold_miss_n)
-    ck(fsmV.hold_protect == 0.0, "默认 hold_protect_sec=0（不保护，与立即松一致）",
+    ck(fsmV.hold_protect == 0.0, "默认 hold_protect_sec=0（不做起手保护）",
        fsmV.hold_protect)
     ck(abs(fsmV.hold_refresh - 0.45) < 1e-9, "默认 hold_refresh_sec=0.45（< 固件 2.0s 看门狗）",
        fsmV.hold_refresh)
-    # 打出默认值 ← 出盒当拍就退态并放键（不靠 _mk_hold 的 miss=3 那套旧旋钮）
+    # 打出默认值 ← 第 1 拍抗抖、第 2 拍才退态放键
+    # （不靠 `_mk_hold` 那套旧旋钮，验的就是 DEFAULTS 本身）
     fsmV.log = lambda s: None
     fsmV.lock_facing = lambda w, s: None
     fsmV.state = BotState.ATTACKING
@@ -1621,10 +1641,15 @@ def _test_states(ck: Check) -> None:
         target=_tgt(anchor=(2000, 440), distance=120, relative_direction="right"),
         player_found=True)
     _dV.clear()
-    fsmV.tick()
+    fsmV.tick()                          # 第 1 拍：抖一下，不退
+    ck(fsmV.state is BotState.ATTACKING and fsmV._atk_down is True
+       and ("up", "ctrl") not in _dV.seq(),
+       "hold_miss_frames=2：第 1 拍盒内无怪不退态、不松键",
+       (fsmV.state, _dV.seq()[-3:]))
+    fsmV.tick()                          # 第 2 拍：退态并松键
     ck(fsmV.state is not BotState.ATTACKING and fsmV._atk_down is False
        and ("up", "ctrl") in _dV.seq(),
-       "hold_miss_frames=1：盒内无怪当拍就退态并松键", (fsmV.state, _dV.seq()[-3:]))
+       "hold_miss_frames=2：第 2 拍才退态并松键", (fsmV.state, _dV.seq()[-3:]))
 
     # ---- 位置安全门（2026-12-12 用户要求：别当木桩）---------------------
     # 定点：偏离 > break(120) 松手；回到 ≤ resume(60) 才解除。中间那 60px 是滞回带。

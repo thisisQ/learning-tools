@@ -37,8 +37,8 @@ def main() -> int:
     # ---- 测谎结束确认框：看到「确认」按钮就发 ESC ----
     ap.add_argument("--esc-template", default=DEFAULT_ESC_TPL,
                     help="确认按钮模板（默认取 BeiDou 资源目录里的 btn_confirm_normal.png）")
-    ap.add_argument("--esc-thr", type=float, default=0.03,
-                    help="SQDIFF 阈值，越小越严（真按钮≈0.002，无按钮≈0.099）")
+    ap.add_argument("--esc-thr", type=float, default=0.07,
+                    help="SQDIFF 阈值，越小越严（实机真按钮 0.042~0.057，次优 0.14）")
     ap.add_argument("--esc-hz", type=float, default=5.0, help="确认框检测频率")
     ap.add_argument("--esc-cooldown", type=float, default=3.0,
                     help="两次 ESC 最小间隔秒数，防止连按把系统菜单弹出来")

@@ -747,7 +747,7 @@ def _mark_text(a: dict) -> str:
 def _fmt_exp(v) -> str:
     """经验数值 → 展示串：满 1 万换「12.5万」，1 位小数；不足一万给整数点数。
 
-    只用于**累计量和当前值**。三项速率不走它 —— 速率统一先除以 10000 再
+    只用于**累计量和当前值**。速率不走它 —— 速率统一先除以 10000 再
     格式化成「12.5万/小时」，因为速率和累计的量级差一个数量级，硬套同一个
     函数会把 3000 点累计印成「0.3万」，反而不如直接给点数。
     """
@@ -756,7 +756,7 @@ def _fmt_exp(v) -> str:
 
 
 class _ExpPanel(QWidget):
-    """经验统计 6 行小表（2026-12-14）。
+    """经验统计 5 行小表（2026-12-14）。
 
     原来挤在状态页 2×6 网格的最后一格里，只能塞一两个数（当年还是百分比口径），
     近 5 分效率和 ETA 得悬停才看得到。改版后摆在读数栏下方，直接是一张表 ——
@@ -769,8 +769,8 @@ class _ExpPanel(QWidget):
     double_clicked = Signal()
 
     # (键, 行名) —— 顺序就是显示顺序
-    ROWS = (("pct", "当前"), ("gain", "本次累计"), ("rate", "总效率"),
-            ("hour", "每小时"), ("win", "近5分"), ("active", "有效时长"))
+    ROWS = (("pct", "当前"), ("gain", "本次累计"), ("hour", "每小时"),
+            ("win", "近5分"), ("active", "有效时长"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -828,18 +828,16 @@ class _ExpPanel(QWidget):
         gain = float(e.get("gain") or 0.0)
         lu = int(e.get("levelups") or 0)
         self.val["gain"].setText("+%s%s" % (_fmt_exp(gain), (" ·升%d" % lu) if lu else ""))
-        self.val["rate"].setText("%.1f万/小时" % (float(e.get("rate") or 0.0) / 10000.0))
         # 「每小时」= 尾部 3600s 滑窗的速率（不是全程平均），挂机看这个更抗卡顿
         self.val["hour"].setText("%.1f万/小时" % (float(e.get("hour_rate") or 0.0) / 10000.0))
         self.val["win"].setText("%.1f万/小时" % (float(e.get("win_rate") or 0.0) / 10000.0))
         self.val["active"].setText("%.0f 分" % (float(e.get("active_s") or 0.0) / 60.0))
         self.setToolTip("EXP %s（累计 +%s，升级 %d 次）\n"
-                        "总效率 %.1f万/小时 · 每小时 %.1f万/小时 · 近5分 %.1f万/小时\n"
+                        "每小时 %.1f万/小时 · 近5分 %.1f万/小时\n"
                         "有效刷怪 %.0f 分钟\n"
                         "OCR %d 次 / 读不到 %d / 丢弃 %d / 断档 %d\n"
                         "原始：%s\n双击清零累计"
                         % (_fmt_exp(pct or 0.0), _fmt_exp(gain), lu,
-                           float(e.get("rate") or 0.0) / 10000.0,
                            float(e.get("hour_rate") or 0.0) / 10000.0,
                            float(e.get("win_rate") or 0.0) / 10000.0,
                            float(e.get("active_s") or 0.0) / 60.0,
@@ -2773,7 +2771,7 @@ class HudWindow(QMainWindow):
         if not lie.get("no_esc", False):
             watcher = ConfirmWatcher(
                 geom, self._driver, lie.get("esc_template") or DEFAULT_ESC_TPL,
-                dry, thr=float(lie.get("esc_thr", 0.03)),
+                dry, thr=float(lie.get("esc_thr", 0.07)),
                 hz=float(lie.get("esc_hz", 5.0)),
                 cooldown=float(lie.get("esc_cooldown", 3.0)))
         try:
@@ -3268,7 +3266,7 @@ class HudWindow(QMainWindow):
         self.on_frame(img, st)
 
     # ------------------------------------------------------------ EXP 经验（2026-12-14）
-    # 展示全部交给 `_ExpPanel.set_state()`（读数栏下方 6 行小表 + tooltip 细项）
+    # 展示全部交给 `_ExpPanel.set_state()`（读数栏下方 5 行小表 + tooltip 细项）
     def _exp_reset(self) -> None:
         v = getattr(self.eng, "vision", None) if self.eng is not None else None
         e = getattr(v, "exp", None) if v is not None else None
