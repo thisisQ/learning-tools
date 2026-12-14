@@ -59,9 +59,9 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel,
 # 2026-12-02：用户解除 720×750 的钉死限制（「整个UI界面大小可以调整一下了」）。
 # 屏幕 2560×1440 / 125% 缩放 → 逻辑可用 2048×1100，原尺寸只用了三分之一。
 # 放大是为了给首页地图实况腾一行，同时**预览窗高度不缩水**（720 宽时预览是 590×332）。
-WIN_W = 980
+WIN_W = 780           # 2026-12-14 用户嫌宽：状态页去掉「地图/状态」、经验表改竖排后，980 右半边全是空白
 WIN_H = 1010
-WIN_MIN_W = 960       # 三栏最小需求：动作 382(钉死) + 读数 260 + 经验 260 + 间距 36 + 窗口边距 12
+WIN_MIN_W = 720       # 竖排后需求：动作 382(钉死) + 读数/经验 260 + 间距 12 + 边距 24 = 678
 WIN_MIN_H = 860       # 再矮 tabs(272)+地图(250)+日志(72) 就压掉预览窗
 VIEW_MIN_W = 320      # 预览最小宽度；实际尺寸随窗口自适应（见 _paint_view）
 VIEW_MAX_W = 1280     # 预览缩放上限：再大 QImage 转换就开始吃主线程
@@ -748,11 +748,11 @@ def _fmt_eta(h) -> str:
 
 
 class _ExpPanel(QWidget):
-    """经验统计 6 行小表（2026-12-14）。
+    """经验统计 7 行小表（2026-12-14）。
 
     原来挤在状态页 2×6 网格的最后一格里，只能显示 `23.35% +3.40% 11.2%/h`，
-    近 5 分效率和 ETA 得悬停才看得到。改版后动作面板挪到最左、右侧腾出整块，
-    直接摆成小表 —— 挂机时扫一眼就全在。
+    近 5 分效率和 ETA 得悬停才看得到。改版后摆在读数栏下方，直接是一张表 ——
+    挂机时扫一眼就全在。宽度不钉死，跟着中栏一起伸缩。
 
     整块双击 = 清零（`reset()`），换图/换人重测效率时不用重启。
     `Ocr / 读不到 / 丢弃 / 断档` 这些细项仍在 tooltip 里，平时不占行。
@@ -767,7 +767,6 @@ class _ExpPanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(260)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(3)
@@ -2201,11 +2200,17 @@ class HudWindow(QMainWindow):
         self.auto.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         hstate.addWidget(self.auto, 0)
 
-        # 中：核心读数（2 列 × 2 行）
+        # 中：核心读数（2 列 × 2 行）在上，经验 7 行小表在下 —— 同一个竖列。
         # 2026-12-14 用户拍板再砍两项：「地图」「状态」不要了。
         # 地图在首页「地图实况」里本来就有，识别日志在 logs/run.log；
         # 状态（巡逻/观察/回避）是 FSM 内部节拍，挂机时看它没意义。
         # 删掉的其余 5 项（世界坐标/吸附/OCR/耗时/证据）也是同理，翻日志即可。
+        # 经验表从右侧横排改到竖列下方（用户要求）：三栏并排要把窗口撑到 960，
+        # 竖排后中栏只要 max(读数 260, 经验 260) 一拍宽，窗口能缩回 720。
+        col_mid = QVBoxLayout()
+        col_mid.setContentsMargins(0, 0, 0, 0)
+        col_mid.setSpacing(10)
+
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setVerticalSpacing(9)
@@ -2232,17 +2237,20 @@ class HudWindow(QMainWindow):
             grid.setColumnMinimumWidth(c + 1, 78)
             grid.setColumnStretch(c + 1, 1)
         grid.setHorizontalSpacing(8)
-        grid.setRowStretch(per_col, 1)
-        hstate.addLayout(grid, 0)
+        col_mid.addLayout(grid)
 
-        # 右：经验 7 行小表（整块双击 = 清零，换图测效率时不用重启）。
-        # 2026-12-14 用户要求把经验统计挪到原「地图/状态」那一块，所以紧跟读数，
-        # 不再靠 stretch 顶到最右 —— 还剩的空白直接留在最后。
+        # 下：经验 7 行小表（整块双击 = 清零，换图测效率时不用重启）。
+        # 宽度不钉死，跟着中栏走（值列是 Ignored 策略，能收）；这样窗口宽了它就宽，
+        # 不会再反过来把窗口撑宽。
         self.exp_panel = _ExpPanel()
         self.exp_panel.double_clicked.connect(self._exp_reset)
-        hstate.addWidget(self.exp_panel, 0)
-
+        col_mid.addWidget(self.exp_panel, 0)
+        col_mid.addStretch(1)
+        hstate.addLayout(col_mid)
+        # 中栏只占自己需要的宽（读数 260），多出来的横向空白留右边；
+        # 不留 stretch 的话 hstate 会把整列拉伸去填满窗口。
         hstate.addStretch(1)
+
         self.tabs.addTab(page_state, "状态")
 
         # --- 功能面板：只剩模板（地图/战斗 2026-12-10 挪到首页，用户要求去重）
