@@ -420,13 +420,15 @@ DEFAULTS: dict = {
     # 训练：  tools/train_yolo.py（--data 指向套件产出的 data.yaml，训完自动拷 .pt + classes.json）
     # 对拍：  tools/probe_yolo.py（同一批帧跑前后端，比命中数/框 IoU/单批耗时）
     "yolo": {
-        # 2026-12-12 起只有一个模型：怪 + 主角色三方向合并（5 类）。
-        # 训练集只覆盖东部岩山Ⅴ(101030404)：斧木妖 1130100 / 黑斧木妖 2130100。
-        # 换图要重新训（mob_wz_v7 那 9 类已退役，不再加载）。
-        "weights": os.path.join(ROOT, "models", "player_dir_v2.pt"),
-        # class_id → mob_id 的唯一真值，跟权重一起由 train_yolo.py 复制。
-        # 不为 None 时优先读它，否则用 <权重同名>.classes.json
-        "classes": os.path.join(ROOT, "models", "player_dir_v2.classes.json"),
+        # 2026-12-14 起切森林迷宫III(105040303)：5 种怪 + 主角色三方向（8 类）。
+        #   青蛇 2130103 / 猴子 3210800 / 风独眼兽 3230100 / 幼魔精灵 3230300 /
+        #   黑石头人 5130102。验证集 mAP50 0.954；弱类只有幼魔精灵（R 0.573，图里仅 1 只）。
+        # 旧模型 models/player_dir_v2.*（东部岩山Ⅴ：斧木妖+黑斧木妖）原封留在盘上，
+        # 换回东部岩山只需把下面两行改回 player_dir_v2 —— 两份不互相覆盖。
+        "weights": os.path.join(ROOT, "models", "forest3_v1.pt"),
+        # class_id → mob_id 的唯一真值。不为 None 时优先读它，否则用
+        # <权重同名>.classes.json。主角色三类的 mob_id 填 -1（人不进刷怪名单）。
+        "classes": os.path.join(ROOT, "models", "forest3_v1.classes.json"),
         # 960 而不是 640：本图怪 34~64px，1366 宽缩到 640 后只剩 16~30px，
         # 小目标会漏。960 时 24~45px。实测速度见 probe_yolo 报告。
         "imgsz": 960,
