@@ -26,7 +26,11 @@ def person_class(dataset_dir):
     """主角色类号跟着 label 名走 —— 类顺序变了也不会静默贴错位置。
 
     生成器（WZ_YOLO_Suite）只产 data.yaml，没有 classes.json；两者都认，
-    都找不到才退回 7（历史 v6 类表的位置），并明确报出来。
+    都找不到才退回 ["7"]（历史 v6 类表的位置），并明确报出来。
+
+    **返回列表**：v1.6.1 起主角色被拆成「主角色_左 / 主角色_右 / 主角色_中」
+    三个方向类，原来按 "主角色" 精确匹配会一个都找不到（退回 7，贴片数恒为 0）。
+    这里按前缀取全部，三个方向的框都算同一个人。
     """
     import yaml
     names = None
@@ -41,10 +45,12 @@ def person_class(dataset_dir):
                 names = yaml.safe_load(f).get("names")
     if isinstance(names, dict):
         names = [names[k] for k in sorted(names, key=lambda v: int(v))]
-    if names and "主角色" in names:
-        return str(names.index("主角色"))
-    print("[warn] 找不到「主角色」类号，退回 7 —— 若类表不是 v6 顺序，雪犬会贴错位置")
-    return "7"
+    if names:
+        picked = [str(i) for i, n in enumerate(names) if str(n).startswith("主角色")]
+        if picked:
+            return picked
+    print("[warn] 找不到「主角色*」类号，退回 7 —— 若类表不是 v6 顺序，雪犬会贴错位置")
+    return ["7"]
 
 
 def load_sprites():
@@ -117,7 +123,7 @@ def process(src, dst, limit=None):
             out_lbl = os.path.join(dst, "labels", split, stem + ".txt")
             shutil.copyfile(lbl, out_lbl) if os.path.exists(lbl) else None
 
-            persons = [b for b in boxes if b[0] == person_cls]
+            persons = [b for b in boxes if b[0] in person_cls]
             if not persons:
                 shutil.copyfile(src_img, out_img)
                 stat["skip_no_person"] += 1

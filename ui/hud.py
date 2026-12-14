@@ -735,6 +735,20 @@ def _mark_text(a: dict) -> str:
     return "%s  x=%.0f y=%.0f" % (pid, a["x"], a["y"])
 
 
+class _DblLabel(QLabel):
+    """双击一下就发信号的 QLabel（2026-12-14）。
+
+    只给「经验」这一格用：EXP 累计/效率是长周期数字，换图或换人重测时得有个
+    能随手清零的入口，但状态页 2×6 十二格已经占满，塞不进按钮 —— 双击零成本。
+    """
+
+    double_clicked = Signal()
+
+    def mouseDoubleClickEvent(self, ev) -> None:  # noqa: N802 (Qt 命名)
+        self.double_clicked.emit()
+        super().mouseDoubleClickEvent(ev)
+
+
 class _KeyGuard(QObject):
     """把游戏键从界面手里拿开（用户 2026-12-02）。
 
@@ -2085,7 +2099,7 @@ class HudWindow(QMainWindow):
             ("map", "地图"), ("platform", "平台"), ("wpos", "世界坐标"),
             ("snap", "吸附"), ("facing", "朝向"), ("state", "状态"),
             ("mobs", "怪物"), ("fps", "帧率"), ("ocr", "OCR"),
-            ("timing", "耗时"), ("vote", "证据"),
+            ("timing", "耗时"), ("vote", "证据"), ("exp", "经验"),
         ]
         per_col = 6
         for i, (k, name) in enumerate(rows):
@@ -2093,7 +2107,7 @@ class HudWindow(QMainWindow):
             row = i % per_col
             lab = QLabel(name)
             lab.setStyleSheet("color:#777;")
-            val = QLabel("-")
+            val = _DblLabel("-") if k == "exp" else QLabel("-")
             val.setWordWrap(True)
             # 水平 Ignored：让列宽只听 setColumnMinimumWidth 的，不被 QLabel 的
             # minimumSizeHint（最长的不可断片段）反向撑开 —— 加了左列后每 1px 都得算
@@ -2108,6 +2122,9 @@ class HudWindow(QMainWindow):
         grid.setHorizontalSpacing(8)
         grid.setRowStretch(per_col, 1)
         hstate.addLayout(grid, 1)
+        # 经验格双击清零：换图/换人重测效率时不用重启（2026-12-14 用户要求有入口）
+        self._labels["exp"].setToolTip("双击清零累计（换图测效率用）")
+        self._labels["exp"].double_clicked.connect(self._exp_reset)
 
         # 右：自动动作（回血 / 回蓝 已接逻辑；4 个连发仍只有界面）
         self.auto = AutoActionPanel()
@@ -3120,8 +3137,49 @@ class HudWindow(QMainWindow):
             "snap_dy": (getattr(wp, "snap_dy", None) if wp is not None else None),
             "state": (self.eng.fsm.describe() if self.eng.fsm is not None else ""),
             "motion": (self.eng.motion.describe() if self.eng.motion is not None else ""),
+            "exp": v.cache.get("exp"),
         }
         self.on_frame(img, st)
+
+    # ------------------------------------------------------------ EXP 经验（2026-12-14）
+    def _show_exp(self, e) -> None:
+        """状态页那格只放短文本，细项进 tooltip —— 第 6 行折行会把 272px 页签撑乱。"""
+        lab = self._labels.get("exp")
+        if lab is None:
+            return
+        if not e:
+            lab.setText("-")
+            return
+        pct = e.get("pct")
+        if pct is None:
+            lab.setText("等待读数")
+            lab.setToolTip("EXP 还没读到（OCR 每 3s 一拍）")
+            return
+        gain = float(e.get("gain") or 0.0)
+        rate = float(e.get("rate") or 0.0)
+        lab.setText("%.2f%% +%.2f%% %.1f%%/h" % (pct, gain, rate))
+        wr = float(e.get("win_rate") or 0.0)
+        eta = e.get("eta_h")
+        act = float(e.get("active_s") or 0.0)
+        lab.setToolTip("EXP %.2f%%（累计 +%.2f%%，升级 %d 次）\n"
+                       "总效率 %.2f%%/h · 近5分 %.2f%%/h\n"
+                       "有效刷怪 %.0f 分钟 · 预计升级 %s\n"
+                       "OCR %d 次 / 读不到 %d / 丢弃 %d\n原始：%s\n双击清零累计"
+                       % (pct, gain, int(e.get("levelups") or 0), rate, wr, act / 60.0,
+                          ("%.1f 小时" % eta) if eta else "-",
+                          int(e.get("ocr") or 0), int(e.get("miss") or 0),
+                          int(e.get("reject") or 0), e.get("raw") or "-"))
+
+    def _exp_reset(self) -> None:
+        v = getattr(self.eng, "vision", None) if self.eng is not None else None
+        e = getattr(v, "exp", None) if v is not None else None
+        if e is None:
+            return
+        try:
+            e.reset()
+            self.sig_log.emit("[经验] 累计已清零（当前读数保留，避免下一拍算成暴涨）")
+        except Exception as ex:
+            self.sig_log.emit("[经验] 清零失败：%s" % ex)
 
     # ------------------------------------------------------------ 测谎自动暂停
     def _poll_lie(self, frame) -> None:
@@ -3491,6 +3549,7 @@ class HudWindow(QMainWindow):
         self._labels["ocr"].setText("%s · %d 次/漏 %d" %
                                    (how or "-", int(s.get("run", 0)), int(s.get("miss", 0))))
         self._labels["timing"].setText("%.0f ms" % float(st.get("proc") or 0))
+        self._show_exp(st.get("exp"))
         vv = st.get("votes")
         self._labels["vote"].setText("分 %.2f · 票 %s · 底色 %.2f" % (
             float(st.get("score") or 0.0),

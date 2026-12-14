@@ -40,6 +40,7 @@ from .combat import CombatFSM, WorldState, to_rect
 from .config import get as _cfg_get
 # 底部状态栏血/蓝条读数（2026-12-12）：纯函数 + 中位数滤波，无外部依赖。
 # 这一层只负责「每帧算一次写进快照」，要不要喝、喝多少由 combat._maybe_potion 决定。
+from .exptracker import ExpTracker
 from .hpbar import BarReader
 from .matcher import _iou
 from .motion import MotionController
@@ -259,11 +260,18 @@ class VisionEngine:
         # `_bar` 是最近一帧的结果，`cache` 里的 hp/mp 供 GUI/诊断读。
         self.bar = BarReader()
         self._bar: Dict[str, Optional[float]] = {"hp": None, "mp": None}
+        # 底部 EXP 百分比（2026-12-14）。自己一个 3s 节流的守护线程跑 OCR，
+        # 主循环只做 put_nowait —— 队满即丢，不拖帧。`snapshot()` 也是纯读。
+        self.exp = ExpTracker(self.cfg, log=self.log)
+        # EXP 计时开关（2026-12-14）：False = 这一段时间不算"真的在刷"，
+        # 只更新读数、不累计效率。由 CombatEngine._freeze() 统一翻（暂停/急停/
+        # 测谎接管都走它），视觉线程自己不改这个值。
+        self.exp_active = True
 
         # 快照与状态
         self.cache: Dict[str, object] = {"ws": None, "pos": None, "res": None,
                                          "wpos": None, "fps": 0.0,
-                                         "hp": None, "mp": None}
+                                         "hp": None, "mp": None, "exp": None}
         self.stop_ev = threading.Event()
         # 测谎接管挂起（2026-12-12 用户拍板）：置位后只保留 5Hz 抓帧更新
         # `self.frame`，跳过 detect / YOLO / tracker —— 单机下这三样才是跟测谎
@@ -477,6 +485,10 @@ class VisionEngine:
         try:
             if self.worker is not None:
                 self.worker.stop()
+        except Exception:
+            pass
+        try:
+            self.exp.close()
         except Exception:
             pass
         try:
@@ -762,6 +774,16 @@ class VisionEngine:
                 rid = self.resolver.mapid
                 if rid is not None and rid != self.mapid:
                     self.switch_map(rid, "OCR 识别")
+
+            # ---- EXP 百分比（2026-12-14）：同样只提交，OCR 在 exptracker 线程里跑。
+            # 节流/丢帧都在 submit 内部，这里每帧调一次没有成本。
+            # `active`：暂停（F10）或测谎挂起都不算刷怪时间 —— 效率的分母必须是
+            # 真的在打的时间。挂起另外在 `suspend_ev` 分支里整段跳过（不抢测谎 CPU）。
+            try:
+                self.exp.submit(frame, active=self.exp_active, now=t)
+                self.cache["exp"] = self.exp.snapshot()
+            except Exception as e:
+                self.log("[经验] 提交异常: %s" % e)
 
             # ---- 01 §5~§7：视口 → 卷轴逆解 → 世界坐标 → 运动学 → 拓扑吸附
             wc = self.wc
@@ -1148,6 +1170,9 @@ class CombatEngine:
     def _freeze(self, paused: bool) -> None:
         """只冻结状态机（含长按状态），不碰 driver 的任何闸门。"""
         self.paused = bool(paused)
+        v = self.vision
+        if v is not None:
+            v.exp_active = not self.paused      # EXP 只累加"真的在刷"的时间
         # 状态机也要知道（2026-12-12）：长按模式下 driver 的 `release_all()` 会把攻击键
         # 松掉，而 FSM 的 `_atk_down` 还停在 True —— 恢复后它会认为「还按着」→ 一条 `KD`
         # 都不补 → 人站着不动，日志却全是正常起手。这条静默失效只有 hold 才有。
