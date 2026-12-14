@@ -61,7 +61,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel,
 # 放大是为了给首页地图实况腾一行，同时**预览窗高度不缩水**（720 宽时预览是 590×332）。
 WIN_W = 980
 WIN_H = 1010
-WIN_MIN_W = 920       # 三栏最小需求：动作 382(钉死) + 读数 244 + 经验 200 + 间距 24 + 窗口边距 24
+WIN_MIN_W = 960       # 三栏最小需求：动作 382(钉死) + 读数 260 + 经验 260 + 间距 36 + 窗口边距 12
 WIN_MIN_H = 860       # 再矮 tabs(272)+地图(250)+日志(72) 就压掉预览窗
 VIEW_MIN_W = 320      # 预览最小宽度；实际尺寸随窗口自适应（见 _paint_view）
 VIEW_MAX_W = 1280     # 预览缩放上限：再大 QImage 转换就开始吃主线程
@@ -762,11 +762,12 @@ class _ExpPanel(QWidget):
 
     # (键, 行名) —— 顺序就是显示顺序
     ROWS = (("pct", "当前"), ("gain", "本次累计"), ("rate", "总效率"),
-            ("win", "近5分"), ("eta", "预计升级"), ("active", "有效时长"))
+            ("hour", "每小时"), ("win", "近5分"), ("eta", "预计升级"),
+            ("active", "有效时长"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(200)
+        self.setFixedWidth(260)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(3)
@@ -822,16 +823,21 @@ class _ExpPanel(QWidget):
         lu = int(e.get("levelups") or 0)
         self.val["gain"].setText("+%.2f%%%s" % (gain, (" ·升%d" % lu) if lu else ""))
         self.val["rate"].setText("%.1f %%/h" % float(e.get("rate") or 0.0))
+        # 「每小时」= 尾部 3600s 滑窗的速率（不是全程平均），挂机看这个更抗卡顿
+        self.val["hour"].setText("%.1f %%/h" % float(e.get("hour_rate") or 0.0))
         self.val["win"].setText("%.1f %%/h" % float(e.get("win_rate") or 0.0))
         self.val["eta"].setText(_fmt_eta(e.get("eta_h")))
         self.val["active"].setText("%.0f 分" % (float(e.get("active_s") or 0.0) / 60.0))
         self.setToolTip("EXP %.2f%%（累计 +%.2f%%，升级 %d 次）\n"
-                        "总效率 %.2f%%/h · 近5分 %.2f%%/h · 预计升级 %s\n"
+                        "总效率 %.2f%%/h · 每小时 %.2f%%/h · 近5分 %.2f%%/h\n"
+                        "预计升级 %s\n"
                         "有效刷怪 %.0f 分钟\n"
                         "OCR %d 次 / 读不到 %d / 丢弃 %d / 断档 %d\n"
                         "原始：%s\n双击清零累计"
                         % (float(pct or 0.0), gain, lu,
-                           float(e.get("rate") or 0.0), float(e.get("win_rate") or 0.0),
+                           float(e.get("rate") or 0.0),
+                           float(e.get("hour_rate") or 0.0),
+                           float(e.get("win_rate") or 0.0),
                            _fmt_eta(e.get("eta_h")), float(e.get("active_s") or 0.0) / 60.0,
                            int(e.get("ocr") or 0), int(e.get("miss") or 0),
                            int(e.get("reject") or 0), int(e.get("gap") or 0),
@@ -2195,17 +2201,19 @@ class HudWindow(QMainWindow):
         self.auto.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         hstate.addWidget(self.auto, 0)
 
-        # 中：核心读数（2 列 × 3 行）
-        # 删掉的 5 项不是没了：世界坐标/吸附在首页「地图实况」里还有，
-        # OCR/耗时/证据在 logs/run.log 里 —— 平时占地方，要用时翻日志即可。
+        # 中：核心读数（2 列 × 2 行）
+        # 2026-12-14 用户拍板再砍两项：「地图」「状态」不要了。
+        # 地图在首页「地图实况」里本来就有，识别日志在 logs/run.log；
+        # 状态（巡逻/观察/回避）是 FSM 内部节拍，挂机时看它没意义。
+        # 删掉的其余 5 项（世界坐标/吸附/OCR/耗时/证据）也是同理，翻日志即可。
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setVerticalSpacing(9)
         rows = [
-            ("map", "地图"), ("platform", "平台"), ("facing", "朝向"),
-            ("state", "状态"), ("mobs", "怪物"), ("fps", "帧率"),
+            ("platform", "平台"), ("facing", "朝向"),
+            ("mobs", "怪物"), ("fps", "帧率"),
         ]
-        per_col = 3
+        per_col = 2
         for i, (k, name) in enumerate(rows):
             col = (i // per_col) * 2
             row = i % per_col
@@ -2227,12 +2235,14 @@ class HudWindow(QMainWindow):
         grid.setRowStretch(per_col, 1)
         hstate.addLayout(grid, 0)
 
-        hstate.addStretch(1)
-
-        # 右：经验 6 行小表（整块双击 = 清零，换图测效率时不用重启）
+        # 右：经验 7 行小表（整块双击 = 清零，换图测效率时不用重启）。
+        # 2026-12-14 用户要求把经验统计挪到原「地图/状态」那一块，所以紧跟读数，
+        # 不再靠 stretch 顶到最右 —— 还剩的空白直接留在最后。
         self.exp_panel = _ExpPanel()
         self.exp_panel.double_clicked.connect(self._exp_reset)
         hstate.addWidget(self.exp_panel, 0)
+
+        hstate.addStretch(1)
         self.tabs.addTab(page_state, "状态")
 
         # --- 功能面板：只剩模板（地图/战斗 2026-12-10 挪到首页，用户要求去重）
@@ -3601,7 +3611,7 @@ class HudWindow(QMainWindow):
 
         mid = st.get("mapid")
         name = st.get("mapname") or ""
-        self._lbl_map.setText("%s %s" % (mid if mid else "未识别", name))
+        # 地图读数 2026-12-14 从状态页删掉（用户要求），但 mid/name 还要喂标题栏
         pl = st.get("platform")
         self._lbl_platform.setText(str(pl) if pl is not None else "-")
         self._lbl_facing.setText("%s%s" % (
@@ -3621,14 +3631,8 @@ class HudWindow(QMainWindow):
                 # 两段式（用户 2026-12-03）：认出图了但还没点「确定」，此刻不按键
                 mode = "已识别 · 待「确定」"
             self.title.setText("%s · %s %s" % (mode, mid, name))
-        # 战斗模式下显示状态机在干什么；识别阶段明确写「没接管」
-        fsm_txt = st.get("state")
-        if fsm_txt:
-            self._lbl_state.setText(fsm_txt)
-        elif self.eng is not None:
-            self._lbl_state.setText("已识别（未接管，不按键）")
-        else:
-            self._lbl_state.setText("只读（不接管，不按键）")
+        # 「状态」读数 2026-12-14 删除（用户要求）：FSM 节拍只进日志，
+        # 窗口标题已经写着「战斗接管 / 已识别 · 待确定 / 已暂停」，够看。
         # 首页地图实况是唯一那张图（2026-12-10 合并后 platform 与 peek 同一对象），
         # 人物点由 set_state 内部喂，不再按页签条件补喂。
         self.peek.set_state(st.get("wpos"), st.get("platform"),

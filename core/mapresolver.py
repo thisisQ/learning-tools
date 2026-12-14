@@ -30,6 +30,7 @@ import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 
 from . import mapdata
@@ -57,6 +58,16 @@ _ROMAN_TAIL = (
     ("VIII", 8), ("VII", 7), ("XII", 12), ("III", 3), ("XI", 11), ("VI", 6),
     ("IV", 4), ("IX", 9), ("II", 2), ("V", 5), ("X", 10), ("I", 1),
 )
+
+# OCR 把**三个竖线**（Ⅲ）读成「川」。
+#
+# 实测（2026-12-14，森林迷宫III 105040303）：1x/2x/3x/4x 原图 + 阈值 170/200 反相，
+# 七种预处理**全部**读成「森林迷宫川」（或只剩「森林迷宫」），4x 甚至把整行读丢。
+# 和下面「Ⅰ → ！」是同一类"自信地读错"，放大和阈值都救不回来。
+#
+# 这里只做**末尾**替换，依据是全库 300 个归一 key **没有任何一个含「川」**，
+# 碰撞概率为零；中间位置的「川」一律不动。
+_TAIL_SHAPE = {"川": "3"}
 
 # OCR 把尾部的罗马数字 Ⅰ（或 1）读成的形近字符。
 # 实测「射手训练场Ⅰ」在 1x/2x/3x/4x/6x 六种倍数下**全部**读成「射手训练场！」，
@@ -87,7 +98,10 @@ def norm_name(s: str) -> str:
     # 过的名字末尾是数字，不会二次命中；中间位置的 I/V/X 不受影响。
     for tok, n in _ROMAN_TAIL:
         if len(s) > len(tok) and s.endswith(tok):
-            return s[:-len(tok)] + str(n)
+            s = s[:-len(tok)] + str(n)
+            break
+    if len(s) > 1 and s[-1] in _TAIL_SHAPE:
+        s = s[:-1] + _TAIL_SHAPE[s[-1]]
     return s
 
 
@@ -145,7 +159,8 @@ class MapResolver:
         self._votes: List[int] = []
         self._last_run = 0.0
         self._last_submit = 0.0
-        self.stats = {"submit": 0, "run": 0, "drop": 0, "miss": 0, "ambig": 0, "finger": 0}
+        self.stats = {"submit": 0, "run": 0, "drop": 0, "miss": 0, "ambig": 0,
+                      "finger": 0, "roman": 0}
 
     # ------------------------------------------------------------ 字库
     def name_index(self) -> Dict[str, List[int]]:
@@ -273,6 +288,14 @@ class MapResolver:
             return None, "", "ambig", 0.0          # 重名图：OCR 天生分不开，不给答案
 
         keys = list(names.keys())
+        # 2 字以内的短文本不许进 difflib：比率天然虚高、区分度为零。
+        # 实测（2026-12-14）：小地图标题第一行是分类「迷宫」，与库名「迷宫通道」
+        # 的 SequenceMatcher 比率 0.667、gap 0.095，正好越过 fuzzy_cutoff(0.60)
+        # 和 gap_min(0.05) —— 于是它被当成"可信答案"，把森林迷宫III 认成了
+        # 迷宫通道并加载了错的 foothold。这比不识别危险得多（00 §1 规矩 1）。
+        # 库内 2 字名只有 墙后 / 异界 / 龙穴 三张，精确匹配照常可用。
+        if len(key) < 3:
+            return None, "", "none", 0.0
         scored = sorted(((difflib.SequenceMatcher(None, key, k).ratio(), k) for k in keys),
                         reverse=True)[:2]
         if not scored:
@@ -323,12 +346,110 @@ class MapResolver:
                 return fam
         return []
 
-    def _parse(self, raw: list) -> Optional[dict]:
+    def _tail_roman(self, band: np.ndarray, item, box_w: int,
+                    scale: float = 1.0) -> Optional[int]:
+        """在名字行右侧 24px 窗口里数竖线，返回 1/2/3；数不出就给 None。
+
+        为什么要绕开 OCR：实测（2026-12-14，森林迷宫III 105040303，1366×768）
+        1x/2x/3x/4x 原图 + 阈值 170/200 反相七种预处理**全部**读不出 III，
+        稳定读成「森林迷宫川」或干脆只剩「森林迷宫」——三根竖线被当成噪音吞掉。
+        而像素上它是干净的：名字行尾部列投影呈 `1,9,0,0` 周期，
+        三列各 9 个暗像素（行高 14）、间隔 4px、最右一列距面板右边 3px；
+        同一行「宫」字最右笔画只有 7 个暗像素 —— 阈值取 8 就分得干干净净。
+
+        护栏（对应 00 §1 规矩 1「认错图比不认图更糟」）：
+        - 只在文本框**右侧**数，不碰文字本身；
+        - 只认窄峰（宽 ≤3px）、峰距 3~6px、总数 1~3；
+        - 最右峰必须贴着搜索区右端（否则说明竖线被切掉，宁可不算）。
+        """
+        if band is None or band.size == 0:
+            return None
+        g = band if band.ndim == 2 else cv2.cvtColor(band, cv2.COLOR_RGB2GRAY)
+        bh, bw = g.shape[:2]
+        try:
+            pts = item[0]
+            xs = [float(p[0]) for p in pts]
+            ys = [float(p[1]) for p in pts]
+        except Exception:
+            return None
+        y0 = max(0, int(round(min(ys))))
+        y1 = min(bh, int(round(max(ys))))
+        # 从行末往左取 24px 窗口。为什么不从文本框右边界开始：实测 OCR 把框拉到
+        # x=100（整行末尾），三根竖线**在框内**却没被识别成字符 —— 从框右边往右数是空的。
+        x1 = min(bw, box_w)
+        if x1 < 26:
+            return None
+        x0 = max(0, x1 - 24)
+        # 但这条框必须延伸到行末附近，否则它不是「行末带尾号」的那一行，不数
+        if int(round(max(xs))) < x0 - 8:
+            return None
+        if y1 - y0 < 6 or x1 - x0 < 12:
+            return None
+        seg = g[y0:y1, x0:x1]
+        if seg.size == 0:
+            return None
+        col = (seg < 110).sum(axis=0)
+        h = seg.shape[0]
+        # 实测行高 14~15 时竖线每列 9 个暗像素、汉字最右笔画最多 7 个 —— 取 8 分得干净。
+        # scale≠1 会等比放大，阈值跟着放大（目前默认 1.0，留着以免以后改了没人记得）。
+        thr = max(8, int(round(8.0 * max(scale, 1.0))))
+        tall = col >= thr
+        peaks = []
+        i = 0
+        while i < len(tall):
+            if tall[i]:
+                j = i
+                while j + 1 < len(tall) and tall[j + 1]:
+                    j += 1
+                if (j - i + 1) <= 3:
+                    peaks.append((i + j) // 2)
+                i = j + 1
+            else:
+                i += 1
+        if not peaks:
+            return None
+        if (len(tall) - 1 - peaks[-1]) > 4:      # 最右峰不贴边 → 竖线被切了
+            return None
+        grp = [peaks[-1]]
+        for p in peaks[-2::-1]:
+            if grp[-1] - p <= 6:
+                grp.append(p)
+            else:
+                break
+        grp.sort()
+        if not (1 <= len(grp) <= 3):
+            return None
+        gaps = [grp[i + 1] - grp[i] for i in range(len(grp) - 1)]
+        if gaps and not all(3 <= v <= 6 for v in gaps):
+            return None
+        return len(grp)
+
+    def _roman_pick(self, band: np.ndarray, item, ids: List[int]) -> Optional[int]:
+        """族候选 + 末尾竖线数 → 主干拼尾号，必须在族内唯一。"""
+        k = self._tail_roman(band, item, band.shape[1] if band is not None else 0,
+                             self.scale)
+        if k is None:
+            return None
+        stems = set()
+        for m in ids:
+            nk = norm_name(self._disp.get(int(m), ""))
+            if nk and nk[-1].isdigit():
+                stems.add(nk[:-1])
+        if len(stems) != 1:              # 族里混了不同主干，别硬套
+            return None
+        target = stems.pop() + str(k)
+        hit = [int(m) for m in ids if norm_name(self._disp.get(int(m), "")) == target]
+        if len(hit) != 1:                # 字库里必须存在且唯一
+            return None
+        self.stats["roman"] += 1
+        return hit[0]
+
+    def _parse(self, raw: list, band: Optional[np.ndarray] = None) -> Optional[dict]:
         """OCR 多行结果 → 一条命中。
 
-        三档优先级：精确 > 主干族（交给指纹选一）> 其它。
+        优先级：精确 > 末尾竖线（字形）> 主干族（交给指纹）> 模糊。
         返回里 `cands` 是候选 id 列表：单元素表示文字已经定死了，多元素表示只缩小到一族，
-        由调用方决定要不要动指纹。
+        由调用方决定要不要动指纹。`band` 给了就允许在族候选上补一刀字形识别。
         """
         cands = []
         for it in (raw or []):
@@ -341,18 +462,26 @@ class MapResolver:
                 continue
             mid, name, how, conf = self.match(txt)
             if mid is not None:
-                rank = 0 if how == "exact" else 1
-                cands.append((rank, -sc, mid, name, how, sc, txt, [mid]))
+                cands.append((0 if how == "exact" else 2, -sc, mid, name, how, sc, txt, [mid]))
                 continue
             fam = self.family_of(txt)
             if fam:
-                cands.append((2, -sc, None, "", "family", sc, txt, fam))
+                # 族候选排在不精确的单条命中**之前**：主干（如「森林迷宫」）是完整
+                # 读对的，只差末尾编号，信息量必然高于一条比率 0.6x 的模糊命中。
+                # 先试字形（竖线数）；数不出来再交给指纹，指纹给不出就继续"未识别"。
+                rmid = self._roman_pick(band, it, fam) if band is not None else None
+                if rmid is not None:
+                    cands.append((0, -sc, rmid, self._disp.get(rmid, ""), "roman", sc, txt, [rmid]))
+                else:
+                    cands.append((1, -sc, None, "", "family", sc, txt, fam))
                 continue
             if how == "ambig":
                 self.stats["ambig"] += 1
         if not cands:
             return None
-        cands.sort()
+        # 只按 (优先级, -置信度) 排，稳定排序保留 OCR 原始行序。
+        # 不能直接 cands.sort()：family 候选的 mapid 是 None，同优先级时会跟 int 比大小。
+        cands.sort(key=lambda c: c[:2])
         _, _, mid, name, how, sc, txt, ids = cands[0]
         return {"mapid": mid, "cands": ids, "name": name, "how": how,
                 "score": sc, "text": txt}
@@ -574,7 +703,7 @@ class MapResolver:
             dt = (time.perf_counter() - t0) * 1000.0
             self.stats["run"] += 1
             self._last_run = time.perf_counter()
-            hit = self._parse(raw)
+            hit = self._parse(raw, sub)
             # OCR 只缩到一族（或干脆没命中）时，用小地图形状补最后一步
             if hit is None or hit.get("mapid") is None:
                 hit = self._resolve_by_finger(frame, box, hit)

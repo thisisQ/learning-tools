@@ -61,6 +61,10 @@ _RE_PCT = re.compile(r"[\[\(（]?\s*(\d{1,3}(?:[.,]\d{1,2})?)\s*[%％/]")
 
 # 滑窗长度（秒）：近 5 分钟效率
 WIN_SEC = 300.0
+# 「每小时」窗口（秒）。和 WIN_SEC 共用同一个 deque，取尾部不同跨度算两次：
+# 挂机时看 1 小时比全程平均抗单次卡顿（一次断档/一局测谎不会把数字拖歪），
+# 而 5 分钟窗口反映当下。两个都要，谁也别替谁。
+HOUR_SEC = 3600.0
 
 
 def _rect_px(rect, w: int, h: int) -> Tuple[int, int, int, int]:
@@ -172,7 +176,7 @@ class ExpTracker:
         self._gain = 0.0              # 累计 +%（跨升级连续累加）
         self._active_s = 0.0          # 有效刷怪时长
         self._levelups = 0
-        self._win: deque = deque()    # (t, gain) —— 近 5 分钟滑窗用累计值做差
+        self._win: deque = deque()    # (t, gain) —— 滑窗用累计值做差（留 1 小时）
         self._raw = ""
         self._n_ocr = 0
         self._n_miss = 0
@@ -227,12 +231,14 @@ class ExpTracker:
         with self._lock:
             rate = (self._gain / self._active_s * 3600.0) if self._active_s > 1.0 else 0.0
             win_rate = self._win_rate_locked()
+            hour_rate = self._win_rate_locked(HOUR_SEC)
             eta = ((100.0 - self._cur) / rate) if (self._cur is not None and rate > 0.01) else None
             return {
                 "pct": self._cur,
                 "gain": self._gain,
                 "rate": rate,
                 "win_rate": win_rate,
+                "hour_rate": hour_rate,
                 "eta_h": eta,
                 "active_s": self._active_s,
                 "levelups": self._levelups,
@@ -244,11 +250,16 @@ class ExpTracker:
             }
 
     # ------------------------------------------------------------------ 内部
-    def _win_rate_locked(self) -> float:
+    def _win_rate_locked(self, span: float = WIN_SEC) -> float:
+        """尾部 `span` 秒内累计值的增长速率（%/h）。窗口内数据不够就用实际跨度。"""
         if len(self._win) < 2:
             return 0.0
         t0, g0 = self._win[0]
         t1, g1 = self._win[-1]
+        for t, g in self._win:          # 取跨度刚好 >= span 的最早一点
+            if t1 - t >= span:
+                t0, g0 = t, g
+                break
         dt = t1 - t0
         if dt < 5.0:
             return 0.0
@@ -370,5 +381,5 @@ class ExpTracker:
                 self._gain += delta
             self._active_s += dt
             self._win.append((now, self._gain))
-            while len(self._win) > 2 and now - self._win[0][0] > WIN_SEC:
+            while len(self._win) > 2 and now - self._win[0][0] > HOUR_SEC:
                 self._win.popleft()
