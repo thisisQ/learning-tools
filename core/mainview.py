@@ -204,6 +204,45 @@ def read_arrow_keys(hwnd: Optional[int] = None) -> Optional[str]:
     return None
 
 
+class _GrayLazy:
+    """整帧 float32 灰度的**按需**提供者：谁要哪块就只把那一块转成灰度。
+
+    为什么（2026-12-14 用户拍板）：`detect` 原来每帧无条件
+    `cvtColor(整帧)+astype(float32)`（1366×768 实测 36~75ms/s 单核），可最常见
+    的一帧走的是 `_find_nametag` 的局部快路径 —— 只碰名牌周围十几到几十像素见方，
+    外加 `frame[...]` 的 BGR 小片算颜色占比，**根本不用整帧灰度**。
+
+    接口伪装成 ndarray 的只读子集：`shape`、二维切片（`_fine_score` / `_local_hit`
+    只做这一件事）。切片就地把 BGR 小块转 float32 灰度，逐位等价于整帧转完再切
+    （cvtColor 是逐像素变换），`tools/probe_self.py --selftest` 有等价断言。
+
+    真要全帧时调 `full()`：只转一次，之后缓存复用。
+    """
+
+    def __init__(self, frame: np.ndarray):
+        self.frame = frame
+        self.shape = frame.shape[:2]
+        self._full: Optional[np.ndarray] = None
+
+    def full(self) -> np.ndarray:
+        if self._full is None:
+            self._full = cv2.cvtColor(self.frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        return self._full
+
+    def __getitem__(self, key):
+        if not isinstance(key, tuple) or len(key) != 2:
+            return self.full()[key]
+        ys, xs = key
+        if not isinstance(ys, slice) or not isinstance(xs, slice):
+            return self.full()[key]
+        y0, y1, sy = ys.indices(self.shape[0])
+        x0, x1, sx = xs.indices(self.shape[1])
+        if sy != 1 or sx != 1:               # 带步长的切片没人用，交给整帧
+            return self.full()[key]
+        blk = np.ascontiguousarray(self.frame[y0:y1, x0:x1])
+        return cv2.cvtColor(blk, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+
 def _match_template(img: np.ndarray, tpl: np.ndarray,
                     mask: Optional[np.ndarray] = None) -> np.ndarray:
     """统一入口：有掩膜走 CCORR（CCOEFF 不支持 mask），无掩膜走 CCOEFF。
@@ -953,6 +992,8 @@ class MainViewDetector:
             if hit is not None:
                 return hit
 
+        # 到这里才真正需要整帧灰度（粗搜要 resize 全图）：视图就地落成数组
+        gray = gray.full() if isinstance(gray, _GrayLazy) else gray
         s = self.coarse_scale
         small = (cv2.resize(gray, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
                  if s < 0.999 else gray)
@@ -1220,7 +1261,9 @@ class MainViewDetector:
             self.last = res
             return res
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        # 2026-12-14：整帧 cvtColor 改成按需（`_GrayLazy`）。局部快路径只碰名牌
+        # 周围一小片，走全帧粗搜时 `_find_nametag` 里才 `full()` 付这一次。
+        gray = _GrayLazy(frame)
 
         # backend=yolo：完全不跑名字牌（省掉一次全图模板搜索）。
         # 位置精度会掉到 YOLO 批次频率（CPU 约 5Hz），属于对照实验档，
@@ -1228,7 +1271,7 @@ class MainViewDetector:
         if self.backend == "yolo":
             yp = self._yolo_player(t)
             if yp is not None:
-                return self._assemble(res, gray, yp["pos"], yp["bbox"], yp["feet"],
+                return self._assemble(res, yp["pos"], yp["bbox"], yp["feet"],
                                       t, t0, None, yp["box"])
             return self._miss(res, t, t0, "yolo 无主角色框")
 
@@ -1239,14 +1282,14 @@ class MainViewDetector:
             if self.backend == "hybrid":
                 yp = self._yolo_player(t)
                 if yp is not None:
-                        return self._assemble(res, gray, yp["pos"], yp["bbox"], yp["feet"],
+                        return self._assemble(res, yp["pos"], yp["bbox"], yp["feet"],
                                           t, t0, None, yp["box"])
             return self._miss(res, t, t0)
 
         pos, bbox, feet = self.nametag.geometry(found["box"][0], found["box"][1])
         # 记名牌左上角（不是 player_pos）：兜底精检的坐标口径就是它
         self._last_ok = (int(found["box"][0]), int(found["box"][1]))
-        return self._assemble(res, gray, pos, bbox, feet, t, t0, found)
+        return self._assemble(res, pos, bbox, feet, t, t0, found)
 
     def _miss(self, res: MainViewResult, t: float, t0: float,
               why_extra: str = "") -> MainViewResult:
@@ -1266,7 +1309,7 @@ class MainViewDetector:
         self.last = res
         return res
 
-    def _assemble(self, res: MainViewResult, gray: np.ndarray,
+    def _assemble(self, res: MainViewResult,
                   pos, bbox, feet, t: float, t0: float,
                   found: Optional[dict] = None,
                   yolo_box=None) -> MainViewResult:

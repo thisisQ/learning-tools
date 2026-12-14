@@ -76,6 +76,8 @@ STATE_FPS = 5.0       # 右侧数值刷新率
 LIE_POLL_DT = 0.1     # 检测间隔（秒）。确认框实测只存在 0.65s（被手动点掉时更短），
                       # 5Hz 只够采 3 次，10Hz 提到 6 次；单次 match 3~4ms，10Hz 占 4% 单核
 LIE_HOLD_MAX = 40.0   # 兜底：提示 2.6s + 测谎 18~22s + 结果框，40s 一定够
+LIE_RESUME_GRACE = 2.5   # 决定恢复后最多再等确认框消失这么久（拍数不够也不能干等）
+LIE_BOX_GONE_N = 2       # 连续 2 拍（10Hz → 0.2s）看不到框才算真关掉，防单帧抖动
 
 # 测谎程序（UnifiedMonitor）2026-12-11 起**由用户手动启动**，脚本不再拉起它
 
@@ -1817,248 +1819,6 @@ class AutoActionPanel(QWidget):
         return out
 
 
-class VisionWorker(QThread):
-    """只读视觉线程。产出：标注好的画面 + 一份状态字典 + 换图时的一次地图信息。"""
-
-    frame_ready = Signal(object, object)
-    log_line = Signal(str)
-    map_ready = Signal(object)
-
-    def __init__(self, cfg: dict, hw: int, mapid: Optional[int] = None,
-                 resolver=None, parent=None):
-        super().__init__(parent)
-        self.cfg = cfg
-        self.hw = hw
-        self.init_mapid = mapid
-        self.resolver = resolver          # 主线程预热好的 MapResolver（子线程只调用）
-        self._stop = False
-        self._fps = 0.0
-        self.pg = None
-        self.topo = None
-        self.md = None
-
-    def stop(self) -> None:
-        self._stop = True
-
-    def _log(self, s: str) -> None:
-        self.log_line.emit(s)
-
-    # ------------------------------------------------------------------ 主循环
-    def run(self) -> None:  # noqa: C901
-        from core.capture import ScreenCapture
-        from core.detectworker import DetectWorker
-        from core.mainview import MainViewDetector
-        from core.mapdata import load as load_map
-        from core.mapresolver import MapResolver
-        from core.minimap import MinimapTracker
-        from core.platformgraph import PlatformGraph
-        from core.topology import TopologyGraph
-        from core.tracker import MobTracker
-        from core.worldcoord import WorldCoord
-        from core.yolo_matcher import YoloMatcher
-
-        cfg = self.cfg
-        crop = (cfg.get("capture") or {}).get("crop")
-        cap = ScreenCapture(self.hw, crop=tuple(crop) if crop else None)
-        self.mv = MainViewDetector(cfg, hwnd=self.hw)   # 挂到 self：模板页保存后要能 request_reload()
-        # 预览必须和实战用同一个检测后端，否则「预览里框对得上、实战却框乱」这种偏差查不出来
-        try:
-            matcher = YoloMatcher(cfg)
-            self._log("[启] 预览检测后端 YOLO：%s" % matcher.info())
-        except Exception as e:
-            self._log("[启] YOLO 后端初始化失败，预览停止：%s" % e)
-            return
-        worker = DetectWorker(matcher)
-        tracker = MobTracker(cfg)
-        mm = MinimapTracker(cfg)
-        resolver = self.resolver or MapResolver(cfg, log=self._log)
-        self._log("[启] 人物 %s" % self.mv.info())
-
-        md = None
-        wc = None
-        cur_map: Optional[int] = None
-        # 本图会刷的怪种（地图数据 life，只读 id）。None = 地图还没认出/数据没有 life。
-        map_mobs: Optional[set] = None
-        mob_logged = False
-
-        def switch_map(mid: int, why: str) -> None:
-            """01 §地图切换重置：换图必须清缓存重载，否则旧图窗口尺寸污染新图。"""
-            nonlocal md, wc, cur_map, map_mobs, mob_logged
-            try:
-                m = load_map(mid)
-                if m is None:
-                    self._log("[图] 地图 %d 数据缺失，世界坐标停用" % mid)
-                    md, wc, cur_map = None, None, None
-                    map_mobs = None
-                    self.md, self.pg, self.topo = None, None, None
-                    self.map_ready.emit({"mapid": None})
-                    return
-                pg = PlatformGraph(m, cfg)
-                wc = WorldCoord(m, cfg)
-                md = m
-                cur_map = mid
-                map_mobs = set(m.mob_ids()) or None
-                mob_logged = False
-                mm.reset()
-                # 03 §8.2：切图前提交、切图后才有结果的检测批次必须丢；
-                # 01 §地图切换重置：旧图轨迹（坐标属于旧画面）也一并清掉
-                worker.invalidate(why)
-                tracker.reset()
-                self._log("[图] %s 载入 %d %s：世界 %dx%d 平台 %d 怪种 %d"
-                          % (why, mid, m.name, int(m.world_w), int(m.world_h),
-                             len(pg.platforms), len(map_mobs or ())))
-                # 拓扑在视觉线程建一次（每图一次，不在每帧里做），供平台页检查闭环
-                topo = None
-                try:
-                    t0 = time.perf_counter()
-                    topo = TopologyGraph.of(pg, cfg)
-                    self._log("[图] 拓扑 %d 边（%.0f ms）"
-                              % (len(topo.edges), (time.perf_counter() - t0) * 1000))
-                except Exception as e:
-                    self._log("[图] 拓扑构建失败（%s），平台页只能勾选不能闭环检查" % e)
-                self.md, self.pg, self.topo = m, pg, topo
-                self.map_ready.emit({"mapid": mid, "name": m.name, "md": m,
-                                     "pg": pg, "topo": topo})
-            except Exception as e:
-                self._log("[图] %d 载入失败（%s）" % (mid, e))
-                md, wc, cur_map = None, None, None
-                map_mobs = None
-                self.md, self.pg, self.topo = None, None, None
-                self.map_ready.emit({"mapid": None})
-
-        if self.init_mapid:
-            switch_map(int(self.init_mapid), "手工指定")
-            resolver.force(int(self.init_mapid))
-
-        cnt = 0
-        t_fps = time.perf_counter()
-        last_emit = 0.0
-        t_start = time.perf_counter()
-        # 预览循环同样受 capture.fps 约束（与实战 VisionEngine._loop 口径一致）
-        from core.engine import frame_limiter
-        _limit = frame_limiter(cfg)
-
-        while not self._stop:
-            _limit()
-            frame = cap.grab()
-            if frame is None:
-                time.sleep(0.05)
-                continue
-            t = time.perf_counter()
-
-            try:
-                res = self.mv.detect(frame, now=t)
-            except Exception as e:
-                self._log("[视] 人物识别异常: %s" % e)
-                time.sleep(0.05)
-                continue
-            if getattr(self.mv, "last_reload", ""):
-                self._log("[模] " + self.mv.last_reload)
-                self.mv.last_reload = ""
-            for _w in self.mv.pop_warnings():
-                self._log(_w)
-
-            mmres = None
-            wpos = None
-            try:
-                mmres = mm.update(frame, now=t)
-            except Exception as e:
-                self._log("[视] 小地图异常: %s" % e)
-
-            # 地图识别（非阻塞：OCR 在它自己的线程里，200~240ms 一次）
-            try:
-                resolver.submit(frame, (mmres.inner_box if mmres else None), now=t)
-            except Exception as e:
-                self._log("[图] 提交异常: %s" % e)
-            rid = resolver.mapid
-            if rid is not None and rid != cur_map:
-                switch_map(rid, "OCR 识别")
-
-            if wc is not None and mmres is not None:
-                try:
-                    wpos = wc.solve(mmres, frame=frame, now=t)
-                except Exception as e:
-                    self._log("[视] 世界坐标异常: %s" % e)
-
-            # 怪物：只扫本图会刷的怪种。地图没认出来（刚登录/刚切图）就不扫，
-            # 等 OCR 认定后下一帧自动开始。这段空窗现在只有 ~1s（指纹判据修好后），
-            # 不值得用全库去兜 —— 全库 120 只 587ms/次会把视觉线程拖死。
-            try:
-                if cur_map is None:
-                    pass
-                else:
-                    ids = map_mobs        # None = 本图数据没有 life，退回全库
-                    worker.submit(frame, t, mob_ids=ids)
-                    dr = worker.poll()
-                    if dr is not None and not dr.error:
-                        # 预览也要滤「玩家自己被检成怪」（2026-12-11）：口径与实战
-                        # 线程共用 strip_self_dets，否则预览里还画着一个套在主角
-                        # 身上的怪框，看起来像没修好。
-                        from core.engine import strip_self_dets
-                        _pb = (getattr(res, "player_bbox", None)
-                               if getattr(res, "player_found", False) else None)
-                        _dets, _ = strip_self_dets(dr.detections, _pb)
-                        tracker.step(_dets, ts=dr.ts,
-                                     full_scan=(ids is None), out_ts=t)
-                        if not mob_logged and _dets:
-                            mob_logged = True
-                            self._log("[怪] 本图 %d 种%s → 命中 %d 只 / %.0fms"
-                                      % (len(ids or ()),
-                                         "" if ids else "（无怪种数据，扫全库）",
-                                         len(_dets), dr.total_ms))
-                    else:
-                        # 无新检测的帧也把框推到此刻（同 engine，防框一格一格跳）
-                        tracker.extrapolate(t)
-            except Exception as e:
-                self._log("[视] 怪物检测异常: %s" % e)
-
-            cnt += 1
-            if t - t_fps >= 1.0:
-                self._fps = cnt / max(1e-3, t - t_fps)
-                cnt, t_fps = 0, t
-
-            now = time.perf_counter()
-            if now - last_emit >= 1.0 / EMIT_FPS:
-                last_emit = now
-                img = self._annotate(frame, res, tracker.tracks, mmres, wpos)
-                # 原始像素直接送主线程，缩放统一由 _paint_view 按控件实际宽度做
-                state = {
-                    "fps": self._fps,
-                    "uptime": now - t_start,
-                    "mapid": cur_map,
-                    "mapname": (md.name if md is not None else ""),
-                    "maphow": resolver.how,
-                    "ocrstat": dict(resolver.stats),
-                    "platform": (wpos.platform_id if wpos is not None else None),
-                    "wpos": ((wpos.x, wpos.y) if (wpos is not None and wpos.confident) else None),
-                    "found": res.player_found,
-                    "player": res.player_pos,
-                    "facing": res.facing_direction,
-                    "score": res.template_score,
-                    "votes": res.votes,
-                    "color": res.color_ratio,
-                    "mobs": len(tracker.tracks),
-                    "proc": res.proc_time_ms,
-                    "snap": (getattr(wpos, "snap", None) if wpos is not None else None),
-                    "snap_dy": (getattr(wpos, "snap_dy", None) if wpos is not None else None),
-                    # 黄点高出脚底的世界像素：缩略图画点要补它（见 MapPeek.set_state）
-                    "bias": (float(getattr(wpos, "bias_world", 0.0) or 0.0)
-                             if wpos is not None else 0.0),
-                }
-                self.frame_ready.emit(img, state)
-
-        resolver.close()
-        try:
-            worker.stop()
-        except Exception:
-            pass
-        self._log("[停] 视觉线程结束")
-
-    # ------------------------------------------------------------------ 画标注
-    def _annotate(self, frame, res, tracks, mmres, wpos) -> np.ndarray:
-        return annotate_frame(frame, res, tracks, mmres, wpos)
-
-
 # ---------------------------------------------------------------------- 主窗口
 class HudWindow(QMainWindow):
     # 引擎日志来自视觉/战斗线程，必须走 Signal 排队回主线程，直接改控件会崩
@@ -2075,7 +1835,6 @@ class HudWindow(QMainWindow):
         self.cfg = cfg
         self.hw = hw
         self.mapid = mapid
-        self.worker: Optional[VisionWorker] = None
         self._alive = False                  # False = 没在跑：收尾后不再接受线程回调
         self.eng = None                      # 战斗模式下的 core.engine.CombatEngine
         self._eng_thread: Optional[threading.Thread] = None
@@ -2084,10 +1843,15 @@ class HudWindow(QMainWindow):
         self._hk: Optional[_HotkeyThread] = None
         # 测谎自动暂停：看到提示图就冻结按键，等测谎结束后自动恢复打怪
         self._lie_hold = False               # True = 正在等测谎结束
+        self._lie_pending: Optional[float] = None   # 已决定恢复的时刻（等框消失）
+        self._lie_box_miss = 0               # 连续没看到确认框的拍数（要 2 拍才放键）
         self._lie_manual = False             # 用户手动恢复过 → 本局不再自动暂停
         self._lie_next_t = 0.0               # 下一次检测时刻（5Hz 节流）
         self._lie_deadline = 0.0             # 等测谎结束的兜底时刻
         self._lie_score = 0.0                # 最近一次匹配分，日志里好对账
+        # 预览窗（2026-12-14 用户拍板：默认关，按钮开）。`_view_img` 只在开着时才有值。
+        self._view_img: Optional[np.ndarray] = None
+        self._view_on = False
         # 测谎结束自动存回放（2026-12-14）：Alt+F10 只能发一次。_poll_lie 是 5Hz，
         # 一局如果同时撞上「桥接 END」和「确认框」两条出口，会连发两次把录屏软件的
         # 回放存成两段。这里用进行中标记卡住，定时器到点自己清。
@@ -2169,6 +1933,13 @@ class HudWindow(QMainWindow):
         self.btn_stop.setEnabled(False)
         head.addWidget(self.btn_start)
         head.addWidget(self.btn_stop)
+        # 预览开关（2026-12-14 用户拍板：默认关闭）。这张图只给人看，挂机不看就关掉 ——
+        # 省的是主线程每拍的整帧标注 + 缩放，读数栏和地图实况照常刷新。
+        self.btn_view = QPushButton("预览")
+        self.btn_view.setCheckable(True)
+        self.btn_view.setChecked(False)
+        self.btn_view.setToolTip("画面预览（默认关）：开着每拍要标注整帧并缩放一次")
+        head.addWidget(self.btn_view)
         lay.addLayout(head)
 
         # 预览图放在页签下方、横跨整个宽度：页签只是「页面选择」，不该占预览的宽度
@@ -2298,6 +2069,12 @@ class HudWindow(QMainWindow):
         self.tabs.addTab(page_tools, "功能面板")
 
         lay.addWidget(self.tabs)
+        # 预览关着时由这块空白吃掉纵向余量：留白（用户 2026-12-14 拍板），
+        # 不让地图实况被拉高、也不让读数行跟着动。两者同一时刻只显示一个。
+        self._view_pad = QWidget()
+        self._view_pad.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        lay.addWidget(self._view_pad, 1)
+        self.view.setVisible(False)
         lay.addWidget(self.view, 1)
 
         # 地图实况放在预览窗**下面**（用户 2026-12-02），高度固定：
@@ -2324,6 +2101,7 @@ class HudWindow(QMainWindow):
 
         self.btn_start.clicked.connect(self.start_vision)
         self.btn_stop.clicked.connect(self.stop_vision)
+        self.btn_view.toggled.connect(self._toggle_view)
         self.sig_log.connect(self.on_log)
         self.platform.changed.connect(self._on_platform_changed)
         self.platform.applied.connect(self._on_apply)
@@ -2399,6 +2177,8 @@ class HudWindow(QMainWindow):
         else:
             if self._lie_hold:                 # 测谎暂停被你手动放开：本局别再自动抢
                 self._lie_hold = False
+                self._lie_pending = None
+                self._lie_box_miss = 0
                 self._lie_manual = True
                 self.on_log("[测谎] 你手动恢复了：本局不再自动暂停")
             self.on_log("[热键] 已恢复")
@@ -2408,7 +2188,11 @@ class HudWindow(QMainWindow):
     def _on_tab(self, idx: int) -> None:
         # 预览窗和地图实况都只属于主页（状态页）：切到功能面板就藏起来，把高度全给它
         is_home = (idx == 0)
-        self.view.setVisible(is_home)
+        # 预览默认关（用户 2026-12-14 拍板）：主页也只有按过「预览」才显示；
+        # 关着时用空白占位吃掉高度，不让下面的地图实况被拉长。
+        show = bool(self._view_on) and is_home
+        self.view.setVisible(show)
+        self._view_pad.setVisible(not show)
         peek = getattr(self, "peek", None)
         if peek is not None:
             peek.setVisible(is_home)
@@ -2419,6 +2203,22 @@ class HudWindow(QMainWindow):
         else:
             self.tabs.setMinimumHeight(0)
             self.tabs.setMaximumHeight(0xFFFFFF)
+
+    def _toggle_view(self, on: bool) -> None:
+        """预览窗开关（用户 2026-12-14 拍板：默认关）。"""
+        self._view_on = bool(on)
+        self._apply_view_vis()
+        self.on_log("[预览] %s（%s）" % (
+            "已开启" if self._view_on else "已关闭",
+            "每拍标注整帧 + 缩放一次" if self._view_on else "不再标注/缩放整帧"))
+
+    def _apply_view_vis(self) -> None:
+        """按「开关 + 当前页签」决定预览/空白占位谁显示（预览只在主页）。"""
+        show = bool(self._view_on) and self.tabs.currentIndex() == 0
+        self.view.setVisible(show)
+        self._view_pad.setVisible(not show)
+        if show and self._view_img is not None:
+            self._paint_view()
 
     def _on_platform_changed(self, pids) -> None:
         self._refresh_count()
@@ -3063,21 +2863,6 @@ class HudWindow(QMainWindow):
             self.on_log("[焦点] 抢前台失败：请手动点一下游戏窗口，"
                         "否则所有按键都会打进本界面")
 
-    def _start_readonly(self) -> None:
-        """只读旁路（当前**无界面入口**，保留实现以备以后切回看识别用）。"""
-        if self.worker is not None and self.worker.isRunning():
-            return
-        self.worker = VisionWorker(self.cfg, self.hw, self.mapid, resolver=self.resolver)
-        self.worker.frame_ready.connect(self.on_frame)
-        self.worker.log_line.connect(self.on_log)
-        self.worker.map_ready.connect(self.on_map_ready)
-        self.worker.finished.connect(lambda: (self.btn_start.setEnabled(True),
-                                               self.btn_stop.setEnabled(False)))
-        self.worker.start()
-        self.btn_start.setEnabled(False)
-        self.btn_stop.setEnabled(True)
-        self.title.setText("运行中（只读）")
-
     def _start_identify(self) -> None:
         """建引擎 + 起视觉线程：只认图，不按键（用户 2026-12-03）。
 
@@ -3153,6 +2938,8 @@ class HudWindow(QMainWindow):
             return
         self._eng_stop.clear()
         self._lie_hold = False               # 新一场：清掉上一场的测谎状态
+        self._lie_pending = None
+        self._lie_box_miss = 0
         self._lie_manual = False
         self._lie_next_t = 0.0
         self._eng_thread = threading.Thread(target=self._combat_loop,
@@ -3234,34 +3021,32 @@ class HudWindow(QMainWindow):
         if frame is None or res is None:
             return
         self._poll_lie(frame)
-        img = annotate_frame(frame, res, (v.tracker.tracks if v.tracker else []),
-                             v.mm_result, v.wpos())
         wp = v.wpos()
+        # 预览窗默认关闭（用户 2026-12-14 拍板）：annotate_frame 每拍要整帧 copy 再画
+        # 十几个框，`_paint_view` 还要再缩一次，实测合计 37ms/s 单核。关着就整段省掉。
+        # 读数栏（平台/朝向/怪数/经验）走的是快照字段，不依赖这张标注图。
+        # 顺手删掉 10 个 `on_frame` 从没读过的键（uptime/maphow/ocrstat/score/votes/
+        # color/proc/player/state/motion）—— 其中 state/motion 每拍还要跑
+        # `fsm.describe()` / `motion.describe()` 拼字符串，纯白算。
+        img = None
+        if self.view.isVisible():
+            img = annotate_frame(frame, res, (v.tracker.tracks if v.tracker else []),
+                                 v.mm_result, wp)
         st = {
             "fps": v.fps(),
-            "uptime": 0.0,
             "mapid": v.mapid,
             "mapname": (v.md.name if v.md is not None else ""),
-            "maphow": (self.resolver.how if self.resolver is not None else ""),
-            "ocrstat": dict(getattr(self.resolver, "stats", {}) or {}),
             "platform": (wp.platform_id if wp is not None else None),
             "wpos": ((wp.x, wp.y) if (wp is not None and wp.confident) else None),
             "found": res.player_found,
-            "player": res.player_pos,
             "facing": res.facing_direction,
-            "score": res.template_score,
-            "votes": res.votes,
-            "color": res.color_ratio,
             "mobs": len(v.tracker.tracks) if v.tracker else 0,
-            "proc": res.proc_time_ms,
+            "exp": v.cache.get("exp"),
             "snap": (getattr(wp, "snap", None) if wp is not None else None),
             "snap_dy": (getattr(wp, "snap_dy", None) if wp is not None else None),
             # 黄点高出脚底的世界像素：缩略图画点要补它（见 MapPeek.set_state）
             "bias": (float(getattr(wp, "bias_world", 0.0) or 0.0)
                      if wp is not None else 0.0),
-            "state": (self.eng.fsm.describe() if self.eng.fsm is not None else ""),
-            "motion": (self.eng.motion.describe() if self.eng.motion is not None else ""),
-            "exp": v.cache.get("exp"),
         }
         self.on_frame(img, st)
 
@@ -3301,33 +3086,48 @@ class HudWindow(QMainWindow):
             self.on_log("[测谎] 检测不可用：%s" % e)
             return
         if self._lie_hold:
-            # 桥接侧的 end 优先于确认框模板（2026-12-13）。`reason=minigame_ended`
-            # 一到，这一局就结束了，没必要再等模板命中或 40s 兜底 ——
-            # 实机 10:42:02 接管 → 10:42:42 才「兜底 40s 到点」，中间 40 秒里
-            # 打怪一直是停的，而 Bridge 早就 END 了。
-            # **不在这里补发 ESC**：确认框真出现时 ConfirmWatcher 自己会按
-            # （真值 0.002，稳过 0.03 阈值）；盲按 ESC 在冒险岛是开菜单，属误操作。
-            _br = self._bridge
-            if (_br is not None
-                    and int(getattr(_br, "n_end", 0)) > self._lie_bridge_seq
-                    and self._lie_is_foreground()):
-                self._lie_resume("桥接 END %s"
-                                 % (getattr(_br, "last_end_reason", "") or ""))
-                return
             hit, sc = liewatch.match_confirm(frame)
             self._lie_score = sc
-            if hit:
-                # 抓屏抓的是屏幕像素：压在游戏上面的窗口内容也会进画面，
-                # 而 liebridge 实测过那个「缩略图给出 0.0017 假阳性」的坑。
-                # 不在前台就不恢复 —— 否则键会打到前台那个别的程序上。
-                if self._lie_is_foreground():
-                    self._lie_resume("确认框 %.3f" % sc)
-                elif now - self._lie_fg_warn >= 5.0:
+            _br = self._bridge
+            end_seen = (_br is not None
+                        and int(getattr(_br, "n_end", 0)) > self._lie_bridge_seq)
+            if self._lie_pending is None:
+                # 桥接 END 优先于确认框模板（2026-12-13）：`reason=minigame_ended`
+                # 一到这一局就结束了。但仍**不立刻放键** —— 确认框还挂在画面上时
+                # 松手，角色会撞进机关/走到错误位置（用户 2026-12-14 要求）。
+                # 也**不在这里补发 ESC**：确认框真出现时 ConfirmWatcher 自己会按；
+                # 盲按 ESC 在冒险岛是开菜单，属误操作。
+                if end_seen and self._lie_is_foreground():
+                    self._lie_pending = now
+                    self.on_log("[测谎] 桥接 END %s：等确认框消失再恢复"
+                                % (getattr(_br, "last_end_reason", "") or ""))
+                elif hit:
+                    # 抓屏抓的是屏幕像素：压在游戏上面的窗口内容也会进画面。
+                    # 不在前台就不恢复 —— 否则键会打到前台那个别的程序上。
+                    if self._lie_is_foreground():
+                        self._lie_pending = now
+                        self.on_log("[测谎] 看到确认框（%.3f）：等它消失再恢复" % sc)
+                    elif now - self._lie_fg_warn >= 5.0:
+                        self._lie_fg_warn = now
+                        self.on_log("[测谎] 看到确认框但游戏不在前台，先不恢复打怪")
+                elif now >= self._lie_deadline:
+                    self._lie_resume("兜底 %.0fs 到点" % LIE_HOLD_MAX)
+                return
+
+            # 已决定恢复：等确认框真的从画面消失（连续 LIE_BOX_GONE_N 拍未命中），
+            # 最多再等 LIE_RESUME_GRACE 秒 —— 框点掉后仍认得到（阈值偏松）也不能干等。
+            self._lie_box_miss = 0 if hit else (self._lie_box_miss + 1)
+            if not self._lie_is_foreground():
+                if now - self._lie_fg_warn >= 5.0:
                     self._lie_fg_warn = now
-                    self.on_log("[测谎] 看到确认框但游戏不在前台，先不恢复打怪")
-            elif now >= self._lie_deadline:
-                self._lie_resume("兜底 %.0fs 到点" % LIE_HOLD_MAX)
+                    self.on_log("[测谎] 该恢复了但游戏不在前台，继续等")
+                return
+            if self._lie_box_miss >= LIE_BOX_GONE_N:
+                self._lie_resume("确认框已消失（%.3f）" % sc)
+            elif now - self._lie_pending >= LIE_RESUME_GRACE:
+                self._lie_resume("框未消失，%.1fs 上限到" % LIE_RESUME_GRACE)
             return
+
         if self._lie_manual or getattr(self.eng, "paused", False):
             return                              # 已暂停 / 本局不自动：别抢用户的手
         hit, sc = liewatch.match_lie(frame)
@@ -3335,6 +3135,8 @@ class HudWindow(QMainWindow):
         if not hit:
             return
         self._lie_hold = True
+        self._lie_pending = None
+        self._lie_box_miss = 0
         self._lie_deadline = now + LIE_HOLD_MAX
         self._lie_bridge_seq = int(getattr(self._bridge, "n_end", 0))
         # 走 set_lie_override（不是 set_paused）：driver 上挂 `override_active` 闸门，
@@ -3357,6 +3159,8 @@ class HudWindow(QMainWindow):
 
     def _lie_resume(self, why: str) -> None:
         self._lie_hold = False
+        self._lie_pending = None
+        self._lie_box_miss = 0
         if self.eng is None:
             return
         # 测谎结束时焦点早就在游戏上了（确认框分支还专门判过前台），
@@ -3436,6 +3240,8 @@ class HudWindow(QMainWindow):
     def stop_vision(self) -> None:
         self._alive = False              # 先关门，再收线程：残留信号不会再把标题改回去
         self._lie_hold = False
+        self._lie_pending = None
+        self._lie_box_miss = 0
         self._lie_manual = False
         self._auto_pending = None        # 停掉时撤销待定的自动接管
         self._eng_stop.set()
@@ -3450,13 +3256,6 @@ class HudWindow(QMainWindow):
             except Exception:
                 pass
             self.eng = None
-        if self.worker is not None:
-            self.worker.stop()
-            # wait 返回值 = 是否真的退出了。超时说明视觉线程还挂着 —— 进程不退、
-            # 24910 就继续被这个进程占着，下次「关了再开」会撞（2026-12-11）。
-            if not self.worker.wait(2000):
-                self.on_log("[停] 视觉线程 2s 内没退出：进程可能不会立刻结束，"
-                            "下次启动若报「24910 被占」就是这个原因")
         self.btn_stop.setEnabled(False)
         self._refresh_start_gate()       # 停战后按钮回到「能不能启动」的真状态，不是无条件可点
         self.title.setText("已停止")
@@ -3509,9 +3308,8 @@ class HudWindow(QMainWindow):
         detector 归视觉线程所有，这里只置一个标记（request_reload），
         绝不从 UI 线程直接重建模型 —— 那边正在逐帧读模板数组。
         """
-        mv = getattr(getattr(self, "worker", None), "mv", None)
-        if mv is None and self.eng is not None:
-            mv = getattr(getattr(self.eng, "vision", None), "mv", None)
+        mv = (getattr(getattr(self.eng, "vision", None), "mv", None)
+              if self.eng is not None else None)
         if mv is None:
             self.on_log("[模] 视觉没在跑：下次点「启动」会直接读新模板")
             return
@@ -3525,6 +3323,9 @@ class HudWindow(QMainWindow):
     # ------------------------------------------------------------------ 刷新
     def _paint_view(self) -> None:
         """按 QLabel 当前尺寸等比缩放后贴图：窗口拉大，预览跟着变大（不预缩到固定宽）。"""
+        if not self.view.isVisible():
+            return                       # 预览关着：连缩放都别做（2026-12-14）
+
         img = getattr(self, "_view_img", None)
         if img is None:
             return
@@ -3621,10 +3422,12 @@ class HudWindow(QMainWindow):
     def on_frame(self, img, st: dict) -> None:
         if not self._alive:
             return                       # 已停止：别再刷画面/标题（否则标题会被改回"运行中"）
-        # 不再在视觉线程里预缩放到固定宽度：保留原始像素，贴图时按控件尺寸等比缩放，
+        # 预览关着时 `_poll_combat` 既不出图也不标注（img=None），这里只更新读数。
+        # 不再在视觉线程里预缩到固定宽度：保留原始像素，贴图时按控件尺寸等比缩放，
         # 这样"预览图能大一些"才有意义（预缩过再放大只会糊）。
-        self._view_img = img
-        self._paint_view()
+        if img is not None and self.view.isVisible():
+            self._view_img = img
+            self._paint_view()
 
         mid = st.get("mapid")
         name = st.get("mapname") or ""

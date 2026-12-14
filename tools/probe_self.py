@@ -417,6 +417,28 @@ def selftest() -> int:
     ck(rj.player_found and "local" not in (rj.cand_parts or ""),
        "局部优先：大跨位移回落全帧粗搜（不靠旧位置硬凑）", rj.cand_parts)
 
+    # 3.77) 灰度按需转换（2026-12-14）：局部快路径不许付整帧 cvtColor。
+    #       `detect` 原来每帧无条件整帧转 float32 灰度（1366×768 实测 36~75ms/s 单核），
+    #       而最常见的一帧只碰名牌周围一小片。这里验两条：分块转与整帧转**逐位一致**，
+    #       且局部命中时整帧真的没被转过（`_full` 仍未分配）。
+    from core.mainview import _GrayLazy
+    lazy = _GrayLazy(shift)
+    py0, px0 = max(0, 332 - 4), max(0, 437 - 4)
+    py1, px1 = py0 + th + 8, px0 + tw + 8
+    blk = lazy[py0:py1, px0:px1]
+    ref = cv2.cvtColor(np.ascontiguousarray(shift[py0:py1, px0:px1]),
+                       cv2.COLOR_BGR2GRAY).astype(np.float32)
+    ck(blk.shape == ref.shape and np.array_equal(blk, ref),
+       "灰度按需：分块转灰度与整帧转逐位一致", (blk.shape, ref.shape))
+    det._last_ok = (437, 332)                    # 局部快路径的起点
+    hit_lazy = det._find_nametag(shift, lazy)
+    ck(hit_lazy is not None and lazy._full is None,
+       "灰度按需：局部命中不付整帧 cvtColor（_full 仍未分配）",
+       (hit_lazy is not None, lazy._full is None))
+    ck(np.array_equal(lazy.full(),
+                      cv2.cvtColor(shift, cv2.COLOR_BGR2GRAY).astype(np.float32)),
+       "灰度按需：懒分配的整帧灰度与直转逐位一致")
+
     # 3.76) 攻击盒与信念**对齐**（2026-12-12 档 2 彻底版）
     #       视觉说朝左、刚真发了右键 → 显示与盒子都必须报信念（left），盒子左伸。
     #       这条是接线回归：`_assemble` 里两个朝向来源一旦接错，长按会镜像打空。

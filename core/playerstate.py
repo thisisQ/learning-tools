@@ -3,9 +3,9 @@
 
 为什么需要这一层：
 主角色由 YOLO 第 8 类产出，而 YOLO 只活在 `VisionEngine._loop` 的
-`DetectWorker` 里。`ui/hud.py` 的 `VisionWorker` 是**另一条独立抓屏循环**
-（engine.py:470 注释），它拿不到那份 `DetectResult`。不加共享快照的话，
-把 `mainview.backend` 切成 yolo 后 HUD 预览会永久显示「人物未找到」。
+`DetectWorker` 里。HUD 主线程只读引擎快照、不再自己起抓屏循环（2026-12-14 把
+`ui/hud.py` 里那条独立的 `VisionWorker` 删了），拿不到 `DetectResult` 本体。
+不加共享快照的话，把 `mainview.backend` 切成 yolo 后 HUD 预览会永久显示「人物未找到」。
 
 为什么不做成「谁都能算一份」：
 两份 YOLO 会话意味着双倍内存 + 两个线程抢同一块 GPU/CPU。

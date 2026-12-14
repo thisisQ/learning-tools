@@ -649,8 +649,8 @@ class VisionEngine:
         # 锁 30fps 后 5 帧只有 0.167s，短暂遮挡就会把日志刷密。
         _lost_n = lost_frames(self.cfg)
         # 人物丢失统计（纯观测，不改 mainview 判据）。
-        # 注意：这里才是真正在跑的视觉循环 —— ui/hud.py 的 VisionWorker 是
-        # 没有界面入口的旁路（_start_readonly），点「启动」走的是本类的 _loop。
+        # 这里就是唯一在跑的视觉循环：ui/hud.py 那条只读旁路（VisionWorker）2026-12-14
+        # 已按用户要求删干净，点「启动」走的只有本类的 _loop。
         miss_path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "logs", "human_miss.log")
