@@ -203,6 +203,55 @@ def _selftest_accept() -> list:
     return out
 
 
+def _selftest_window() -> list:
+    """滑窗分母自测（2026-12-14 用户复核）：暂停 / 测谎挂起不许稀释 5 分钟、1 小时速率。
+
+    造一段「60s 刷怪 → 120s 暂停 → 60s 刷怪」：墙钟跨度 240s，有效只有 120s。
+    暂停段 engine 仍按 3s 一次 submit，只是 `active=False` —— 这正是实机形态
+    （`_accept` 在 `if not active: return` 之前已更新过 `_cur/_last_t`，
+    所以走的是暂停分支，不是 `gap_s` 断档分支）。
+    旧口径分母取墙钟 `t1 - t0` = 240s → 4.00% 被算成 60%/h（真值 120%/h）。
+    """
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from core.exptracker import ExpTracker
+
+    e = ExpTracker({"exp": {"period": 3.0}}, log=None)
+    t = [1000.0]
+    out = []
+
+    def feed(v, dt=3.0, active=True):
+        t[0] += dt
+        e._accept(v, str(v), active, t[0])
+        return e.snapshot()
+
+    def ck(name, cond, detail=""):
+        out.append((name, bool(cond), detail))
+
+    feed(10.0)                        # 基线
+    for _ in range(20):               # 60s 真刷怪：每拍 +0.10%
+        feed(round(e.value + 0.1, 4))
+    s = e.snapshot()
+    ck("刷 60s 累计 2.00%", abs(s["gain"] - 2.0) < 1e-6 and abs(s["active_s"] - 60.0) < 1e-6,
+       "gain=%.2f active=%.0fs" % (s["gain"], s["active_s"]))
+
+    for _ in range(40):               # 120s 暂停：读数不动，照常 submit(active=False)
+        feed(e.value, active=False)
+    s = e.snapshot()
+    ck("暂停 120s 不计时长、不算断档", abs(s["active_s"] - 60.0) < 1e-6 and s["gap"] == 0,
+       "active=%.0fs gap=%d" % (s["active_s"], s["gap"]))
+
+    for _ in range(20):               # 再刷 60s
+        feed(round(e.value + 0.1, 4))
+    s = e.snapshot()
+    ck("近 5 分速率按有效时长算", 118.0 <= s["win_rate"] <= 122.0,
+       "win_rate=%.1f%%/h（旧口径会算成 60.0）" % s["win_rate"])
+    ck("每小时速率同口径", 118.0 <= s["hour_rate"] <= 122.0,
+       "hour_rate=%.1f%%/h" % s["hour_rate"])
+    e.close()
+    return out
+
+
 def cmd_selftest(args) -> int:
     cases = [
         ("32379[23.35%]", 23.35), ("32379[23.35/]", 23.35), ("[23.35%]", 23.35),
@@ -226,8 +275,18 @@ def cmd_selftest(args) -> int:
             abad += 1
         print("  %-14s %-5s %s" % (name, "ok" if ok else "FAIL", detail))
     print("-- 记账 %d/%d" % (len(acc) - abad, len(acc)))
-    print("selftest %d/%d" % (len(cases) + len(acc) - bad - abad, len(cases) + len(acc)))
-    return 0 if (bad + abad) == 0 else 1
+
+    win = _selftest_window()
+    wbad = 0
+    for name, ok, detail in win:
+        if not ok:
+            wbad += 1
+        print("  %-22s %-5s %s" % (name, "ok" if ok else "FAIL", detail))
+    print("-- 滑窗 %d/%d" % (len(win) - wbad, len(win)))
+
+    tot = len(cases) + len(acc) + len(win)
+    print("selftest %d/%d" % (tot - bad - abad - wbad, tot))
+    return 0 if (bad + abad + wbad) == 0 else 1
 
 
 def main() -> int:

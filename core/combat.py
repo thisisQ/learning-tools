@@ -1767,9 +1767,15 @@ class CombatFSM:
             而 `release_dir()` 的教训（2026-12-10）就是「软件以为松了就跳过」导致
             键永久按着。所以这里照抄那条规矩：不看状态，直接发。
         """
-        if self._atk_down and self._atk_t0 > 0.0:
+        # 原因计数只在**真有键按着**时才 +1（2026-12-14 用户复核）。
+        # 原来无条件累加，而同一段路径经常松两次：`_pos_blocked` 记一次
+        # `plat_edge`、紧接着 `enter(PATROLLING)` 记一次 `离开攻击态`；
+        # 「出盒」分支同样（先 `_release_attack("出盒")`，`enter` 再松一次）。
+        # 60s 汇总里的 `松手` 因此长期虚高，两类原因各多记一份，看不出真实占比。
+        was_down = self._atk_down
+        if was_down and self._atk_t0 > 0.0:
             self._atk_held_sum += max(0.0, time.perf_counter() - self._atk_t0)
-        if reason:
+        if reason and was_down:
             # 原因计数（2026-12-12 用户要求）：跑一轮就能看出角色是因为怪死光了
             # 松手，还是被撞到边界才优先走位。
             self._rel_cnt[reason] = self._rel_cnt.get(reason, 0) + 1
@@ -2956,7 +2962,19 @@ class CombatFSM:
 
     def _t_attack(self, ws: WorldState) -> None:
         now = time.perf_counter()
-        # 0) **后摇里不做任何决策**（2026-12-11 用户拍板 2，删「刚出刀就退态」）。
+        # 0) **位置安全门提到冷却门之前**（2026-12-14 用户复核）：hold 下收招后摇有
+        #      ~0.77s，原来冷却判断在最前面，人被撞进红区的这一拍先被 `return` 吃掉，
+        #      **必须等收招结束才回撤** —— 而击退 60~80px 早够把人推出平台了。
+        #     现在判到就松手（`_pos_blocked` 是唯一放键出口）+ 当拍回撤 + 退态。
+        #     共用 `_edge_guard`：它把 `node` 只算一次，`_pos_blocked` 与
+        #     `_retreat_from_edge` 拿的是同一张台（那边注释要的硬要求，原来各算一遍）；
+        #     并且它带 `_TRANSIT_PHASES` 放行 —— 原来这块没判换层，跳台/爬绳中途被撞
+        #     会调 `walk_to_x` 把换层动作打断。
+        #     实测不会误判卡死：回撤单次上限 1.5s，而 `_watch_stuck` 的 `stuck_sec` 是 3.5s。
+        if self._edge_guard(ws):
+            self.enter(BotState.PATROLLING)
+            return
+        # 0.5) **后摇里不做任何决策**（2026-12-11 用户拍板 2，删「刚出刀就退态」）。
         #
         # 原来每一拍（40Hz）都重新判 `can_reach()`：这一刀刚发出去，下一批检测
         # 一到、锚点稍漂，就立刻 `enter(APPROACHING/PATROLLING)` 走开或去追，
@@ -2966,19 +2984,7 @@ class CombatFSM:
         # 冷却期只等，不改状态、不发键、不写日志；后摇一过再判。
         if now < self.attack_cd_until:
             return
-        # 0.2) **位置安全门**（2026-12-12 用户要求，hold 专用）：人被顶出安全区
-        #      （定点偏离超阈值 / 平台临边）就先松手退回走位状态。优先级高于
-        #      「盒里有怪」—— 一直按住键原地挥刀 = 木桩，而且可能被顶下平台。
-        #      滞回在 `_pos_blocked` 里：撤回到内圈之前 `_t_approach` 也不许重进攻击态。
-        if self.attack_mode == "hold" and self._pos_blocked(ws):
-            # **当拍就退**（2026-12-14）：原来只 `enter(PATROLLING)` 等下一拍由
-            # `_t_patrol` 回撤，而 40Hz 主循环加视觉 0.3s 冻结，那一拍足够让人
-            # 被击退 60~80px 直接出界 —— 掉下去就没平台可判了，日志里连
-            # `plat_edge` 都不会留。这里抢一帧，判到就立刻走。
-            self._retreat_from_edge(ws)
-            self.enter(BotState.PATROLLING)
-            return
-        # 0.5) **玩家没定位就不做决策**（2026-12-11）：没有玩家坐标就没有攻击盒，
+        # 0.6) **玩家没定位就不做决策**（2026-12-11）：没有玩家坐标就没有攻击盒，
         #      `in_box_now()` 会直接否掉，但这里要**主动**说话 —— 否则日志上只看到
         #      「站着不动」，分不清是「怪都没了」还是「人物识别丢了」。
         #      状态保持不变（不是退巡逻）：定位一回来这一刀就接上。

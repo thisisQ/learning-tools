@@ -853,8 +853,15 @@ class VisionEngine:
                         # out_ts=t：这批检测是 dr.ts 时刻的，到手时已经过了 300ms，
                         # 返回的轨迹必须投影到「此刻」才配得上 HUD 正在画的最新帧
                         # （否则框永远拖在怪后面，用户 2026-12-10 实测）。
-                        self.tracker.step(dets, ts=dr.ts,
-                                          full_scan=(ids is None), out_ts=t)
+                        #
+                        # **不传 `full_scan`**（2026-12-14 用户复核）：原来传的是
+                        # `(ids is None)`，而这行的 `ids` 在认出图之后恒为非空集合
+                        # （`map_mobs = set(m.mob_ids())`，全库 332 张图 life 无一为空），
+                        # 于是恒为 False —— 轨迹的漏检计数永远不涨，`max_misses` 回收
+                        # 和 `is_fresh_attack_observation()` 的漏检兜底全成死代码。
+                        # 现在的后端是「整帧一次 YOLO 推理 + 输出端按 `ids` 过滤」，
+                        # 扫描范围与 `ids` 无关，任何一批无错结果都是全量扫描 → 走默认 True。
+                        self.tracker.step(dets, ts=dr.ts, out_ts=t)
                         if not self._mob_logged and dets:
                             self._mob_logged = True
                             n_have = len((ids or ()) & {tp.mob_id for tp in self.matcher.templates})

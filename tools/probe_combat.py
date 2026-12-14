@@ -1892,6 +1892,30 @@ def _test_states(ck: Check) -> None:
     ck(bool(_ak), "_t_attack 判到临边当拍就回撤（原来等下一拍，抢不回那 1 帧）", _ak)
     ck(fsmAK.state is BotState.PATROLLING, "当拍回撤后仍退回 PATROLLING", fsmAK.state)
 
+    # 安全门必须**先于冷却门**（2026-12-14 用户复核）：hold 收招后摇 ~0.77s，
+    # 原来冷却判断在最前面，被撞进红区的这一拍先被 return 吃掉，要等收招完才回撤，
+    # 而击退 60~80px 早够把人推出平台。
+    fsmAC, _ac = _mk_g(6.0, 21)
+    fsmAC.patrol.phase = PatrolPhase.OBSERVE
+    fsmAC.attack_cd_until = time.perf_counter() + 0.77
+    fsmAC._t_attack(_ws_nm)
+    ck(bool(_ac) and fsmAC.state is BotState.PATROLLING,
+       "收招冷却期（0.77s）内被撞进红区也当拍回撤（原来被冷却门吃掉）",
+       (round(fsmAC.attack_cd_until - time.perf_counter(), 2), _ac))
+
+    # 松手原因不许双计（2026-12-14 用户复核）：`_pos_blocked` 记 plat_edge，
+    # 紧接着 `enter(PATROLLING)` 又松一次 —— 原来 `_rel_cnt` 无条件 +1，
+    # 60s 汇总里 `plat_edge` 与 `离开攻击态` 各多一份，看不出真实占比。
+    fsmRC, _rc = _mk_g(6.0, 21)
+    fsmRC.patrol.phase = PatrolPhase.OBSERVE
+    fsmRC.state = BotState.ATTACKING
+    fsmRC._atk_down = True
+    fsmRC._atk_t0 = time.perf_counter()
+    fsmRC._rel_cnt = {}
+    fsmRC._t_attack(_ws_nm)
+    ck(fsmRC._rel_cnt.get("plat_edge") == 1 and "离开攻击态" not in fsmRC._rel_cnt,
+       "松手原因不双计：plat_edge 记 1 次、离开攻击态记 0 次", fsmRC._rel_cnt)
+
     # 换层阶段必须放行：`walk_to_x` 会把跳台/爬绳打断
     fsmTG, _tg = _mk_g(6.0, 21)
     fsmTG.patrol.phase = PatrolPhase.EXECUTE

@@ -176,7 +176,7 @@ class ExpTracker:
         self._gain = 0.0              # 累计 +%（跨升级连续累加）
         self._active_s = 0.0          # 有效刷怪时长
         self._levelups = 0
-        self._win: deque = deque()    # (t, gain) —— 滑窗用累计值做差（留 1 小时）
+        self._win: deque = deque()    # (t, gain, active_s) —— 滑窗用累计值做差（留 1 小时）
         self._raw = ""
         self._n_ocr = 0
         self._n_miss = 0
@@ -215,7 +215,7 @@ class ExpTracker:
             self._pending, self._pending_kind = None, ""
             self._win.clear()
             if self._cur is not None:
-                self._win.append((time.perf_counter(), 0.0))
+                self._win.append((time.perf_counter(), 0.0, 0.0))
 
     def close(self) -> None:
         self._stop.set()
@@ -251,16 +251,24 @@ class ExpTracker:
 
     # ------------------------------------------------------------------ 内部
     def _win_rate_locked(self, span: float = WIN_SEC) -> float:
-        """尾部 `span` 秒内累计值的增长速率（%/h）。窗口内数据不够就用实际跨度。"""
+        """尾部 `span` 秒内累计值的增长速率（%/h）。窗口内数据不够就用实际跨度。
+
+        **分母必须是有效刷怪时长，不是墙钟**（2026-12-14 用户复核）：暂停（F10）
+        与测谎挂起期间 `_accept` 直接 return，`_win` 不追加任何点，但墙钟照走。
+        原来分母用 `t1 - t0`，挂起 2 分钟就把近 5 分效率稀释成真值的 60%
+        （300s 分母里只有 180s 在刷怪），恢复后那一行直接"暴跌"，看着像掉效率。
+        现在 `_win` 每点带一份当时的 `_active_s`：**墙钟只负责截窗口，
+        分母用两端的 `_active_s` 差** —— 分子（gain）本来就不含暂停段，两边同口径。
+        """
         if len(self._win) < 2:
             return 0.0
-        t0, g0 = self._win[0]
-        t1, g1 = self._win[-1]
-        for t, g in self._win:          # 取跨度刚好 >= span 的最早一点
+        t0, g0, a0 = self._win[0]
+        t1, g1, a1 = self._win[-1]
+        for t, g, a in self._win:       # 取跨度刚好 >= span 的最早一点
             if t1 - t >= span:
-                t0, g0 = t, g
+                t0, g0, a0 = t, g, a
                 break
-        dt = t1 - t0
+        dt = a1 - a0
         if dt < 5.0:
             return 0.0
         return (g1 - g0) / dt * 3600.0
@@ -312,7 +320,7 @@ class ExpTracker:
             if self._cur is None:            # 首拍：只建基线，不记账
                 self._cur = val
                 self._last_t = now
-                self._win.append((now, self._gain))
+                self._win.append((now, self._gain, self._active_s))
                 return
 
             prev = self._cur
@@ -329,7 +337,7 @@ class ExpTracker:
                 self._n_gap += 1
                 self._cur, self._last_t = val, now
                 self._pending, self._pending_kind = None, ""
-                self._win.append((now, self._gain))
+                self._win.append((now, self._gain, self._active_s))
                 if now - self._gap_log_t >= 30.0:
                     self._gap_log_t = now
                     self.log("[经验] 断档 %.0fs，读数重建基线 %.2f%%（该段不计入效率，"
@@ -380,6 +388,6 @@ class ExpTracker:
             if delta > 0:
                 self._gain += delta
             self._active_s += dt
-            self._win.append((now, self._gain))
+            self._win.append((now, self._gain, self._active_s))
             while len(self._win) > 2 and now - self._win[0][0] > HOUR_SEC:
                 self._win.popleft()
