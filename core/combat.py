@@ -1514,6 +1514,9 @@ class CombatFSM:
         self.drift_resume = float(cb.get("hold_drift_resume", 60.0))
         self.edge_break = float(cb.get("hold_edge_break", 150.0))
         self.edge_resume = float(cb.get("hold_edge_resume", 200.0))
+        # 红区基准 = 当前技能射程 × 这个系数（2026-12-14 用户拍板 1.1）。
+        # 改成跟着射程走之后，`edge_break` 退化成「取不到射程时的兜底值」。
+        self.edge_reach_k = float(cb.get("hold_edge_reach_k", 1.1))
         if self.drift_resume >= self.drift_break:
             self.drift_resume = self.drift_break * 0.5
             self.log("[位置] hold_drift_resume(%.0f) ≥ break(%.0f)，无滞回，按 ½ 处理"
@@ -2874,36 +2877,38 @@ class CombatFSM:
         return self._pos_guard
 
     def _edge_limits(self, node) -> Tuple[float, float]:
-        """平台临边阈值：`hold_edge_*` 是**上限**，实际值按平台宽等比收缩。
+        """平台临边阈值：**跟着当前技能射程走**，再按平台宽收缩。
 
-        为什么不能直接用绝对值（2026-12-12，用户把 150 定下来之后实测平台宽度）：
-        本图 24 个平台里 20 个窄于 300px，中心离边 ≤ 145px —— 按 150 判「临边」
-        等于那些台**永远不安全、永远不攻击**，比掉下去更糟。
-        0.30 / 0.45 两个系数保证「平台中心一定算安全」，而 1187px 以上那种真会
-        掉下去的大台才会跑满 150/200 的宽度上限（实测算例：54→16/24，136→41/61）。
-        注意宽度只是**第一道**上限，hold 模式下还会被射程再压一次，所以 1187 宽台
-        实际是 83/200，不是 150/200 —— 见下面的第二道。
+        红区基准 = `reach_x × edge_reach_k`（默认 1.1）。2026-12-14 用户拍板：
+        「边缘安全距离不要写死，改成攻击范围 +10%」。
 
-        **红区还要再被当前技能射程压一道**（2026-12-14，抽搐根因）：
-        宽台 `brk=150`、近战 `reach_x=95` —— 站不进 150 就打不到台边那只怪，于是
-        「追到 60 → 撞红区 → 退回 232 → 够不着又追」来回抽搐。贴射程的落点才是
-        唯一同时满足「站得住」和「打得到」的位置，所以 hold 模式下红区最多压到
-        `reach - retreat_tol`（留出 `walk_to_x` 的停止容差，免得落在线上算越界）。
-        下限取原值一半：百裂拳这种 74 射程的技能不能把人贴到悬崖上。
+        为什么必须解耦：红区和射程是同一个物理量的两面 —— 人要站在「刚好够得着
+        台边怪、又不会被击退推出去」的位置。射程 95 时这个位置是 83，射程 130 时
+        是 143，写死任何一个值都会在下一次改射程后失效。历史上的
+        `min(brk, reach - retreat_tol)` 就是为补这个错位打的第二道补丁（把 150 压成
+        83 治抽搐），本次一并删掉 —— 只留一条源头公式，不再互相追着改。
 
-        只压 `brk`、不压 `rsm`：`rsm` 只在**真触发**回撤时决定退多深，退深一点只是
-        多走两步；而 `_approach_margin` 停在 `brk + retreat_tol`，不会再把落点送进
-        红区，抽搐不会重现。
+        为什么是 1.1 而不是 1.0：正好等于射程时，被击退 60~80px 或 `walk_to_x`
+        超调都会直接出界，1.1 留约 13px 余量。代价是贴台边 13px 内的怪够不着，
+        由 `pick_target` 按射程过滤后直接不选（不会抽搐，只是不打）。
+
+        为什么还要 `min(..., 0.30 × w)`：156px 窄台 0.30w = 47 < 143，不收缩的话
+        整台永远是红区、永远不攻击（本图 24 个平台里 20 个窄于 300px）。
+        0.30 / 0.45 保证「平台中心一定算安全」。
+
+        `rsm` 一起跟随（`max(edge_resume, brk × 1.35)`）：只抬 brk 不抬 rsm 时，
+        远程技能（reach 260 → brk 286）会出现 rsm 200 < brk，滞回被下面的兜底
+        压成 2px，回撤一触发就反复重置、原地鬼畜。
         """
         w = max(1.0, float(node.x_max) - float(node.x_min))
-        brk = min(self.edge_break, 0.30 * w)
-        rsm = min(self.edge_resume, 0.45 * w)
         try:
             reach = float(self.attack_reach_x())
         except Exception:
             reach = 0.0
-        if reach > 0.0 and self.attack_mode == "hold":
-            brk = max(min(brk, reach - self.retreat_tol), 0.5 * brk)
+        # 取不到射程（技能库缺失）才退回写死的 edge_break，正常路径不走这里
+        base = reach * self.edge_reach_k if reach > 0.0 else self.edge_break
+        brk = min(base, 0.30 * w)
+        rsm = min(max(self.edge_resume, brk * 1.35), 0.45 * w)
         if rsm <= brk + 2.0:          # 极窄台（<20px）兜底，别让 break ≥ resume
             rsm = brk + 2.0
         return max(4.0, brk), rsm

@@ -1685,15 +1685,15 @@ def _test_states(ck: Check) -> None:
     fsmP._atk_t0 = time.perf_counter()
     dP.clear()
     _bP4, _rP4 = fsmP._edge_limits(SimpleNamespace(x_min=0.0, x_max=400.0))
-    # 2026-12-14：break 还要被**当前技能射程**压一道。宽台上近战 reach=95 而
-    # break=150，站不进 150 就打不到台边那只怪 → 追怪↔回撤来回抽搐。所以
-    # break = max(min(宽度上限, reach - 容差), 原值一半)。400 台上 0.30×宽=120
-    # 先被 reach-12 压到 83。期望值跟着技能表算，换技能不会变成假失败。
+    # 2026-12-14 改口径：红区不再写死 150、也不再被 `reach - 容差` 压一道，
+    # 而是 = 射程 × edge_reach_k(1.1)，再按平台宽 0.30 收窄。400 台上
+    # 射程 130×1.1=143 与 0.30×400=120 取小 → 120（宽度是更紧的那一项）。
+    # 期望值跟着技能表算，换技能不会变成假失败。
     _reach4 = fsmP.attack_reach_x()
-    _exp_b4 = max(min(120.0, _reach4 - fsmP.retreat_tol), 60.0)
+    _exp_b4 = min(_reach4 * fsmP.edge_reach_k, 0.30 * 400.0)
     ck(abs(_bP4 - _exp_b4) < 0.01 and abs(_rP4 - 180.0) < 0.01,
-       "400 宽台生效 %.0f/180（宽度先收，break 再被射程 reach=%.0f 压到 reach-12）"
-       % (_exp_b4, _reach4), (_bP4, _rP4))
+       "400 宽台生效 %.0f/180（红区=射程%.0f×%.1f，被 0.30×宽 收窄）"
+       % (_exp_b4, _reach4, fsmP.edge_reach_k), (_bP4, _rP4))
     ck(fsmP._pos_blocked(_wg(10.0, pid=5)) is True,
        "距平台左边 10px < break %.0f → 松手（防被顶下平台）" % _bP4, fsmP._pos_guard)
     ck(fsmP._rel_cnt.get("plat_edge") == 1, "放键原因 plat_edge 进统计",
@@ -1716,10 +1716,10 @@ def _test_states(ck: Check) -> None:
     _wpid = 7
     fsmW.topo = SimpleNamespace(_by_id={_wpid: _wide})
     _bw, _rw = fsmW._edge_limits(_wide)
-    _exp_bw = max(min(150.0, 0.30 * 1187.0, fsmW.attack_reach_x() - fsmW.retreat_tol),
-                  0.5 * min(150.0, 0.30 * 1187.0))
+    _exp_bw = min(fsmW.attack_reach_x() * fsmW.edge_reach_k, 0.30 * 1187.0)
     ck(abs(_bw - _exp_bw) < 0.01,
-       "1187 宽台 break 被射程压到 %.0f（原 150，resume 仍 %.0f）" % (_bw, _rw),
+       "1187 宽台 break = 射程%.0f×%.1f = %.0f（不再被写死的 150 截断，resume %.0f）"
+       % (fsmW.attack_reach_x(), fsmW.edge_reach_k, _bw, _rw),
        (_bw, _rw))
     ck(fsmW._pos_blocked(_wg(-500.0 + 10.0, pid=_wpid)) is True,
        "全图模式（full）也进临边保护（原来直接 return False）", fsmW._pos_guard)
