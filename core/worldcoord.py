@@ -813,7 +813,18 @@ class WorldCoord:
                              % (ox, oy, sc, gw, gh, ty, eff_h, cx, cy,
                                 wy, ny * md.world_h - md.center_y))
             self._note_jitter(wx, wy, res)
-            return (wx, wy, "scroll", sc >= self.verify_min, (float(ox), float(oy)), sc)
+            # confident 用 locate_min，不能再用 verify_min。这两个门槛回答的问题不同：
+            # verify_min(0.45) 是「整图缩进视口」时代判「这张 canvas 是不是当前地图」；
+            # 卷轴分支的 sc 是 _locate_viewport 的**视口定位分**，它已经在 391/400 行
+            # 按 locate_min(0.30) 决定过「这个位置能不能用」。两处口径必须一致。
+            # 实测（20261214_1239 / 1249）：分 0.43/0.44 的帧 off=(0,57)/(1,57) 解出的
+            # wy 全是 377~378，平台面 375，误差 2~3px —— 完全可用却被打成不可信。
+            # 后果不是「坐标偏一点」而是整条链断：1239 局 12:37:29~12:38:01 连续 30 帧
+            # 卡在 0.445~0.449（显示 0.45 但实值 < 0.45）→ confident 恒 False →
+            # engine 把 world_pos 置 None → _t_approach「缺世界坐标，先不走」→ 状态机
+            # 在 巡逻中↔靠近怪物 之间每秒互切 92~97 次，patrol.tick 一次都跑不到，
+            # 人钉在原地 40 秒（dot 恒 (32.5,52.5)），临边回撤也就永远不触发。
+            return (wx, wy, "scroll", sc >= self.locate_min, (float(ox), float(oy)), sc)
 
         # 非卷轴图（整图缩进视口）仍走原来的 direct 逻辑
         sc = self._canvas_verified(res, frame)

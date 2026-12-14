@@ -3723,7 +3723,11 @@ class CombatFSM:
         # 能打到（含只需转身）就不用走过去
         if t is None or ws.can_reach():
             return False
-        if ws.player_xy is None:
+        # 世界坐标缺失时不要进 APPROACHING：_t_approach 会在 3210 行立刻
+        # 「缺世界坐标，先不走」退回 PATROLLING，下一拍 _should_approach 又判 True ——
+        # 实测每秒互切 92~97 次，patrol.tick 一次都跑不到，连巡逻走位都被饿死。
+        # 挡在门口后状态停在 PATROLLING，日志噪音也跟着消掉。
+        if ws.player_xy is None or ws.world_pos is None:
             return False
         center = getattr(t, "center", None)
         if center is None:

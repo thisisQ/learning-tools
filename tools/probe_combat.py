@@ -687,7 +687,8 @@ def _test_states(ck: Check) -> None:
     d.clear()
     box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0), facing=1,
                            target=_tgt(is_in_attack_range=False, distance=260,
-                                       center=(320, 400)), player_found=True)
+                                       center=(320, 400)), player_found=True,
+                           world_pos=(100.0, 400.0))
     fsm.state = BotState.PATROLLING
     fsm.tick()
     ck(fsm.state in (BotState.APPROACHING, BotState.ATTACKING),
@@ -698,9 +699,23 @@ def _test_states(ck: Check) -> None:
     fsm2.state = BotState.PATROLLING
     box2["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
                             target=_tgt(is_in_attack_range=False, distance=200,
-                                        center=(300, 250)), player_found=True)
+                                        center=(300, 250)), player_found=True,
+                            world_pos=(100.0, 400.0))
     fsm2.tick()
     ck(fsm2.state is BotState.PATROLLING, "跨层怪（Y 差 150）不逼近", fsm2.state)
+
+    # 6b) 世界坐标缺失 → 不进 APPROACHING。原来会进，然后 _t_approach 立刻
+    # 「缺世界坐标，先不走」退回，下一拍又进 —— 实机每秒互切 92~97 次，
+    # patrol.tick 一次都跑不到，人钉在原地不动。
+    fsm4, box4, _d4, _p4 = _mk_fsm()
+    fsm4.state = BotState.PATROLLING
+    box4["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
+                            target=_tgt(is_in_attack_range=False, distance=260,
+                                        center=(320, 400)), player_found=True,
+                            world_pos=None)
+    fsm4.tick()
+    ck(fsm4.state is BotState.PATROLLING,
+       "世界坐标缺失 → 不进退近（否则每秒互切上百次饿死巡逻）", fsm4.state)
 
     # 7) 仅攻击待命模式不巡逻
     fsm3, box3, _d3, _p3 = _mk_fsm()
