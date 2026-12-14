@@ -555,15 +555,36 @@ def selftest() -> int:
     tb = SK.table(cfg2)
     ck(len(tb) == 19, "技能库 19 条（17 技能 + 近战/远程）", len(tb))
     m = tb.get("melee") or {}
-    ck([m.get("reach_x"), m.get("reach_y_up"), m.get("reach_y_down"),
-        m.get("behind_x")] == [95, 60, 20, 0],
-       "近战通用 95/60/20/后0（刀光实测 92~98）", m)
+    # 2026-12-15：原来这里把通用项**钉死**成 [95,60,20,0]（12-03 刀光实测 92~98）。
+    # 12-14 用户按新实测改成 130（143 外沿 / 115 白芯）后断言没跟上 → 一直假红。
+    # 假红比没断言更糟：它会淹掉真红的信号 —— `build_skills.py` 的 ranged 还写死
+    # 260、产物却是 240，谁重跑一次生成器就把用户 12-11 拍板的 240 悄悄覆盖回去，
+    # 而当时那条红的在场只会让人以为「又是那个老账」。
+    # 所以改成跟生成器 `GENERIC` **对账**：守的是「产物没被手改、生成器没掉队」。
+    # 真正的设计约束（前向 behind_x=0、reach_y_up<=60）下面已有全表断言覆盖，
+    # 标定参数（reach_x）不该被单测钉死。
+    try:
+        from tools.build_skills import GENERIC as _GEN
+    except ImportError:                          # 直接 `python tools/probe_self.py` 时
+        try:
+            from build_skills import GENERIC as _GEN
+        except ImportError:
+            _GEN = None
+    if _GEN is None:
+        ck(False, "通用项与生成器对账：无法导入 build_skills.GENERIC", "导入失败")
+    else:
+        for _k in ("melee", "ranged"):
+            _got = tb.get(_k) or {}
+            _want = _GEN.get(_k) or {}
+            _diff = {_f: (_got.get(_f), _want.get(_f))
+                     for _f in ("reach_x", "reach_y_up", "reach_y_down")
+                     if _got.get(_f) != _want.get(_f)}
+            ck(not _diff,
+               "通用项 %s 与生成器一致（%s/%s/%s）—— 产物被手改或生成器掉队"
+               % (_k, _want.get("reach_x"), _want.get("reach_y_up"),
+                  _want.get("reach_y_down")),
+               _diff or "一致")
     r = tb.get("ranged") or {}
-    # 2026-12-11：260 → 240（269/280 是 12-03 旧客户端 750x500 抓帧实测的，
-    # 换 Unity 1366x768 后没重测；一局 49 刀里 >95px 占 41%，用户拍板收到 240）
-    ck([r.get("reach_x"), r.get("reach_y_up"), r.get("reach_y_down"),
-        r.get("behind_x")] == [240, 60, 40, 0],
-       "远程通用 240/60/40/后0（旧 260 是换客户端前的数，用户 12-11 拍板 240）", r)
     _bf = [(k, v.get("name")) for k, v in tb.items()
            if v.get("mode") == "front" and (v.get("behind_x") or 0) != 0]
     ck(not _bf, "前向类身后一律 0（回身交给 rear_attack_box）", _bf)
