@@ -39,8 +39,17 @@ from typing import Optional, Tuple
 # `assets/btn_confirm_normal.png` 这种相对写法也能找到，不依赖启动时的 cwd。
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# 提示图：用户给的 `lie_1366.png`（桌面上「冒险岛资源」里的原图，不进仓库）
-LIE_TPL = r"C:\Users\43432\Desktop\冒险岛资源\ms\images\lie_1366.png"
+# 提示图：用户给的 `lie_1366.png`（桌面原图，不进仓库）。
+# 2026-12-15：桌面「冒险岛资源\ms」不在了，原图仍在 `Desktop\ms\images\`；
+# 两个位置都认（新的在前），两处都不存在时由 templates_ok() 报出来。
+# 缺模板绝不能再让 5Hz 轮询抛异常：它挂在 `_poll_combat` 里，一抛整段状态
+# 发布（含世界坐标/黄十字/寻路要读的快照）都会被跳过。
+_LIE_TPL_CANDIDATES = (
+    r"C:\Users\43432\Desktop\ms\images\lie_1366.png",
+    r"C:\Users\43432\Desktop\冒险岛资源\ms\images\lie_1366.png",
+)
+LIE_TPL = next((_p for _p in _LIE_TPL_CANDIDATES if os.path.exists(_p)),
+               _LIE_TPL_CANDIDATES[0])
 # 确认按钮：39x18，与 1366x768 客户区 1:1。**已入库**（2026-12-14）。
 # 来源硬证据：D:\BeiDou_Shapes_v4_Release\shapes_sim_assets\assets_spec.json 的
 # source_provenance 写着 client_dir=…/Maplestory_Classic_Data/…/aa/w、

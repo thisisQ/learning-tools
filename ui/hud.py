@@ -3020,7 +3020,16 @@ class HudWindow(QMainWindow):
         res = v.result()
         if frame is None or res is None:
             return
-        self._poll_lie(frame)
+        # 测谎轮询绝不能把后面整段状态发布打断：缺模板/OpenCV 抖动这些
+        # 异常以前会从 _poll_lie 冒出来 → 黄十字、平台读数、寻路快照全部
+        # 停在最后一帧（2026-12-15 桌面 ms 目录丢失复现）。30s 限频记日志。
+        try:
+            self._poll_lie(frame)
+        except Exception as _e:
+            _now = time.perf_counter()
+            if _now - getattr(self, "_lie_err_t", 0.0) >= 30.0:
+                self._lie_err_t = _now
+                self.on_log("[测谎] 检测异常（不影响识别/寻路）：%s" % _e)
         wp = v.wpos()
         # 预览窗默认关闭（用户 2026-12-14 拍板）：annotate_frame 每拍要整帧 copy 再画
         # 十几个框，`_paint_view` 还要再缩一次，实测合计 37ms/s 单核。关着就整段省掉。

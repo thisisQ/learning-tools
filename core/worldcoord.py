@@ -140,8 +140,15 @@ class WorldCoord:
 
     def __init__(self, md, cfg: dict = None):
         self.md = md
-        c = (cfg or {}).get("worldcoord", {}) if isinstance(cfg, dict) else {}
-        s = (cfg or {}).get("snap", {}) if isinstance(cfg, dict) else {}
+        mid = str(getattr(md, "mapid", "") or "")
+        raw_c = (cfg or {}).get("worldcoord", {}) if isinstance(cfg, dict) else {}
+        raw_s = (cfg or {}).get("snap", {}) if isinstance(cfg, dict) else {}
+        # worldcoord.by_map / snap.by_map：按地图覆盖标定值（画风特殊或个人）
+        # 如 107000403 的 verify_min=0.28、dot_offset_world=32。只覆盖列出的键。
+        c = dict(raw_c)
+        c.update((raw_c.get("by_map") or {}).get(mid) or {})
+        s = dict(raw_s)
+        s.update((raw_s.get("by_map") or {}).get(mid) or {})
         self.verify_min = float(c.get("verify_min", 0.45))  # canvas 可信度门槛
 
         self._verified: Optional[bool] = None
