@@ -28,7 +28,9 @@ EXP 走 OCR，血/蓝继续走像素，两套互不推翻。
     2x + 阈值180 + 反相     9ms   `32379[23.35%]`   ✓ 最快且准
     3x 以上                     `...23.354` 或空      ✗ 放大反而把 5 认成 354
 
-所以默认 `upscale=2.0` + 二值反相；**不要往上调放大倍数**。
+2026-12-16 实机复测（沼泽3 挂机中 10 帧）：2x 会把绿色 `[` 认成 `8` 粘到经验
+末尾（`'376828 8 87.99%'`，读数变 3768288），3x 同帧干净（`'376828 87.99%'`），
+10 帧里 3x 全部可读/可被校验拦下。故默认改为 `upscale=3.0` + 二值反相。
 百分比尾巴被认成 `/` 是常态（1x/2x 都出现过），正则因此对 `% / ％` 一视同仁。
 
 ## 时序口径（用户 2026-12-14 拍板）
@@ -99,7 +101,25 @@ def _prep(roi: np.ndarray, upscale: float, thresh: int) -> np.ndarray:
     return 255 - im
 
 
-_RE_NUM_DEC = re.compile(r"(\d+)[.,](\d+)")
+_RE_TAIL_SEG = re.compile(r"[0-9][0-9.,]*$")
+
+
+def _split_pct(seg: str) -> Optional[Tuple[str, str, str]]:
+    """拆百分比数字段：`80.49` → ("", "80", "49")；粘连 `22397469.08` →
+    ("223974", "69", "08")。形态不认识（无小数点 / ≥3 位小数 / 非法数值）→ None。"""
+    if seg.count(".") != 1:
+        return None
+    intpart, frac = seg.split(".")
+    if not intpart or not frac or len(frac) > 2:
+        return None                      # `80.557`（被多切一位）等：不猜，丢拍
+    exp_head = ""
+    if len(intpart) > 3 or int(intpart) > 100:
+        take = 3 if (len(intpart) > 3 and intpart.endswith("100")) else 2
+        exp_head, intpart = intpart[:-take], intpart[-take:]
+    pct = float(intpart + "." + frac)
+    if not (0.0 <= pct <= 100.0):
+        return None
+    return exp_head, intpart, frac
 
 
 def _prep_ocr_text(text: str) -> str:
@@ -121,57 +141,48 @@ def _prep_ocr_text(text: str) -> str:
 def parse_exp_detail(text: str) -> Tuple[Optional[float], Optional[float]]:
     """同时解析经验数值与百分比（用于交叉校验真升级与 OCR 截断）。
 
-    2026-12-16 重写（实机原文 `'1 91 794 44. 78%'` 旧版取到 `1` → 读数倒退、
-    假升级、效率全错）：
-      1. 百分比一定带小数点（1~2 位小数）并以 `%`（偶发 `/`）收尾，或就在串尾；
-         从右找最后一个这种 `数字[.,]小数` 片段；小数位 ≥3 的（`1,234` 千分位）
-         跳过。
-      2. 百分比整数部分只能 0~100。若数字和百分比粘成一坨（`22397469.08%`），
-         从整数部分右侧截 2 位（截出来正好是 `100` 才取 3 位）当百分比整数，
-         剩下的归经验。
-      3. 百分比之前的所有数字都拼起来（`1 91 794` → 191794）就是经验值；
-         千分位 `,` / `.`、括号、`EXP` 标签在「只留数字」时自然剔除。
-      4. 带 `%`/`/` 却抠不出小数、或没有百分比痕迹又有多段数字 —— 一律 None
-         （丢这一拍）。宁可漏一拍也不猜：猜错一个数量级会被当成「暴涨/升级」
-         写进累计，很难倒回来。
+    2026-12-16 用户口径重写：**经验条那一行数字全部读出，去掉后四位
+    （百分比 `xx.xx`）剩下的就是经验**。实机原文里经验会被 OCR 按视觉
+    间隙切段、小数点两侧插空格（`'1 91 794 44. 78%'`），所以先把所有
+    数字按出现顺序拼起来，再按百分比定位切掉尾段：
+
+        `1 91 794 44. 78%`  → 拼 `1917944478`，去尾 `44.78` → 191794
+        `219 9 9799 67. .79%` → 去尾 `67.79` → 21999799
+        `22397469.08%`      → 粘连：百分比整数取右 2 位 `69` → 223974
+        `18501[ 9.20%]`     → 百分比 1 位整数 → 去 3 位 → 18501
+
+    百分比定位：最后一个 `%`（偶发误认成 `/`）前、紧贴它的「尾部非空白
+    数字段」；丢了 `%` 时退到串尾数字段且必须带小数点（`56127 32.22`）。
+      1. 段里必须有小数点 + 1~2 位小数；无点或 3 位以上（`80.5 57%` 被多
+         切一位）→ 一律 None 丢拍。
+      2. 整数部分 >100 视为与经验粘在一起：取右 2 位（`100` 才取 3 位）。
+      3. 百分比整数 0~100、经验 >0；纯数字（`32379`）不再当经验 —— 新口径
+         下它就是「经验+被切碎的百分比」，分不清边界宁可丢拍。
     """
     if not text:
         return None, None
     s = _prep_ocr_text(text)
-    has_term = ("%" in s) or ("/" in s)
-
-    best = None                      # (match, frac)
-    for m in _RE_NUM_DEC.finditer(s):
-        frac = m.group(2)
-        if len(frac) not in (1, 2):  # `1,234` 是千分位，不是小数点
-            continue
-        tail = s[m.end():].lstrip(" \t]】)］）")
-        if tail and not tail.startswith(("%", "/")):
-            continue
-        best = m
-    if best is not None:
-        m = best
-        int_digits, frac = m.group(1), m.group(2)
-        exp_head = ""
-        if int(int_digits) > 100:    # 数字粘住了：从右截百分比整数部分
-            take = 3 if (len(int_digits) > 3 and int_digits.endswith("100")) else 2
-            exp_head, int_digits = int_digits[:-take], int_digits[-take:]
-        pct_val = float(int_digits + "." + frac)
-        if not (0.0 <= pct_val <= 100.0):
-            return None, None
-        digits = re.sub(r"\D", "", s[:m.start()]) + exp_head
-        if not digits:
-            return None, pct_val
-        val = float(int(digits))
-        return (val if val > 0.0 else None), pct_val
-
-    if has_term:
-        return None, None            # 有 % 却没小数：形态不认识，丢
-    runs = re.findall(r"\d+", s)
-    if len(runs) == 1:               # 只剩一个完整数字（`32379` / `EXP 32379`）
-        val = float(int(runs[0]))
-        return (val if val > 0.0 else None), None
-    return None, None                # 多段数字又没百分比：分不清哪段是经验
+    term = max(s.rfind("%"), s.rfind("/"))
+    if term >= 0:
+        head = s[:term]
+    else:
+        head = s.rstrip().rstrip("]】)］）")
+    m = _RE_TAIL_SEG.search(head.rstrip())
+    if m is None:
+        return None, None
+    seg = m.group(0)
+    if term < 0 and "." not in seg:
+        return None, None                # 没 %、尾段又不是小数：认不出百分比
+    parts = _split_pct(seg)
+    if parts is None:
+        return None, None
+    exp_head, pct_int, frac = parts
+    pct_val = float(pct_int + "." + frac)
+    digits = re.sub(r"\D", "", head[:m.start()]) + exp_head
+    if not digits:
+        return None, pct_val
+    val = float(int(digits))
+    return (val if val > 0.0 else None), pct_val
 
 
 def parse_exp(text: str) -> Optional[float]:
@@ -196,7 +207,7 @@ def _looks_like_truncated(prev: float, val: float) -> bool:
     return False
 
 
-def read_exp(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
+def read_exp(frame, rect=EXP_ROI, *, upscale: float = 3.0, thresh: int = 180,
              engine=None) -> Tuple[Optional[float], str]:
     """读一帧里的 EXP 数值，返回 `(value|None, raw_text)`。
 
@@ -207,7 +218,7 @@ def read_exp(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
     return val, text
 
 
-def read_exp_detail(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
+def read_exp_detail(frame, rect=EXP_ROI, *, upscale: float = 3.0, thresh: int = 180,
                     engine=None) -> Tuple[Optional[float], Optional[float], str]:
     """读一帧里的 EXP 数值与百分比，返回 `(value|None, pct|None, raw_text)`。"""
     if frame is None or getattr(frame, "ndim", 0) != 3:
@@ -241,7 +252,7 @@ class ExpTracker:
         e = ((cfg or {}).get("exp") or {}) if isinstance(cfg, dict) else {}
         self.roi = tuple(e.get("roi") or EXP_ROI)
         self.period = max(0.5, float(e.get("period", 3.0)))
-        self.upscale = float(e.get("upscale", 2.0))
+        self.upscale = float(e.get("upscale", 3.0))
         self.thresh = int(e.get("bin_thresh", 180))
         # 单拍涨幅上限（经验）。经验是整数，5 万点的单拍跳变只可能是升级
         # 或者打死了精英怪，两者都该走「连续 2 拍确认」。
@@ -276,6 +287,11 @@ class ExpTracker:
         self._n_gap = 0               # 断档次数（只做诊断，不进效率）
         self._gap_log_t = 0.0         # 断档日志限流（30s 一条）
         self._warned = ""             # 同一类异常只报一次，避免 3s 一条刷屏
+        # 2026-12-16：本级总经验估计 = 经验 / (百分比/100)。同一级内恒定，用来挡
+        # OCR 多读/少读一位（比值会差 10 倍）；`_alt_*` 连续 3 拍同向偏离时自愈。
+        self._total_ref: Optional[float] = None
+        self._alt_ref: Optional[float] = None
+        self._alt_n = 0
 
     # ------------------------------------------------------------------ 对外
     @property
@@ -373,6 +389,13 @@ class ExpTracker:
         self._th = threading.Thread(target=self._worker, name="exptracker", daemon=True)
         self._th.start()
 
+    @staticmethod
+    def _implied_total(val: Optional[float], pct: Optional[float]) -> Optional[float]:
+        """由读数反推本级总经验：val / (pct/100)。pct ≤0.5% 时精度太差，不估。"""
+        if val is None or pct is None or pct <= 0.5:
+            return None
+        return val * 100.0 / pct
+
     def _warn_once(self, key: str, msg: str) -> None:
         if self._warned == key:
             return
@@ -419,6 +442,9 @@ class ExpTracker:
                 self._cur = val
                 self._cur_pct = pct
                 self._last_t = now
+                tot = self._implied_total(val, pct)
+                if tot is not None:
+                    self._total_ref = tot
                 self._win.append((now, self._gain, self._active_s))
                 return
 
@@ -437,13 +463,62 @@ class ExpTracker:
                 pct >= 25.0 or (self._cur_pct is not None and pct >= self._cur_pct - 5.0)
             ))
 
+            # 2026-12-16 自洽校验：本级总经验 = 经验/(pct/100) 在同一级内恒定
+            # （实机 358902@83.80 ↔ 359109@83.85 都 ≈428,280）。OCR 多读一位会
+            # 变成 4,282,584（差 10 倍）→ 直接丢拍；不再靠 jump 两拍确认（连续
+            # 两拍同错会被误确认）。升级候选（val < prev*0.5）不按旧基准拦。
+            implied = self._implied_total(val, pct)
+            bad_scale = (implied is not None and self._total_ref is not None
+                         and abs(implied - self._total_ref) > 0.15 * self._total_ref)
+            if bad_scale and not (val < prev * 0.5 and not pct_blocks_lvl):
+                if (self._alt_ref is not None
+                        and abs(implied - self._alt_ref) <= 0.02 * self._alt_ref):
+                    self._alt_n += 1
+                else:
+                    self._alt_ref, self._alt_n = implied, 1
+                # 放大方向恰好 10/100/1000 倍 = OCR 多读一位的持续噪声，不是基准错
+                _ref = self._total_ref or 0.0
+                grow10 = (_ref > 0.0 and implied > _ref * 1.5
+                          and any(abs(implied - _ref * (10.0 ** k)) <= 0.1 * _ref * (10.0 ** k)
+                                  for k in (1, 2, 3)))
+                if self._alt_n >= 3 and not grow10:
+                    # 连续 3 拍都自洽地指向另一个总量：基准本身错了（首拍噪声/换角色，
+                    # 或基准多读了一位 → 新值只有它的 1/10），直接按新值重建 _cur。
+                    self._total_ref = implied
+                    self._alt_ref, self._alt_n = None, 0
+                    self._cur, self._cur_pct, self._last_t = val, pct, now
+                    self._pending, self._pending_kind = None, ""
+                    self._n_reject += 1
+                    self.log("[经验] 读数基准自愈 → %.0f（pct %s）" % (val, pct))
+                    return
+                self._n_reject += 1
+                self._warn_once("scale", "[经验] 读数与百分比不自洽（%.0f @ %s%%），按误读丢弃"
+                                % (val, pct))
+                return
+            if implied is not None and not bad_scale:
+                self._alt_ref, self._alt_n = None, 0
+
             if dt > self.gap_s:
                 if truncated or (val < prev * 0.5 and pct_blocks_lvl):
                     self._n_reject += 1
                     return
+                # 2026-12-16：断档恢复的第一拍也不许把「OCR 多读一位」直接当
+                # 基线 —— 实机 33 万被读成 339191997，HUD「当前」直接爆到
+                # 3330.4万。非升级的暴涨不当基线：丢这拍但推 _last_t，下拍
+                # dt 正常后走 jump 两拍确认（读数正常就正常落账）。
+                wild = (prev > 0 and val > prev * 1.5 + 1000.0
+                        and not (pct is not None and self._cur_pct is not None
+                                 and pct < self._cur_pct - 5.0))
+                if wild:
+                    self._n_reject += 1
+                    self._last_t = now
+                    self._pending, self._pending_kind = None, ""
+                    return
                 self._n_gap += 1
                 self._cur, self._cur_pct, self._last_t = val, pct, now
                 self._pending, self._pending_kind = None, ""
+                self._total_ref = implied      # pct 太低(升级后)时置 None，后续重取
+                self._alt_ref, self._alt_n = None, 0
                 self._win.append((now, self._gain, self._active_s))
                 if now - self._gap_log_t >= 30.0:
                     self._gap_log_t = now
@@ -489,11 +564,14 @@ class ExpTracker:
 
             if kind == "levelup":
                 self._levelups += 1
+                self._total_ref = implied     # 新等级总量不同：以新读数重取基准
                 self.log("[经验] 升级 +1（%.0f → %.0f）" % (prev, val))
 
             self._cur = val
             if pct is not None:
                 self._cur_pct = pct
+            if implied is not None:
+                self._total_ref = implied
             self._last_t = now
             if not active:
                 # 暂停/测谎挂起：只更新当前值，时长与经验都不动
