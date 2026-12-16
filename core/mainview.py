@@ -1325,7 +1325,7 @@ class MainViewDetector:
         return {"pos": pos, "bbox": bbox, "feet": f2, "score": 0.0,
                 "box": None, "prior": pkt}
 
-    def _update_prior_on_frame(self, gray: _GrayLazy, frame_shape: Tuple[int, ...], now: float) -> None:
+    def _update_prior_on_frame(self, frame: np.ndarray, frame_shape: Tuple[int, ...], now: float) -> None:
         if not self.prior_fallback:
             self._prior_pkt = None
             return
@@ -1333,8 +1333,17 @@ class MainViewDetector:
             self._prior_pkt = None
             return
         pbox = self.last.player_bbox if (self.last and self.last.player_found) else None
+        # 按需兜底路径：直接拿原图缩到工作分辨率再转灰度，不走 `_GrayLazy.full()`
+        # 的整帧 float32 转换（正常认出人时本函数根本不会被调用）。
+        s = self.camera_prior.flow_est.scale
+        fh, fw = int(frame_shape[0]), int(frame_shape[1])
+        sw, sh = max(32, int(round(fw * s))), max(32, int(round(fh * s)))
+        small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+        if small.ndim == 3:
+            small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         f_valid, f_delta, f_qual = self.camera_prior.observe_frame(
-            gray.full(), now, player_box=pbox, exclusion_regions=self.exclusion_regions
+            small, now, player_box=pbox, exclusion_regions=self.exclusion_regions,
+            prescaled=True, full_shape=frame_shape,
         )
         hint = self._world_hint
         wpos = None
@@ -1370,7 +1379,6 @@ class MainViewDetector:
         # 2026-12-14：整帧 cvtColor 改成按需（`_GrayLazy`）。局部快路径只碰名牌
         # 周围一小片，走全帧粗搜时 `_find_nametag` 里才 `full()` 付这一次。
         gray = _GrayLazy(frame)
-        self._update_prior_on_frame(gray, frame.shape, t)
 
         # backend=yolo：完全不跑名字牌（省掉一次全图模板搜索）。
         # 位置精度会掉到 YOLO 批次频率（CPU 约 5Hz），属于对照实验档，
@@ -1378,14 +1386,12 @@ class MainViewDetector:
         if self.backend == "yolo":
             yp = self._yolo_player(t)
             if yp is not None:
-                self.camera_prior.confirm_visual(
-                    (yp["pos"][0], yp["feet"]), t, frame.shape,
-                    world_pos=(self._world_hint.get("world") if self._world_hint and (t - self._world_hint["ts"]) <= 0.25 else None),
-                    steps=(self._world_hint.get("steps", (16.0, 16.0)) if self._world_hint else (16.0, 16.0)),
-                )
                 return self._assemble(res, yp["pos"], yp["bbox"], yp["feet"],
                                       t, t0, None, yp["box"])
             if self.prior_fallback:
+                # 只有名牌/ YOLO 都认不出人时才喂光流（正常识别零开销）；
+                # 连续丢人第 1 帧先记帧，第 2 帧起光流才接上。
+                self._update_prior_on_frame(frame, frame.shape, t)
                 pr = self._prior_player(frame.shape, t)
                 if pr is not None:
                     return self._assemble(res, pr["pos"], pr["bbox"], pr["feet"],
@@ -1399,14 +1405,10 @@ class MainViewDetector:
             if self.backend == "hybrid":
                 yp = self._yolo_player(t)
                 if yp is not None:
-                    self.camera_prior.confirm_visual(
-                        (yp["pos"][0], yp["feet"]), t, frame.shape,
-                        world_pos=(self._world_hint.get("world") if self._world_hint and (t - self._world_hint["ts"]) <= 0.25 else None),
-                        steps=(self._world_hint.get("steps", (16.0, 16.0)) if self._world_hint else (16.0, 16.0)),
-                    )
                     return self._assemble(res, yp["pos"], yp["bbox"], yp["feet"],
                                           t, t0, None, yp["box"])
             if self.prior_fallback:
+                self._update_prior_on_frame(frame, frame.shape, t)
                 pr = self._prior_player(frame.shape, t)
                 if pr is not None:
                     return self._assemble(res, pr["pos"], pr["bbox"], pr["feet"],
@@ -1416,11 +1418,6 @@ class MainViewDetector:
         pos, bbox, feet = self.nametag.geometry(found["box"][0], found["box"][1])
         # 记名牌左上角（不是 player_pos）：兜底精检的坐标口径就是它
         self._last_ok = (int(found["box"][0]), int(found["box"][1]))
-        self.camera_prior.confirm_visual(
-            (pos[0], feet), t, frame.shape,
-            world_pos=(self._world_hint.get("world") if self._world_hint and (t - self._world_hint["ts"]) <= 0.25 else None),
-            steps=(self._world_hint.get("steps", (16.0, 16.0)) if self._world_hint else (16.0, 16.0)),
-        )
         return self._assemble(res, pos, bbox, feet, t, t0, found)
 
     def _miss(self, res: MainViewResult, t: float, t0: float,

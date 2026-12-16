@@ -96,18 +96,30 @@ class BackgroundFlowEstimator:
 
     def update(self, gray: np.ndarray, now: float,
                player_box: Optional[Tuple[int, int, int, int]] = None,
-               exclusions: Tuple[Tuple[int, int, int, int], ...] = ()) -> Tuple[bool, Tuple[float, float], float]:
+               exclusions: Tuple[Tuple[int, int, int, int], ...] = (),
+               prescaled: bool = False,
+               full_shape: Optional[Tuple[int, ...]] = None) -> Tuple[bool, Tuple[float, float], float]:
         if gray is None or gray.size == 0:
             self.valid = False
             return False, (0.0, 0.0), 0.0
-        fh, fw = gray.shape[:2]
+        s = self.scale
+        if prescaled:
+            # 调用方已按 s 缩到工作分辨率并转灰度：省掉整帧 float32 转换与二次缩放。
+            # 尺寸口径仍按整帧记，shape 变化判断与位移单位保持一致。
+            if full_shape is not None and len(full_shape) >= 2:
+                fh, fw = int(full_shape[0]), int(full_shape[1])
+            else:
+                fh = int(round(gray.shape[0] / s))
+                fw = int(round(gray.shape[1] / s))
+            small = gray
+            sh, sw = small.shape[:2]
+        else:
+            fh, fw = gray.shape[:2]
+            sw, sh = max(32, int(round(fw * s))), max(32, int(round(fh * s)))
+            small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
         if self._shape != (fh, fw) or (self._prev_ts is not None and (now - self._prev_ts) > 0.5):
             self.reset()
             self._shape = (fh, fw)
-
-        s = self.scale
-        sw, sh = max(32, int(round(fw * s))), max(32, int(round(fh * s)))
-        small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
         if small.dtype != np.uint8:
             small = np.clip(small, 0, 255).astype(np.uint8)
 
@@ -115,6 +127,7 @@ class BackgroundFlowEstimator:
         delta_full = (0.0, 0.0)
         valid = False
         quality = 0.0
+        tracked_pts: Optional[np.ndarray] = None
 
         if self._prev_small is not None and self._prev_pts is not None and len(self._prev_pts) >= 8:
             nxt, st, err = cv2.calcOpticalFlowPyrLK(
@@ -149,21 +162,18 @@ class BackgroundFlowEstimator:
                                 self.offset = (self.offset[0] + dx, self.offset[1] + dy)
                                 quality = min(1.0, inlier_n / 20.0)
                                 valid = True
+                                # 只保留存活内点，下一帧直接在这批点上继续 LK，不再整帧重提角点。
+                                tracked_pts = p1[keep][inliers].reshape(-1, 1, 2).astype(np.float32)
 
-        # 刷新特征点（点数偏少或刚跟踪过一轮）
-        need_reseed = (self._prev_pts is None or len(self._prev_pts) < 20 or not valid)
-        if need_reseed or (self._prev_pts is not None and len(self._prev_pts) < self.max_corners // 2):
-            pts = cv2.goodFeaturesToTrack(
-                small, maxCorners=self.max_corners, qualityLevel=0.04,
-                minDistance=max(8, int(round(16 * s))), mask=mask, blockSize=5,
-            )
-            self._prev_pts = pts
-        else:
-            # 保留内点并在点数不足时补充
+        # 仅在点数不足（< 一半）或本轮跟踪无效时重提角点；否则沿用存活内点。
+        need_reseed = (tracked_pts is None or len(tracked_pts) < self.max_corners // 2)
+        if need_reseed:
             self._prev_pts = cv2.goodFeaturesToTrack(
                 small, maxCorners=self.max_corners, qualityLevel=0.04,
                 minDistance=max(8, int(round(16 * s))), mask=mask, blockSize=5,
             )
+        else:
+            self._prev_pts = tracked_pts
 
         self._prev_small = small
         self._prev_ts = now
@@ -199,9 +209,14 @@ class ScreenCameraPrior:
 
     def observe_frame(self, gray: np.ndarray, now: float,
                       player_box: Optional[Tuple[int, int, int, int]] = None,
-                      exclusion_regions: Optional[Iterable] = None) -> Tuple[bool, Tuple[float, float], float]:
+                      exclusion_regions: Optional[Iterable] = None,
+                      prescaled: bool = False,
+                      full_shape: Optional[Tuple[int, ...]] = None) -> Tuple[bool, Tuple[float, float], float]:
         exclusions = _normalize_regions(exclusion_regions)
-        valid, delta, quality = self.flow_est.update(gray, now, player_box=player_box, exclusions=exclusions)
+        valid, delta, quality = self.flow_est.update(
+            gray, now, player_box=player_box, exclusions=exclusions,
+            prescaled=prescaled, full_shape=full_shape,
+        )
         if valid and self.flow_only_feet is not None:
             # 背景相对屏幕位移 (dx, dy) -> 若世界静止，人在屏幕上随镜头反向移动?
             # 实际上：屏幕固定物体移动 delta = (dx, dy)，说明镜头移动 -delta，
