@@ -797,7 +797,7 @@ DEFAULTS: dict = {
         # 永远不靠近；真正的停止条件是怪进攻击框（interrupt），这里只防踩到怪。
         "approach_tolerance": 12,
         # 逼近时停在怪前方多少 px（2026-12-03）。停止仍靠 interrupt，这个数只防
-        # 「检测晚一拍（~80ms）就撞到怪身上」。60 远小于 reach_x=130，不影响打断。
+        # 「检测晚一拍（~80ms）就撞到怪身上」。60 远小于 reach_x=120，不影响打断。
         # 逼近时停在怪前方多少 px（2026-12-03；2026-12-13 60 → 72）。
         # 注意：**它不是停步距离的决定者** —— 真正的打断点是 `_approach_interrupt`
         # 的内缩盒（reach - _APPROACH_INSET）。近战 reach=95、inset=9 → 86px，
