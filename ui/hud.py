@@ -59,9 +59,9 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel,
 # 2026-12-02：用户解除 720×750 的钉死限制（「整个UI界面大小可以调整一下了」）。
 # 屏幕 2560×1440 / 125% 缩放 → 逻辑可用 2048×1100，原尺寸只用了三分之一。
 # 放大是为了给首页地图实况腾一行，同时**预览窗高度不缩水**（720 宽时预览是 590×332）。
-WIN_W = 780           # 2026-12-14 用户嫌宽：状态页去掉「地图/状态」、经验表改竖排后，980 右半边全是空白
+WIN_W = 600           # 2026-12-16 用户嫌 780 仍太宽（右侧空白大）：侧栏收紧后默认 600
 WIN_H = 620           # 2026-12-16：默认不再给预览窗留白，窗口按内容高度收紧
-WIN_MIN_W = 720       # 竖排后需求：动作 382(钉死) + 读数/经验 260 + 间距 12 + 边距 24 = 678
+WIN_MIN_W = 540       # 状态页需求 ≈ 486 + 边距；再窄地图实况/自动动作会被挤
 WIN_MIN_H = 620       # tabs(220)+地图(250)+日志(72)+标题/间距 ≈ 614，不再为隐藏的预览窗预留下限
 PREVIEW_H = 360       # 点「预览」时窗口自动加高这么多；关掉再缩回（不留空）
 VIEW_MIN_W = 320      # 预览最小宽度；实际尺寸随窗口自适应（见 _paint_view）
@@ -459,7 +459,9 @@ class MapPeek(QWidget):
             self._v[k] = val
 
         hint = QLabel("青点人物 绿十字桩位 灰线平台 青竖绳 黄竖梯")
-        hint.setStyleSheet("color:#5c5c5c;font-size:10px;")
+        hint.setStyleSheet("color:#5c5c5c;font-size:9px;")
+        # 2026-12-16 缩窄：提示长但不该反过来撑宽整栏（模型下拉/按钮才是主内容）
+        hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         side.addWidget(hint)
 
         # 战斗模式三选 + 定点系数：原来在功能面板（2026-12-10 用户要求挪到这块空白）
@@ -480,7 +482,7 @@ class MapPeek(QWidget):
 
         side_w = QWidget()
         side_w.setLayout(side)
-        side_w.setFixedWidth(300)
+        side_w.setFixedWidth(220)        # 2026-12-16 缩窄：300→220（内容最大需求约 200）
         lay.addWidget(side_w, 0)
 
         # 连线放在控件建好之后：构造期发信号没有接收方，安全
