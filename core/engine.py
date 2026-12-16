@@ -250,6 +250,8 @@ class VisionEngine:
         self.mv = None
         self.matcher = None
         self.worker = None
+        # 2026-12-16：模型热切换请求 (weights, classes)，由主循环线程在帧间落地
+        self._pending_model = None
         self.tracker = None
         self.mm = None
         self.md = None
@@ -497,6 +499,47 @@ class VisionEngine:
         except Exception:
             pass
 
+    # ------------------------------------------------------------------ 模型热切换
+    def request_model(self, weights: str, classes: str) -> bool:
+        """请求换检测模型（HUD 模型下拉）。在主循环线程换，避开 detect 竞争。
+
+        cfg 里 yolo.weights/classes 由调用方先写；这里只排一个待办，帧间落地。
+        还没 build 出 worker 时返回 False（下次启动按 cfg 新建）。
+        """
+        if self.worker is None:
+            return False
+        yc = self.cfg.setdefault("yolo", {})
+        yc["weights"] = str(weights)
+        yc["classes"] = str(classes)
+        self._pending_model = (str(weights), str(classes))
+        return True
+
+    def _apply_pending_model(self) -> None:
+        pm = self._pending_model
+        self._pending_model = None
+        if pm is None:
+            return
+        w, c = pm
+        try:
+            from .yolo_matcher import YoloMatcher
+            new_m = YoloMatcher(self.cfg)
+        except Exception as e:
+            self.log("[模型] 切换失败，保留原模型：%s" % e)
+            return
+        old_w = self.worker
+        from .detectworker import DetectWorker
+        self.matcher = new_m
+        self.worker = DetectWorker(new_m)
+        self.worker.invalidate("换模型")
+        if old_w is not None:
+            try:
+                old_w.close()
+            except Exception:
+                pass
+        if self.tracker is not None:
+            self.tracker.reset()
+        self.log("[模型] 已切换 → %s" % new_m.info())
+
     # ------------------------------------------------------------------ 只读接口
     def snapshot(self):
         return self.cache.get("ws")
@@ -671,6 +714,8 @@ class VisionEngine:
 
         while not self.stop_ev.is_set():
             _limit()
+            if self._pending_model is not None:
+                self._apply_pending_model()
             if self.suspend_ev.is_set():
                 # 测谎接管：只抓帧、不识别。抓帧是给 HUD 判确认框/提示图用的，
                 # 必须继续（否则测谎结束检测不到）；识别/推理/追踪全跳。

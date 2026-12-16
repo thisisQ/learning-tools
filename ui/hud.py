@@ -60,12 +60,13 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel,
 # 屏幕 2560×1440 / 125% 缩放 → 逻辑可用 2048×1100，原尺寸只用了三分之一。
 # 放大是为了给首页地图实况腾一行，同时**预览窗高度不缩水**（720 宽时预览是 590×332）。
 WIN_W = 780           # 2026-12-14 用户嫌宽：状态页去掉「地图/状态」、经验表改竖排后，980 右半边全是空白
-WIN_H = 1010
+WIN_H = 620           # 2026-12-16：默认不再给预览窗留白，窗口按内容高度收紧
 WIN_MIN_W = 720       # 竖排后需求：动作 382(钉死) + 读数/经验 260 + 间距 12 + 边距 24 = 678
-WIN_MIN_H = 860       # 再矮 tabs(272)+地图(250)+日志(72) 就压掉预览窗
+WIN_MIN_H = 620       # tabs(220)+地图(250)+日志(72)+标题/间距 ≈ 614，不再为隐藏的预览窗预留下限
+PREVIEW_H = 360       # 点「预览」时窗口自动加高这么多；关掉再缩回（不留空）
 VIEW_MIN_W = 320      # 预览最小宽度；实际尺寸随窗口自适应（见 _paint_view）
 VIEW_MAX_W = 1280     # 预览缩放上限：再大 QImage 转换就开始吃主线程
-TAB_H = 272           # 页签区高度上限（页签在预览图上方）；读数里 state/vote 会折两行，按实测留够
+TAB_H = 220           # 页签区高度上限（2026-12-16 去掉 4 项读数后从 272 收紧，内容实测 186+页签 26）
 MAP_H = 250           # 首页地图实况行（含地图 + 右侧坐标读数）
 LOG_H = 72            # 日志固定高度（省下来的全给预览）
 EMIT_FPS = 15.0       # 画面上限刷新率；emit 太勤会压垮主线程
@@ -384,6 +385,7 @@ class MapPeek(QWidget):
 
     changed = Signal(object)          # 平台集合变了（界面同步）
     mark_changed = Signal(object)     # {"x","y","pid"}（世界坐标，y 已吸附平台面）
+    model_changed = Signal(str)       # 模型名（models/<stem>.pt）
     applied = Signal()                # 点了「确定」→ 由主窗热应用
 
     def __init__(self, cfg: dict, parent=None):
@@ -413,6 +415,21 @@ class MapPeek(QWidget):
         head = QLabel("地图实况 · 等比可点")
         head.setStyleSheet("color:#8c8c8c;font-size:11px;")
         side.addWidget(head)
+
+        # 模型下拉（2026-12-16 用户要求）：换图不必再找人改配置，这里手动切
+        mrow = QHBoxLayout()
+        mrow.setSpacing(6)
+        mlab = QLabel("模型")
+        mlab.setStyleSheet("color:#6f6f6f;font-size:11px;")
+        mlab.setFixedWidth(32)
+        mrow.addWidget(mlab)
+        self.model_cb = QComboBox()
+        self.model_cb.setFont(QFont("Consolas", 9))
+        self.model_cb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.model_cb.setToolTip("切换检测模型：写回 config.json，运行中热切换")
+        self._fill_models()
+        mrow.addWidget(self.model_cb, 1)
+        side.addLayout(mrow)
 
         # 世界坐标用等宽大字：要能一眼看出小数点前的数字在跳
         self.lbl_xy = QLabel("-")
@@ -470,6 +487,34 @@ class MapPeek(QWidget):
         self.thumb.picked.connect(self._toggle)
         self.thumb.picked_at.connect(self._on_mark)
         self.btn_apply.clicked.connect(self.applied.emit)
+
+    def _fill_models(self) -> None:
+        """列出 models/*.pt（必须有同名 .classes.json），选中当前配置项。"""
+        mdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+        stems = []
+        try:
+            stems = sorted(f[:-3] for f in os.listdir(mdir)
+                           if f.endswith(".pt")
+                           and os.path.isfile(os.path.join(mdir, f[:-3] + ".classes.json")))
+        except Exception:
+            stems = []
+        cur = os.path.splitext(os.path.basename(
+            str((self.cfg.get("yolo") or {}).get("weights") or "")))[0]
+        self.model_cb.blockSignals(True)
+        self.model_cb.clear()
+        for s in stems:
+            self.model_cb.addItem(s, s)
+        if cur and cur in stems:
+            self.model_cb.setCurrentIndex(stems.index(cur))
+        elif stems:
+            self.model_cb.setCurrentIndex(0)
+        self.model_cb.blockSignals(False)
+        self.model_cb.activated.connect(self._on_model_pick)
+
+    def _on_model_pick(self, idx: int) -> None:
+        s = str(self.model_cb.itemData(idx) or "")
+        if s:
+            self.model_changed.emit(s)
 
     # ---------------------------------------------------------------- 数据
     def set_map(self, info: dict) -> None:
@@ -794,20 +839,22 @@ class _ExpPanel(QWidget):
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(5)
+        grid.setVerticalSpacing(4)
         self.val: Dict[str, QLabel] = {}
         for r, (k, name) in enumerate(self.ROWS):
             lab = QLabel(name)
             lab.setStyleSheet("color:#777;")
-            lab.setFixedWidth(56)
+            lab.setFixedWidth(52)
+            # 2026-12-16 用户要求：左侧（行名）右对齐、右侧（数值）左对齐，收紧凑
+            lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             v = QLabel("-")
             v.setFont(QFont("Consolas", 10))
-            v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            v.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            v.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            v.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
             grid.addWidget(lab, r, 0, Qt.AlignVCenter)
             grid.addWidget(v, r, 1, Qt.AlignVCenter)
             self.val[k] = v
-        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(1, 0)
         lay.addLayout(grid)
         lay.addStretch(1)
         self.setToolTip("双击清零累计（换图测效率用）")
@@ -1637,7 +1684,8 @@ class AutoActionPanel(QWidget):
                                               ("dash", "闪现", ""))):
             lab = QLabel(name)
             lab.setStyleSheet("color:#777;")
-            lab.setFixedWidth(24)
+            lab.setFixedWidth(26)
+            lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             grid.addWidget(lab, row, 0)
             cb = make_key_combo(dkey)
             grid.addWidget(cb, row, 1)
@@ -1647,7 +1695,8 @@ class AutoActionPanel(QWidget):
         # 5 个字的名字会被截断，靠 tooltip + 输入匹配补。
         lab = QLabel("技能")
         lab.setStyleSheet("color:#777;")
-        lab.setFixedWidth(24)
+        lab.setFixedWidth(26)
+        lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         grid.addWidget(lab, 3, 0)
         self.skill = make_skill_combo()
         # 连 currentTextChanged 而不是 currentIndexChanged：技能框也是 editable，
@@ -1857,6 +1906,8 @@ class HudWindow(QMainWindow):
         # 预览窗（2026-12-14 用户拍板：默认关，按钮开）。`_view_img` 只在开着时才有值。
         self._view_img: Optional[np.ndarray] = None
         self._view_on = False
+        self._view_shown = False
+        self._compact_h = WIN_H
         # 测谎结束自动存回放（2026-12-14）：Alt+F10 只能发一次。_poll_lie 是 5Hz，
         # 一局如果同时撞上「桥接 END」和「确认框」两条出口，会连发两次把录屏软件的
         # 回放存成两段。这里用进行中标记卡住，定时器到点自己清。
@@ -1958,14 +2009,13 @@ class HudWindow(QMainWindow):
         self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.tabs.setMaximumHeight(TAB_H)
 
-        # --- 状态页（00 §1 调试仪表盘）：三栏 = 动作 / 核心读数 / 经验
-        # 2026-12-14 用户拍板改版：原来左边 12 格调试读数只留 6 项核心
-        # （地图/平台/朝向/状态/怪物/帧率），动作面板从最右挪到最左，
-        # 经验单独抽成右侧 6 行小表 —— 挂机时不用悬停就能看全。
+        # --- 状态页（00 §1 调试仪表盘）：两栏 = 自动动作 / 经验
+        # 2026-12-16 用户要求：去掉「平台/朝向/怪物/帧率」4 项读数，经验表跟上，
+        # 两栏靠拢、收紧凑（细项仍在日志/地图实况/tooltip 里）。
         page_state = QWidget()
         hstate = QHBoxLayout(page_state)
-        hstate.setContentsMargins(6, 6, 6, 6)
-        hstate.setSpacing(12)
+        hstate.setContentsMargins(4, 4, 4, 4)
+        hstate.setSpacing(8)
 
         # 左：自动动作（回血 / 回蓝 已接逻辑；4 个连发仍只有界面）
         self.auto = AutoActionPanel()
@@ -1982,44 +2032,10 @@ class HudWindow(QMainWindow):
         self.auto.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         hstate.addWidget(self.auto, 0)
 
-        # 中：核心读数（2 列 × 2 行）在上，经验 7 行小表在下 —— 同一个竖列。
-        # 2026-12-14 用户拍板再砍两项：「地图」「状态」不要了。
-        # 地图在首页「地图实况」里本来就有，识别日志在 logs/run.log；
-        # 状态（巡逻/观察/回避）是 FSM 内部节拍，挂机时看它没意义。
-        # 删掉的其余 5 项（世界坐标/吸附/OCR/耗时/证据）也是同理，翻日志即可。
-        # 经验表从右侧横排改到竖列下方（用户要求）：三栏并排要把窗口撑到 960，
-        # 竖排后中栏只要 max(读数 260, 经验 260) 一拍宽，窗口能缩回 720。
+        # 右：经验小表（2026-12-16 去掉 4 项读数后单独一栏，紧凑靠左）
         col_mid = QVBoxLayout()
         col_mid.setContentsMargins(0, 0, 0, 0)
-        col_mid.setSpacing(10)
-
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setVerticalSpacing(9)
-        rows = [
-            ("platform", "平台"), ("facing", "朝向"),
-            ("mobs", "怪物"), ("fps", "帧率"),
-        ]
-        per_col = 2
-        for i, (k, name) in enumerate(rows):
-            col = (i // per_col) * 2
-            row = i % per_col
-            lab = QLabel(name)
-            lab.setStyleSheet("color:#777;")
-            val = QLabel("-")
-            val.setWordWrap(True)
-            # 水平 Ignored：列宽只听下面 setColumnMinimumWidth 的，不被 QLabel 的
-            # minimumSizeHint（最长的不可断片段）反向撑开
-            val.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            grid.addWidget(lab, row, col, Qt.AlignTop)
-            grid.addWidget(val, row, col + 1)
-            setattr(self, "_lbl_" + k, val)
-        for c in range(0, 4, 2):
-            grid.setColumnMinimumWidth(c, 40)
-            grid.setColumnMinimumWidth(c + 1, 78)
-            grid.setColumnStretch(c + 1, 1)
-        grid.setHorizontalSpacing(8)
-        col_mid.addLayout(grid)
+        col_mid.setSpacing(8)
 
         # 下：经验 6 行小表（整块双击 = 清零，换图测效率时不用重启）。
         # 宽度不钉死，跟着中栏走（值列是 Ignored 策略，能收）；这样窗口宽了它就宽，
@@ -2074,11 +2090,8 @@ class HudWindow(QMainWindow):
         self.tabs.addTab(page_tools, "功能面板")
 
         lay.addWidget(self.tabs)
-        # 预览关着时由这块空白吃掉纵向余量：留白（用户 2026-12-14 拍板），
-        # 不让地图实况被拉高、也不让读数行跟着动。两者同一时刻只显示一个。
-        self._view_pad = QWidget()
-        self._view_pad.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        lay.addWidget(self._view_pad, 1)
+        # 2026-12-16：不再用空白占位。预览关着时不占高度、窗口自动收紧；
+        # 点「预览」时由 _apply_view_vis 把窗口加高 PREVIEW_H。
         self.view.setVisible(False)
         lay.addWidget(self.view, 1)
 
@@ -2109,6 +2122,7 @@ class HudWindow(QMainWindow):
         self.btn_view.toggled.connect(self._toggle_view)
         self.sig_log.connect(self.on_log)
         self.platform.changed.connect(self._on_platform_changed)
+        self.platform.model_changed.connect(self._on_model_changed)
         self.platform.applied.connect(self._on_apply)
         self.combat_mode.mode_changed.connect(self._on_mode_changed)
         self.combat_mode.k_changed.connect(lambda _v: self._refresh_mark())
@@ -2191,13 +2205,8 @@ class HudWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 页签联动
     def _on_tab(self, idx: int) -> None:
-        # 预览窗和地图实况都只属于主页（状态页）：切到功能面板就藏起来，把高度全给它
+        # 预览窗和地图实况都只属于主页（状态页）：切到功能面板就藏起来
         is_home = (idx == 0)
-        # 预览默认关（用户 2026-12-14 拍板）：主页也只有按过「预览」才显示；
-        # 关着时用空白占位吃掉高度，不让下面的地图实况被拉长。
-        show = bool(self._view_on) and is_home
-        self.view.setVisible(show)
-        self._view_pad.setVisible(not show)
         peek = getattr(self, "peek", None)
         if peek is not None:
             peek.setVisible(is_home)
@@ -2208,6 +2217,7 @@ class HudWindow(QMainWindow):
         else:
             self.tabs.setMinimumHeight(0)
             self.tabs.setMaximumHeight(0xFFFFFF)
+        self._apply_view_vis()
 
     def _toggle_view(self, on: bool) -> None:
         """预览窗开关（用户 2026-12-14 拍板：默认关）。"""
@@ -2218,12 +2228,42 @@ class HudWindow(QMainWindow):
             "每拍标注整帧 + 缩放一次" if self._view_on else "不再标注/缩放整帧"))
 
     def _apply_view_vis(self) -> None:
-        """按「开关 + 当前页签」决定预览/空白占位谁显示（预览只在主页）。"""
+        """按「开关 + 当前页签」显示预览（只在主页）；窗口高度随开关自动增缩。
+
+        2026-12-16 用户要求：原预览窗位置不再留白 —— 关着时窗口按内容收紧，
+        点「预览」自动加高 PREVIEW_H，关闭再缩回原高度。
+        """
         show = bool(self._view_on) and self.tabs.currentIndex() == 0
         self.view.setVisible(show)
-        self._view_pad.setVisible(not show)
+        if show and not self._view_shown:
+            self._compact_h = max(WIN_MIN_H, self.height())
+            self.resize(self.width(), self._compact_h + PREVIEW_H)
+        elif not show and self._view_shown:
+            self.resize(self.width(), max(WIN_MIN_H, self._compact_h))
+        self._view_shown = bool(show)
         if show and self._view_img is not None:
             self._paint_view()
+
+    def _on_model_changed(self, stem: str) -> None:
+        """地图实况旁的下拉选了模型：写回 config.json，运行中热切换。"""
+        stem = os.path.splitext(os.path.basename(str(stem or "")))[0]
+        mdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+        w = os.path.join(mdir, stem + ".pt").replace("\\", "/")
+        c = os.path.join(mdir, stem + ".classes.json").replace("\\", "/")
+        if not (stem and os.path.isfile(w) and os.path.isfile(c)):
+            self.on_log("[模型] %s 缺权重或类别表，未切换" % (stem or "空"))
+            return
+        yc = self.cfg.setdefault("yolo", {})
+        yc["weights"] = w
+        yc["classes"] = c
+        patch_config("yolo", {"weights": w, "classes": c}, log=self.on_log)
+        v = getattr(self.eng, "vision", None) if self.eng is not None else None
+        if v is not None and hasattr(v, "request_model"):
+            ok = v.request_model(w, c)
+            self.on_log("[模型] 切换 → %s（%s）"
+                        % (stem, "热切换下一帧生效" if ok else "下次启动生效"))
+        else:
+            self.on_log("[模型] 已选 %s（下次启动生效）" % stem)
 
     def _on_platform_changed(self, pids) -> None:
         self._refresh_count()
@@ -3445,14 +3485,8 @@ class HudWindow(QMainWindow):
 
         mid = st.get("mapid")
         name = st.get("mapname") or ""
-        # 地图读数 2026-12-14 从状态页删掉（用户要求），但 mid/name 还要喂标题栏
-        pl = st.get("platform")
-        self._lbl_platform.setText(str(pl) if pl is not None else "-")
-        self._lbl_facing.setText("%s%s" % (
-            "右" if st.get("facing") == "right" else "左",
-            "" if st.get("found") else "（未找到人物）"))
-        self._lbl_mobs.setText("%d 只" % int(st.get("mobs") or 0))
-        self._lbl_fps.setText("%.1f" % float(st.get("fps") or 0))
+        # 2026-12-16 用户要求：平台/朝向/怪物/帧率 4 项读数从主页移除
+        # （仍在日志/地图实况/窗口标题里）；这里只刷经验表。
         self.exp_panel.set_state(st.get("exp"))
         if mid and name:
             if getattr(self.eng, "paused", False):
