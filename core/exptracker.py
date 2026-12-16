@@ -30,7 +30,13 @@ EXP 走 OCR，血/蓝继续走像素，两套互不推翻。
 
 2026-12-16 实机复测（沼泽3 挂机中 10 帧）：2x 会把绿色 `[` 认成 `8` 粘到经验
 末尾（`'376828 8 87.99%'`，读数变 3768288），3x 同帧干净（`'376828 87.99%'`），
-10 帧里 3x 全部可读/可被校验拦下。故默认改为 `upscale=3.0` + 二值反相。
+故一度默认改为 `upscale=3.0`。但同日再抓 12 帧发现 3x + 检测模式更糟：检测器把
+一行数字切成小块分别识别，3x 下出现首位重复（`11173 → '1 1 1 173'` 读成 111173）
+或漏位（`11412 → 14412`），12 帧仅 3 帧全对（2x 反而 6~7 帧对）。
+**根治（2026-12-16 11:40）**：这一行是固定位置的单个 ROI，不需要文字检测 ——
+改 `engine(img, use_det=False, use_cls=False, use_rec=True)` 只做整行识别，
+12 帧 × 6 档（1x/1.5x/2x/2.5x/3x + 阈值 150/180/200）全部 `14832 3.17%` 一类
+干净原文、无误读，单帧 6~9ms。默认回 `upscale=2.0` + 阈值 180。
 百分比尾巴被认成 `/` 是常态（1x/2x 都出现过），正则因此对 `% / ％` 一视同仁。
 
 ## 时序口径（用户 2026-12-14 拍板）
@@ -207,7 +213,7 @@ def _looks_like_truncated(prev: float, val: float) -> bool:
     return False
 
 
-def read_exp(frame, rect=EXP_ROI, *, upscale: float = 3.0, thresh: int = 180,
+def read_exp(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
              engine=None) -> Tuple[Optional[float], str]:
     """读一帧里的 EXP 数值，返回 `(value|None, raw_text)`。
 
@@ -218,7 +224,36 @@ def read_exp(frame, rect=EXP_ROI, *, upscale: float = 3.0, thresh: int = 180,
     return val, text
 
 
-def read_exp_detail(frame, rect=EXP_ROI, *, upscale: float = 3.0, thresh: int = 180,
+def _ocr_line_text(engine, img) -> str:
+    """整行识别（不跑检测器）并把返回拼成一行原文。
+
+    RapidOCR 仅识别模式：`engine(img, use_det=False, use_cls=False, use_rec=True)`
+    返回 `([['14832 3.17%', 0.967], ...], [耗时])`；每项 `[text, score]`。
+    兼容检测模式的 `[[box], text, score]` 形态，老版本不认 kwarg 时退回普通调用。
+    """
+    try:
+        res, _ = engine(img, use_det=False, use_cls=False, use_rec=True)
+    except TypeError:
+        try:
+            res, _ = engine(img)
+        except Exception:
+            return ""
+    except Exception:
+        return ""
+    if not res:
+        return ""
+    parts = []
+    for x in res:
+        if not x:
+            continue
+        if len(x) >= 2 and isinstance(x[0], str) and isinstance(x[1], (int, float)):
+            parts.append(x[0])              # 仅识别：[text, score]
+        elif len(x) >= 3:
+            parts.append(str(x[1]))         # 检测：[[box], text, score]
+    return " ".join(parts).strip()
+
+
+def read_exp_detail(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
                     engine=None) -> Tuple[Optional[float], Optional[float], str]:
     """读一帧里的 EXP 数值与百分比，返回 `(value|None, pct|None, raw_text)`。"""
     if frame is None or getattr(frame, "ndim", 0) != 3:
@@ -234,13 +269,9 @@ def read_exp_detail(frame, rect=EXP_ROI, *, upscale: float = 3.0, thresh: int = 
         from rapidocr_onnxruntime import RapidOCR
         engine = RapidOCR()
     img = _prep(roi, upscale, thresh)
-    try:
-        res, _ = engine(img)
-    except Exception:
+    text = _ocr_line_text(engine, img)
+    if not text:
         return None, None, ""
-    if not res:
-        return None, None, ""
-    text = " ".join(str(x[1]) for x in res)
     val, pct = parse_exp_detail(text)
     return val, pct, text
 
@@ -252,7 +283,7 @@ class ExpTracker:
         e = ((cfg or {}).get("exp") or {}) if isinstance(cfg, dict) else {}
         self.roi = tuple(e.get("roi") or EXP_ROI)
         self.period = max(0.5, float(e.get("period", 3.0)))
-        self.upscale = float(e.get("upscale", 3.0))
+        self.upscale = float(e.get("upscale", 2.0))
         self.thresh = int(e.get("bin_thresh", 180))
         # 单拍涨幅上限（经验）。经验是整数，5 万点的单拍跳变只可能是升级
         # 或者打死了精英怪，两者都该走「连续 2 拍确认」。

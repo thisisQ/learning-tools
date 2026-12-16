@@ -163,6 +163,10 @@ def make_cfg(**kw) -> dict:
     # 自测不能跟着用户当前选的模式走：config.json 里 patrol.mode 一旦是 hold，
     # 逼近/跨层这类平台模式的断言会连带变红（实测用户切定点后 3 条误报）。
     cfg.setdefault("patrol", {})["mode"] = "platform"
+    # 2026-12-16：HUD 会把自动按键/回血勾选实时写进 config.json。自测的动作序列
+    # 断言必须只由用例自己灌的 action 决定（_test_potion / _test_rapid 会设），
+    # 否则用户一开 rapid1 就会多出一颗 tap 把 §5.3 起手序列断言打红。
+    cfg["action"] = {}
     # 2026-12-14 删掉 tap 之后不再需要钉 `attack_mode`：全仓库只剩 hold 一条
     # 路径，配置里连这个字段都删了，`_mk_fsm(attack_mode=...)` 传进来也无人读。
     for k, v in kw.items():

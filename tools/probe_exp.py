@@ -349,6 +349,39 @@ def _selftest_window() -> list:
     return out
 
 
+def _selftest_ocrline() -> list:
+    """2026-12-16：整行仅识别（不跑检测器）的调用方式与返回解析。"""
+    from core.exptracker import _ocr_line_text
+    out = []
+
+    def ck(name, cond, detail=""):
+        out.append((name, bool(cond), detail))
+
+    seen = {}
+
+    def rec_engine(img, **kw):
+        seen.update(kw)
+        return ([["14832 3.17%", 0.97]], [0.009])
+
+    txt = _ocr_line_text(rec_engine, None)
+    ck("仅识别参数", seen == {"use_det": False, "use_cls": False, "use_rec": True}, seen)
+    ck("仅识别原文", txt == "14832 3.17%" and parse_exp(txt) == 14832.0, txt)
+
+    def det_engine(img):
+        return ([[[[0, 0], [1, 0], [1, 1], [0, 1]], "14835 3.17%", 0.93]], [0.02])
+
+    ck("检测格式兼容", _ocr_line_text(det_engine, None) == "14835 3.17%",
+       _ocr_line_text(det_engine, None))
+
+    def old_engine(img, **kw):                 # 老版本不认 use_rec 等 kwarg
+        raise TypeError("unexpected keyword")
+
+    ck("旧签名退回普通调用", _ocr_line_text(old_engine, None) == "",
+       _ocr_line_text(old_engine, None))
+    ck("空结果", _ocr_line_text(lambda img, **kw: ([], [0.0]), None) == "")
+    return out
+
+
 def cmd_selftest(args) -> int:
     # 解析只认「括号前的经验值」。百分比那半边有 0.01% 的显示精度，
     # 换算回经验要猜本级总量，而具体经验值本身就是绝对量。
@@ -431,8 +464,16 @@ def cmd_selftest(args) -> int:
         print("  %-22s %-5s %s" % (name, "ok" if ok else "FAIL", detail))
     print("-- 滑窗 %d/%d" % (len(win) - wbad, len(win)))
 
-    tot = len(cases) + len(pct_cases) + len(acc) + len(win)
-    bad_tot = bad + pbad + abad + wbad
+    ol = _selftest_ocrline()
+    obad = 0
+    for name, ok, detail in ol:
+        if not ok:
+            obad += 1
+        print("  %-22s %-5s %s" % (name, "ok" if ok else "FAIL", detail))
+    print("-- 仅识别 %d/%d" % (len(ol) - obad, len(ol)))
+
+    tot = len(cases) + len(pct_cases) + len(acc) + len(win) + len(ol)
+    bad_tot = bad + pbad + abad + wbad + obad
     print("selftest %d/%d" % (tot - bad_tot, tot))
     return 0 if bad_tot == 0 else 1
 
