@@ -489,7 +489,11 @@ class MapPeek(QWidget):
         self.btn_apply.clicked.connect(self.applied.emit)
 
     def _fill_models(self) -> None:
-        """列出 models/*.pt（必须有同名 .classes.json），选中当前配置项。"""
+        """列出 models/*.pt（必须有同名 .classes.json），选中当前配置项。
+
+        下拉显示 classes.json 的 title（中文名，缺省回退文件名）；itemData 仍存
+        文件名 stem，切换时按 stem 找权重组（见 _on_model_pick）。
+        """
         mdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
         stems = []
         try:
@@ -503,7 +507,14 @@ class MapPeek(QWidget):
         self.model_cb.blockSignals(True)
         self.model_cb.clear()
         for s in stems:
-            self.model_cb.addItem(s, s)
+            title = s
+            try:
+                with open(os.path.join(mdir, s + ".classes.json"), encoding="utf-8") as fh:
+                    title = str((json.load(fh) or {}).get("title") or "").strip() or s
+            except Exception:
+                title = s
+            self.model_cb.addItem(title, s)
+            self.model_cb.setItemData(self.model_cb.count() - 1, s + ".pt", Qt.ToolTipRole)
         if cur and cur in stems:
             self.model_cb.setCurrentIndex(stems.index(cur))
         elif stems:
