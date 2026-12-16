@@ -1757,9 +1757,9 @@ def _test_states(ck: Check) -> None:
     dP.clear()
     _bP4, _rP4 = fsmP._edge_limits(SimpleNamespace(x_min=0.0, x_max=400.0))
     # 2026-12-14 改口径：红区不再写死 150、也不再被 `reach - 容差` 压一道，
-    # 而是 = 射程 × edge_reach_k(1.1)，再按平台宽 0.30 收窄。400 台上
-    # 射程 130×1.1=143 与 0.30×400=120 取小 → 120（宽度是更紧的那一项）。
-    # 期望值跟着技能表算，换技能不会变成假失败。
+    # 而是 = 射程 × edge_reach_k(2026-12-16 起 1.0 = 攻击范围本身)，再按平台宽
+    # 0.30 收窄。400 台上 射程 130×1.0=130 与 0.30×400=120 取小 → 120
+    # （宽度是更紧的那一项）。期望值跟着技能表算，换技能不会变成假失败。
     _reach4 = fsmP.attack_reach_x()
     _exp_b4 = min(_reach4 * fsmP.edge_reach_k, 0.30 * 400.0)
     # resume 跟着 break（2026-12-14）：brk × edge_resume_k，再被 0.45×宽 收窄；
