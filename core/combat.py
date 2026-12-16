@@ -1582,6 +1582,14 @@ class CombatFSM:
         self._pot_fail = {}             # name → 连喝未生效次数
         self._pot_none = {}             # name → 连续「读不到」拍数
         self._pot_stop = {}             # name → True = 已停手（不再尝试）
+        # ---- 自动按键 1~4（2026-12-16 接入，见 `_maybe_rapid`）
+        # 用户设定秒数（整数）基础上，后台每次加 ±rapid_jitter_ms 均匀随机延迟。
+        # 下限 clamp 到 rapid_min_ms：设定 1s 时 ±10s 会把一半样本拉成负数，
+        # 不夹会连按。
+        self.rapid_jitter_ms = 10000.0
+        self.rapid_min_ms = 1000.0
+        self._rapid_due = {}            # name → 下一次该按的时刻（perf_counter）
+        self._rapid_warn = set()        # 已提示过修饰键不接的 name
         self._atk_down = False          # hold：攻击键是否正按着（软件侧相信的事实）
         self._atk_dir = ""              # hold：按住时的朝向
         self._atk_kd_t = 0.0            # hold：上次发 KD 的时刻（续命计时）
@@ -1959,6 +1967,10 @@ class CombatFSM:
         # 挂进某个状态分支里就会出现「PATROLLING 时不喝」这种坑。IDLE 是「未接管」，
         # 那时不出手，用户自己玩的时候不该被脚本抢按键。
         self._maybe_potion(ws, ws.now or time.perf_counter())
+        # 自动按键跟状态机无关（哪一态都要按），同样在分支之前判；IDLE 已提前
+        # return 不抢按键。用 perf_counter 而不是 ws.now，免得血条/世界快照的
+        # 时间口径变化把周期带歪。
+        self._maybe_rapid(time.perf_counter())
         if self.state is BotState.PATROLLING:
             if self.mode == "hold":
                 self._t_hold(ws)
@@ -2090,6 +2102,72 @@ class CombatFSM:
             if self._atk_down:
                 self._atk_kd_t = 0.0
             return                              # 一拍最多喝一种，HP 已优先
+
+    # ---------------------------------------------------------------- 自动按键
+    def _rapid_delay(self, base_sec: float) -> float:
+        """一次自动按键的实际间隔（秒）= 设定整数秒 + 均匀随机 ±rapid_jitter_ms。
+
+        2026-12-16 用户口径：「在用户设置的时间基础之上在后台给予设置时间的
+        正负 10000 毫秒的随机延迟」。每次重新抽，不是固定相位；结果夹到
+        >= rapid_min_ms（默认 1s），设定小于 10s 时负半区不会把间隔压成 0 连按。
+        """
+        ms = float(base_sec) * 1000.0 + random.uniform(-self.rapid_jitter_ms,
+                                                       self.rapid_jitter_ms)
+        return max(self.rapid_min_ms, ms) / 1000.0
+
+    def _maybe_rapid(self, now: float) -> None:
+        """自动按键 1~4（`action.rapid1~4` = {on, value(整数秒), key}）。
+
+        跟 `_maybe_potion` 同一原则：每拍现读 `cfg["action"]`，HUD 改完即生效
+        （不用重启）。`tap()` 走端侧原子 PRESS，不碰 `_held`，按住攻击键时
+        插一个普通键是安全的；修饰键不行（会冲 modifier 位图），同回血键一样
+        拒绝并打一行日志。
+
+        首次见到勾选（`_rapid_due` 没记录）**当拍先按一次**，方便确认键设对了；
+        之后每次按完重抽 `_rapid_delay(base)` 排下一拍。
+        """
+        if not isinstance(self._cfg, dict):
+            return
+        a = self._cfg.get("action")
+        if not isinstance(a, dict) or not a:
+            return
+        if getattr(self.driver, "paused", False):
+            return
+        for i in (1, 2, 3, 4):
+            name = "rapid%d" % i
+            c = a.get(name)
+            if not isinstance(c, dict) or not c.get("on"):
+                self._rapid_due.pop(name, None)
+                continue
+            key = str(c.get("key") or "").strip()
+            if not key:
+                continue
+            if self._is_modifier(key):
+                if name not in self._rapid_warn:
+                    self._rapid_warn.add(name)
+                    self.log("[连发] %s 键 %r 是修饰键（Shift/Ctrl/Alt 一类），"
+                             "端侧 PRESS 会覆盖 modifier 位图 → 不接" % (name, key))
+                continue
+            try:
+                base = float(c.get("value") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if base <= 0.0:
+                continue
+            due = self._rapid_due.get(name)
+            if due is None:
+                due = now                       # 首次勾选：当拍按一次
+            if now < due:
+                continue
+            delay = 0.0
+            try:
+                self.driver.tap(key)
+            except Exception as e:
+                self.log("[连发] %s 按键失败: %s" % (name, e))
+            delay = self._rapid_delay(base)
+            self._rapid_due[name] = now + delay
+            self.log("[连发] %s 按 %s，下次 %.1fs 后（设定 %gs ± %gs 随机）"
+                     % (name, key, delay, base, self.rapid_jitter_ms / 1000.0))
 
     def _watch_floor(self, ws: WorldState) -> None:
         """掉层观测（2026-12-12）：用户亲眼看到人被顶下平台，但日志里一点痕迹都没有。

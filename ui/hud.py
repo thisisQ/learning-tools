@@ -49,7 +49,7 @@ import numpy as np
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QEvent, QObject, QRect, QPoint
 from PySide6.QtGui import (QImage, QPixmap, QFont, QColor, QPainter, QPen,
-                           QDoubleValidator, QCursor)
+                           QDoubleValidator, QIntValidator, QCursor)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel,
                               QVBoxLayout, QHBoxLayout, QGridLayout, QPlainTextEdit,
                               QPushButton, QCheckBox, QFrame, QSizePolicy,
@@ -1390,9 +1390,10 @@ class TemplatePanel(QWidget):
 # ---------------------------------------------------------------------- 自动动作
 # 主页「自动动作」区。**回血/回蓝已接入逻辑层**（2026-12-12，见 core/hpbar.py 与
 # CombatFSM._maybe_potion）：勾选、阈值、按键落进 config 的 action 段后，战斗线程每拍
-# 按底部血条读数决定要不要喝。四个「连发」仍然只有界面、不接逻辑。
-# 注意改动即时生效：_maybe_potion 每拍现读 `cfg["action"]`，这个面板直接改内存里那份
-# `self.cfg`，所以拉阈值/换键不用重启 HUD（改本文件才要重启）。
+# 按底部血条读数决定要不要喝。四个「自动按键」也已接入（2026-12-16，见
+# CombatFSM._maybe_rapid）：间隔填**整数秒**，后台每次在设定时间上加 ±10000ms 随机。
+# 注意改动即时生效：_maybe_potion / _maybe_rapid 每拍现读 `cfg["action"]`，这个面板
+# 直接改内存里那份 `self.cfg`，所以拉阈值/换键不用重启 HUD（改本文件才要重启）。
 _KEY_LABEL = {
     "ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "ralt": "RAlt", "space": "Space",
     "enter": "Enter", "esc": "Esc", "tab": "Tab", "backspace": "Backspace",
@@ -1595,7 +1596,7 @@ def make_skill_combo(cfg: Optional[dict] = None) -> QComboBox:
 
 
 class AutoActionPanel(QWidget):
-    """05 §2 之外的补给/连发动作：回血/回蓝已接逻辑，连发未接。"""
+    """05 §2 之外的补给/自动按键：回血/回蓝/自动按键1~4 都已接逻辑。"""
 
     skill_changed = Signal(str)      # 选中的技能ID（空 = 未选）
 
@@ -1610,7 +1611,7 @@ class AutoActionPanel(QWidget):
         t = QLabel("自动动作")
         t.setStyleSheet("color:#9a9a9a;font-size:11px;")
         head.addWidget(t)
-        hint = QLabel("回血回蓝已接入 · 连发未接")
+        hint = QLabel("回血回蓝/自动按键已接入 · 自动按键含 ±10s 随机")
         hint.setStyleSheet("color:#6f6f6f;font-size:10px;")
         head.addWidget(hint)
         head.addStretch(1)
@@ -1659,14 +1660,15 @@ class AutoActionPanel(QWidget):
 
         # (键, 行名, 类型, 默认值, 默认按键)
         # 回血/回蓝 = 10% 步进的下拉（不要 SPinBox 的上下箭头）；
-        # 自动按键 = 直接输入秒数（同样不要上下箭头）
+        # 自动按键 = 直接输入**整数秒**（同样不要上下箭头，2026-12-16 用户拍板
+        #   「时间输入为整数，不要有小数」；随机延迟在后台 CombatFSM._maybe_rapid 加）
         specs = (
             ("hp", "自动回血", "pct", 70, "3"),
             ("mp", "自动回蓝", "pct", 50, "4"),
-            ("rapid1", "自动按键1", "sec", 1.0, "ctrl"),
-            ("rapid2", "自动按键2", "sec", 1.0, ""),
-            ("rapid3", "自动按键3", "sec", 1.0, ""),
-            ("rapid4", "自动按键4", "sec", 1.0, ""),
+            ("rapid1", "自动按键1", "sec", 1, "ctrl"),
+            ("rapid2", "自动按键2", "sec", 1, ""),
+            ("rapid3", "自动按键3", "sec", 1, ""),
+            ("rapid4", "自动按键4", "sec", 1, ""),
         )
         W_VAL = 66          # 值框统一宽：「70%」下拉的文字区要 36px，62 会裁 2px
         for row, (k, name, kind, dv, dkey) in enumerate(specs):
@@ -1687,14 +1689,16 @@ class AutoActionPanel(QWidget):
                 grid.addWidget(cbv, row, 4)
                 self.val[k] = cbv
             else:
-                # 直接输入秒数（QLineEdit 没有上下箭头），合法范围 0.1~600 秒
+                # 直接输入整数秒（QLineEdit 没有上下箭头），合法范围 1~600 秒；
+                # QIntValidator 直接拒绝小数点和负号（打不进去，不是存盘时才截断）
                 ed = QLineEdit()
                 ed.setFont(QFont("Consolas", 9))
                 ed.setFixedWidth(W_VAL - 14)
-                ed.setText("%.1f" % dv)
-                ed.setValidator(QDoubleValidator(0.1, 600.0, 2, ed))
+                ed.setText(str(int(dv)))
+                ed.setValidator(QIntValidator(1, 600, ed))
                 ed.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                ed.setToolTip("按键间隔（秒）：直接输入，如 0.5 / 1 / 12 / 60")
+                ed.setToolTip("按键间隔（整数秒）：直接输入，如 1 / 12 / 60\n"
+                              "后台每次会自动加 ±10 秒（±10000ms）随机延迟")
                 grid.addWidget(ed, row, 4)
                 u = QLabel("秒")
                 u.setStyleSheet("color:#888;")
@@ -1761,13 +1765,13 @@ class AutoActionPanel(QWidget):
                             w.setCurrentIndex(i)
                 elif v is not None:
                     try:
-                        fv = float(v)
+                        iv = int(float(v) + 0.5)        # 兼容旧配置小数：四舍五入（round 是银行家舍入 2.5→2）
                     except (TypeError, ValueError):
-                        fv = 0.0
-                    # 0 是「输入框被清空」的上报值，不是合法间隔（validator 0.1~600），
+                        iv = 0
+                    # 0 是「输入框被清空」的上报值，不是合法间隔（validator 1~600），
                     # 载入时跳过，保留构造时的默认值。
-                    if fv > 0:
-                        w.setText("%.1f" % fv)
+                    if iv > 0:
+                        w.setText(str(iv))
                 apply_key(self.key[k], item.get("key"))
         finally:
             self._loading = False
@@ -1800,7 +1804,8 @@ class AutoActionPanel(QWidget):
 
     def state(self) -> Dict[str, dict]:
         """给以后接逻辑用：{'hp': {'on': True, 'value': 70.0, 'key': '3'}, ...
-        'fixed': {'atk': 'ctrl', 'jump': 'alt', 'dash': ''}}"""
+        'fixed': {'atk': 'ctrl', 'jump': 'alt', 'dash': ''}}
+        rapid1~4 的 value 是**整数秒**（int），不是 float。"""
         out = {}
         for k in self.chk:
             w = self.val[k]
@@ -1808,9 +1813,9 @@ class AutoActionPanel(QWidget):
                 v = float(w.currentData())
             else:
                 try:
-                    v = float(w.text().strip())
+                    v = int(w.text().strip())
                 except ValueError:
-                    v = 0.0                 # 输入框被清空时按 0 上报，接逻辑时必须判掉
+                    v = 0                   # 输入框被清空时按 0 上报，接逻辑时必须判掉
             out[k] = {"on": self.chk[k].isChecked(),
                       "value": v,
                       "key": combo_key(self.key[k])}

@@ -3418,6 +3418,7 @@ def selftest() -> int:
     _test_sweep_dwell(ck)
     _test_spawn_filter(ck)
     _test_potion(ck)
+    _test_rapid(ck)
     _test_patrol_align(ck)
     _test_no_floor_target(ck)
     _test_walk_gate(ck)
@@ -4272,6 +4273,73 @@ def _test_potion(ck) -> None:
     fsm4._maybe_potion(_ws(0.20), 400.0)
     ck(not d4.events, "回血键设成修饰键 → 不按", d4.events)
     ck(any("修饰键" in s for s in logs4), "并且打一行说明", logs4)
+
+
+def _test_rapid(ck) -> None:
+    """自动按键 1~4（2026-12-16 接入）：整数秒设定 + 后台 ±10000ms 随机延迟。"""
+    print("\n§4.2 自动按键：首次立按、间隔 = 设定 + ±10s、下限夹住、修饰键/暂停拒绝")
+
+    def _mk(rapid=None):
+        fsm, _box, d, _p = _mk_fsm()
+        fsm._cfg["action"] = {"rapid1": {"on": True, "value": 60, "key": "f9"}}
+        if rapid is not None:
+            fsm._cfg["action"].update(rapid)
+        logs: List[str] = []
+        fsm.log = logs.append
+        return fsm, d, logs
+
+    # 1) 首次勾选当拍按一次，之后排到 now + 50~70s
+    fsm, d, logs = _mk()
+    fsm._maybe_rapid(1000.0)
+    ck(d.seq() == [("tap", "f9")], "首次勾选当拍按一次", d.seq())
+    due = fsm._rapid_due["rapid1"]
+    ck(1050.0 <= due <= 1070.0, "下次排期 = 60s ± 10s（50~70s）", due - 1000.0)
+    ck(any("[连发] rapid1 按 f9" in x for x in logs), "按下有连发日志", logs)
+
+    # 2) 没到点不按；到点再按并重新抽间隔
+    fsm._maybe_rapid(due - 0.01)
+    ck(len(d.events) == 1, "未到点不按", d.events)
+    fsm._maybe_rapid(due + 0.0001)
+    ck(len(d.events) == 2 and d.seq()[-1] == ("tap", "f9"), "到点再按", d.events)
+    ck(50.0 <= fsm._rapid_due["rapid1"] - due <= 70.0,
+       "第二次排期同样 50~70s", fsm._rapid_due["rapid1"] - due)
+
+    # 3) 随机范围：60s 设定全部落在 50~70s，且两侧都能抽到
+    ds = [fsm._rapid_delay(60.0) for _ in range(400)]
+    ck(all(50.0 <= x <= 70.0 for x in ds), "60s 设定：样本全在 50~70s", (min(ds), max(ds)))
+    ck(min(ds) < 52.0 and max(ds) > 68.0, "±10s 两侧都抽到", (min(ds), max(ds)))
+
+    # 4) 设定 <10s 时负半区夹到下限 1s，不会出现负/零间隔连按
+    ds = [fsm._rapid_delay(1.0) for _ in range(300)]
+    ck(min(ds) >= 1.0 and max(ds) <= 11.0, "1s 设定：夹到 [1, 11]s", (min(ds), max(ds)))
+
+    # 5) 关掉后不再按并清排期
+    fsm._cfg["action"]["rapid1"]["on"] = False
+    fsm._maybe_rapid(2000.0)
+    ck("rapid1" not in fsm._rapid_due and len(d.events) == 2,
+       "关掉后不再按并清排期", fsm._rapid_due)
+
+    # 6) 修饰键不接（端侧 PRESS 会覆盖 modifier 位图）
+    fsm2, d2, logs2 = _mk({"rapid1": {"on": True, "value": 30, "key": "ctrl"}})
+    fsm2._maybe_rapid(100.0)
+    ck(not d2.events and any("修饰键" in x for x in logs2), "修饰键不按并提示", logs2)
+
+    # 7) 暂停期间不按，恢复后立刻补
+    fsm3, d3, _l3 = _mk()
+    d3.paused = True
+    fsm3._maybe_rapid(100.0)
+    ck(not d3.events, "paused 期间不按", d3.events)
+    d3.paused = False
+    fsm3._maybe_rapid(101.0)
+    ck(d3.seq() == [("tap", "f9")], "恢复后立刻补按", d3.seq())
+
+    # 8) value 0 / 空键不按
+    fsm4, d4, _l4 = _mk({"rapid1": {"on": True, "value": 0, "key": "f9"}})
+    fsm4._maybe_rapid(100.0)
+    ck(not d4.events, "value=0 不按", d4.events)
+    fsm5, d5, _l5 = _mk({"rapid1": {"on": True, "value": 30, "key": ""}})
+    fsm5._maybe_rapid(100.0)
+    ck(not d5.events, "空键不按", d5.events)
 
 
 # --------------------------------------------------------------------------- 日志

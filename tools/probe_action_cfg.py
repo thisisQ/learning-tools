@@ -47,6 +47,16 @@ def main() -> int:
        and s["mp"]["value"] == 50.0 and s["mp"]["key"] == "4",
        "回血 70%/3、回蓝 50%/4", "%s %s" % (s["hp"], s["mp"]))
     ck(all(not s[k]["on"] for k in ("hp", "mp", "rapid1")), "勾选默认全关")
+    # 2026-12-16：自动按键间隔必须整数秒，输入框不放小数点进去
+    ck(isinstance(s["rapid1"]["value"], int) and s["rapid1"]["value"] == 1,
+       "默认自动按键值 = 整数 1（不是 1.0）", repr(s["rapid1"]["value"]))
+    ed = p.val["rapid1"]
+    ck(ed.text() == "1" and ed.hasAcceptableInput(), "输入框默认显示 '1' 且合法", ed.text())
+    ed.setText("2.5")
+    ck(not ed.hasAcceptableInput(), "输入 '2.5' → validator 不认可（小数被拒）", ed.text())
+    ed.setText("0")
+    ck(not ed.hasAcceptableInput(), "输入 '0'（下界外）不认可", ed.text())
+    ed.setText("1")
 
     print("\n[2] 改一套非默认值 → state()")
     p.fixed["atk"].setCurrentText("shift")
@@ -56,15 +66,16 @@ def main() -> int:
     p.val["hp"].setCurrentIndex(i)
     apply_key(p.key["hp"], "5")
     p.chk["rapid1"].setChecked(True)
-    p.val["rapid1"].setText("2.5")
+    p.val["rapid1"].setText("3")
     apply_key(p.key["rapid1"], "f9")                # 手打键
     s1 = p.state()
     ck(s1["fixed"]["atk"] == "shift", "攻击键改成 shift", s1["fixed"]["atk"])
     ck(s1["fixed"]["dash"] == "x", "闪现手打成 x", s1["fixed"]["dash"])
     ck(s1["hp"]["on"] and s1["hp"]["value"] == 30.0 and s1["hp"]["key"] == "5",
        "回血 开/30%/5", str(s1["hp"]))
-    ck(s1["rapid1"]["value"] == 2.5 and s1["rapid1"]["key"] == "f9",
-       "自动按键1 2.5 秒/手打 f9", str(s1["rapid1"]))
+    ck(s1["rapid1"]["value"] == 3 and isinstance(s1["rapid1"]["value"], int)
+       and s1["rapid1"]["key"] == "f9",
+       "自动按键1 整数 3 秒/手打 f9", str(s1["rapid1"]))
 
     print("\n[3] 新面板 load_state(s1) → 值应一模一样")
     p2 = AutoActionPanel()
@@ -72,6 +83,13 @@ def main() -> int:
     s2 = p2.state()
     ck(s2 == s1, "state → load_state → state 完全相等",
        "%s\n        vs %s" % (s2, s1))
+
+    print("\n[3b] 旧配置小数（2.5）灌回 → 取整成整数秒显示")
+    p5 = AutoActionPanel()
+    p5.load_state({"rapid2": {"on": True, "value": 2.5, "key": "f9"}})
+    ck(p5.val["rapid2"].text() == "3" and p5.state()["rapid2"]["value"] == 3,
+       "2.5 → 3（四舍五入取整，输入框无小数点）",
+       "%r / %r" % (p5.val["rapid2"].text(), p5.state()["rapid2"]["value"]))
 
     print("\n[4] 空值不该写成列表第一项")
     p3 = AutoActionPanel()
