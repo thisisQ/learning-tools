@@ -59,8 +59,8 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-# (x0, y0, x1, y1) —— 客户区比例，见模块注释里的实测值
-EXP_ROI = (0.61201, 0.95182, 0.66764, 0.97005)
+# (x0, y0, x1, y1) —— 客户区比例；右边界留足余量以容纳 6~7 位经验 + 百分比
+EXP_ROI = (0.61201, 0.95182, 0.68500, 0.97005)
 
 # 括号前的具体经验值：`32379[23.35%]` → 32379。
 # **不再要求那个左括号存在**（2026-12-14 改）。状态栏里 `[` `]` 是**绿色**的，
@@ -104,6 +104,40 @@ def _prep(roi: np.ndarray, upscale: float, thresh: int) -> np.ndarray:
     return 255 - im
 
 
+_RE_PCT = re.compile(r"(\d+(?:[.,]\d+)?)\s*[%％/]")
+
+
+def parse_exp_detail(text: str) -> Tuple[Optional[float], Optional[float]]:
+    """同时解析经验数值与百分比（用于交叉校验真升级与 OCR 截断）。"""
+    if not text:
+        return None, None
+    norm = unicodedata.normalize("NFKC", str(text))
+    norm_num = norm.replace("，", ",").replace(".", ",")
+    exp_val: Optional[float] = None
+    for m in _RE_NUM.finditer(norm_num):
+        tail = norm_num[m.end():m.end() + 6]
+        if "%" in tail or "％" in tail:
+            continue
+        try:
+            v = float(m.group(0).strip(",").replace(",", ""))
+        except ValueError:
+            continue
+        if v > 0.0:
+            exp_val = v
+            break
+    pct_val: Optional[float] = None
+    for m in _RE_PCT.finditer(norm):
+        raw_p = m.group(1).replace(",", ".")
+        try:
+            pv = float(raw_p)
+        except ValueError:
+            continue
+        if 0.0 <= pv <= 100.0:
+            pct_val = pv
+            break
+    return exp_val, pct_val
+
+
 def parse_exp(text: str) -> Optional[float]:
     """从 OCR 文本里抠出经验数值。读不到 一律 None。
 
@@ -117,21 +151,24 @@ def parse_exp(text: str) -> Optional[float]:
     所以「第一个」就是它；万一连 `%` 也没读到（`56127 32.22`），也仍取左边那个。
     `0` 不算读数 —— 只可能是杂点（真升级后那一瞬时也不差这一拍）。
     """
-    if not text:
-        return None
-    text = unicodedata.normalize("NFKC", str(text))
-    text = text.replace("，", ",").replace(".", ",")
-    for m in _RE_NUM.finditer(text):
-        tail = text[m.end():m.end() + 6]
-        if "%" in tail or "％" in tail:
-            continue                     # 百分比里的整数/小数，不是经验
-        try:
-            v = float(m.group(0).strip(",").replace(",", ""))
-        except ValueError:
-            continue
-        if v > 0.0:
-            return v
-    return None
+    val, _ = parse_exp_detail(text)
+    return val
+
+
+def _looks_like_truncated(prev: float, val: float) -> bool:
+    """判断 val 是否像 prev 漏读末尾 1~5 位数字（如 231631->231, 313640->31, 264772->265）。"""
+    if prev < 100.0 or val <= 0.0 or val >= prev:
+        return False
+    s_prev = str(int(round(prev)))
+    s_val = str(int(round(val)))
+    if len(s_val) >= 2 and len(s_prev) > len(s_val) and s_prev.startswith(s_val):
+        return True
+    for k in (10.0, 100.0, 1000.0, 10000.0, 100000.0):
+        scaled = val * k
+        # 漏读末尾 k 倍后，scaled 往往落在 prev 的 ±2% 范围内（含进位 264772 -> 265*1000）
+        if abs(scaled - prev) <= max(50.0, prev * 0.02):
+            return True
+    return False
 
 
 def read_exp(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
@@ -141,15 +178,22 @@ def read_exp(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
     `engine` 可传入共享的 `RapidOCR` 实例（探针里反复调用时省掉 1~2s 的加载）。
     纯函数，不持有状态；线程与探针共用。
     """
+    val, _pct, text = read_exp_detail(frame, rect, upscale=upscale, thresh=thresh, engine=engine)
+    return val, text
+
+
+def read_exp_detail(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
+                    engine=None) -> Tuple[Optional[float], Optional[float], str]:
+    """读一帧里的 EXP 数值与百分比，返回 `(value|None, pct|None, raw_text)`。"""
     if frame is None or getattr(frame, "ndim", 0) != 3:
-        return None, ""
+        return None, None, ""
     h, w = frame.shape[:2]
     x0, y0, x1, y1 = _rect_px(rect, w, h)
     x0 = max(0, min(x0, w - 2)); x1 = max(x0 + 2, min(x1, w))
     y0 = max(0, min(y0, h - 2)); y1 = max(y0 + 2, min(y1, h))
     roi = frame[y0:y1, x0:x1]
     if roi.size == 0:
-        return None, ""
+        return None, None, ""
     if engine is None:
         from rapidocr_onnxruntime import RapidOCR
         engine = RapidOCR()
@@ -157,11 +201,12 @@ def read_exp(frame, rect=EXP_ROI, *, upscale: float = 2.0, thresh: int = 180,
     try:
         res, _ = engine(img)
     except Exception:
-        return None, ""
+        return None, None, ""
     if not res:
-        return None, ""
+        return None, None, ""
     text = " ".join(str(x[1]) for x in res)
-    return parse_exp(text), text
+    val, pct = parse_exp_detail(text)
+    return val, pct, text
 
 
 class ExpTracker:
@@ -191,6 +236,7 @@ class ExpTracker:
 
         self._submitted_t = 0.0       # 上次真正入队的时刻（节流用）
         self._cur: Optional[float] = None
+        self._cur_pct: Optional[float] = None
         self._pending: Optional[float] = None
         self._pending_kind = ""          # "jump" / "levelup"
         self._last_t: Optional[float] = None
@@ -323,17 +369,18 @@ class ExpTracker:
                 if self._engine is None:
                     from rapidocr_onnxruntime import RapidOCR
                     self._engine = RapidOCR()
-                val, raw = read_exp(frame, self.roi, upscale=self.upscale,
-                                    thresh=self.thresh, engine=self._engine)
+                val, pct, raw = read_exp_detail(frame, self.roi, upscale=self.upscale,
+                                                thresh=self.thresh, engine=self._engine)
             except Exception as e:      # 模型缺失/图像坏：只报一次，别每 3s 刷屏
                 self._warn_once("ocr", "[经验] OCR 不可用：%s" % e)
                 continue
             try:
-                self._accept(val, raw, active, now)
+                self._accept(val, raw, active, now, pct=pct)
             except Exception as e:
                 self._warn_once("acc", "[经验] 记账异常：%s" % e)
 
-    def _accept(self, val: Optional[float], raw: str, active: bool, now: float) -> None:
+    def _accept(self, val: Optional[float], raw: str, active: bool, now: float,
+                pct: Optional[float] = None) -> None:
         with self._lock:
             self._n_ocr += 1
             # 先记原文（2026-12-14 用户要求）：读不到时 tooltip 里的「原始：」
@@ -345,6 +392,7 @@ class ExpTracker:
                 return
             if self._cur is None:            # 首拍：只建基线，不记账
                 self._cur = val
+                self._cur_pct = pct
                 self._last_t = now
                 self._win.append((now, self._gain, self._active_s))
                 return
@@ -359,9 +407,17 @@ class ExpTracker:
             # 小游戏的画面，会把垃圾读数写进 `_cur`；而且只推 `_last_t` 也治不了根
             # —— 分子（跨断档的真实增长）还在，分母却变干净 → 效率虚高。
             # 这里分子分母一起丢：当前读数当新基线，该段既不计经验也不计时长。
+            truncated = _looks_like_truncated(prev, val)
+            pct_blocks_lvl = (pct is not None and (
+                pct >= 25.0 or (self._cur_pct is not None and pct >= self._cur_pct - 5.0)
+            ))
+
             if dt > self.gap_s:
+                if truncated or (val < prev * 0.5 and pct_blocks_lvl):
+                    self._n_reject += 1
+                    return
                 self._n_gap += 1
-                self._cur, self._last_t = val, now
+                self._cur, self._cur_pct, self._last_t = val, pct, now
                 self._pending, self._pending_kind = None, ""
                 self._win.append((now, self._gain, self._active_s))
                 if now - self._gap_log_t >= 30.0:
@@ -370,11 +426,9 @@ class ExpTracker:
                              "累计断档 %d 次）" % (dt, val, self._n_gap))
                 return
 
-            # 升级：经验条清零 → 这一拍不到上一拍的一半。旧口径是百分比才有的
-            # 「上一拍 >90% 且这一拍 <15%」，换成具体经验值后没有 0~100 这个域了。
-            # `val > 0` 是防 OCR 把整行读成 0：`prev>0 and 0 < prev*0.5` 恒真，
-            # 一拍 0 就能挂成升级候选（下面还有同向约束兜着，但源头就该拦住）。
-            levelup = (prev > 0 and val > 0 and val < prev * 0.5)
+            # 升级：经验条清零 → 这一拍不到上一拍的一半，且必须排除 OCR 漏读末尾数字与百分比未归零的情况。
+            levelup = (prev > 0 and val > 0 and val < prev * 0.5
+                       and not truncated and not pct_blocks_lvl)
             # 升级那一段的增量不可知（分母跨了等级），记 0 而不是硬凑。
             delta = 0.0 if levelup else (val - prev)
 
@@ -413,6 +467,8 @@ class ExpTracker:
                 self.log("[经验] 升级 +1（%.0f → %.0f）" % (prev, val))
 
             self._cur = val
+            if pct is not None:
+                self._cur_pct = pct
             self._last_t = now
             if not active:
                 # 暂停/测谎挂起：只更新当前值，时长与经验都不动

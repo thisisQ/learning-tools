@@ -39,6 +39,7 @@ import numpy as np
 
 from .matcher import _nan_to_neg1, find_peaks
 from . import playerstate, skills
+from .camera_prior import ScreenCameraPrior, _normalize_regions
 
 # --------------------------------------------------------------------------- 常量
 
@@ -784,6 +785,13 @@ class MainViewDetector:
         # 在 0.45x 粗搜里掉到 0.27，候选池里根本没有真身（2026-12-10 实测）。
         self._last_ok: Optional[Tuple[int, int]] = None
 
+        # ---- 移植自 player_localization_standalone：UI 排除区 + 镜头先验兜底
+        self.exclusion_regions = _normalize_regions(mc.get("exclusion_regions", ()))
+        self.prior_fallback = bool(mc.get("prior_fallback", True))
+        self.camera_prior = ScreenCameraPrior(max_anchor_age=float(mc.get("prior_max_age", 3.0)))
+        self._world_hint: Optional[dict] = None
+        self._prior_pkt: Optional[dict] = None
+
         ab = dict(mc.get("attack_box") or {})
         self.reach_x = int(ab.get("reach_x", 240))
         self.reach_y_up = int(ab.get("reach_y_up", 140))
@@ -917,6 +925,8 @@ class MainViewDetector:
                 # 缩放坐标 → 原图坐标
                 ox = (px - p.ox * scale) / scale
                 oy = (py - p.oy * scale) / scale
+                if self._in_exclusion(ox, oy, p.w, p.h):
+                    continue
                 votes.append((ox, oy, float(v), p.name,
                               int(round(p.w)), int(round(p.h))))
         return votes
@@ -991,6 +1001,20 @@ class MainViewDetector:
                                   full_only=True)
             if hit is not None:
                 return hit
+            if self._prior_pkt and self._prior_pkt.get("usable"):
+                px, py = self._prior_pkt["screen"]
+                feet_off = (nm.feet_offset_y if nm.mode == MODE_PLATE else nm.h - 45)
+                pred_ox = int(round(px - nm.w / 2.0))
+                pred_oy = int(round(py - feet_off))
+                if (self._last_ok is None
+                        or abs(pred_ox - self._last_ok[0]) > 16
+                        or abs(pred_oy - self._last_ok[1]) > 16):
+                    hit = self._local_hit(frame, gray, W / 2.0, H / 2.0,
+                                          float(np.hypot(W, H)),
+                                          pad=self.local_first_pad, tag="local",
+                                          full_only=True, origin=(pred_ox, pred_oy))
+                    if hit is not None:
+                        return hit
 
         # 到这里才真正需要整帧灰度（粗搜要 resize 全图）：视图就地落成数组
         gray = gray.full() if isinstance(gray, _GrayLazy) else gray
@@ -1089,8 +1113,9 @@ class MainViewDetector:
 
     def _local_hit(self, frame: np.ndarray, gray: np.ndarray,
                    cx_screen: float, cy_screen: float, diag: float,
-                   pad: int, tag: str, full_only: bool = False) -> Optional[dict]:
-        """在上一帧成功位置 ±pad 做 1:1 局部精检，返回名牌条目或 None。
+                   pad: int, tag: str, full_only: bool = False,
+                   origin: Optional[Tuple[int, int]] = None) -> Optional[dict]:
+        """在上一帧成功位置（或指定起点）±pad 做 1:1 局部精检，返回名牌条目或 None。
 
         两个调用方共用这一份几何/代价代码，只有搜索半径和部件策略不同：
 
@@ -1106,12 +1131,13 @@ class MainViewDetector:
           全帧粗搜走分区投票；在这条路上逐块补检等于把刚省下的 CPU 又烧回去。
           它的意义是「人还在这儿，省掉每帧全帧粗搜」，不是救命，所以不救。
         """
-        if self._last_ok is None:
+        base = origin if origin is not None else self._last_ok
+        if base is None:
             return None
         nm = self.nametag
         H, W = gray.shape[:2]
-        bx = max(0, min(W - nm.w, int(self._last_ok[0])))
-        by = max(0, min(H - nm.h, int(self._last_ok[1])))
+        bx = max(0, min(W - nm.w, int(base[0])))
+        by = max(0, min(H - nm.h, int(base[1])))
         order = ([nm.full_part] if nm.full_part is not None else [])
         if not full_only:
             order += [p for p in nm.parts if p is not nm.full_part]
@@ -1126,6 +1152,8 @@ class MainViewDetector:
             return None
         x = max(0, min(W - nm.w, sx))
         y = max(0, min(H - nm.h, sy))
+        if self._in_exclusion(x, y, nm.w, nm.h):
+            return None
         patch = frame[y:y + nm.h, x:x + nm.w]
         ratio = nm.color_ratio(patch) if patch.size else 0.0
         (pcx, pcy), _bbox, _feet = nm.geometry(x, y)
@@ -1246,6 +1274,84 @@ class MainViewDetector:
             return None, 0.0                    # 旧 v7 无方向类也走这条：没方向就没分数
         return d, float(yp.get("dir_score", 0.0))
 
+    def _in_exclusion(self, x: float, y: float, w: int, h: int) -> bool:
+        """判断候选框中心是否落在配置的 UI/组队排除区内。"""
+        if not self.exclusion_regions:
+            return False
+        cx = x + w * 0.5
+        cy = y + h * 0.5
+        for rx, ry, rw, rh in self.exclusion_regions:
+            if rx <= cx <= rx + rw and ry <= cy <= ry + rh:
+                return True
+        return False
+
+    def update_world_hint(self, world_pos: Optional[Tuple[float, float]], now: float,
+                          frame_shape: Optional[Tuple[int, ...]] = None,
+                          steps: Tuple[float, float] = (16.0, 16.0),
+                          map_id: Optional[int] = None,
+                          horizontal_moving: bool = False,
+                          player_result: Optional[MainViewResult] = None) -> None:
+        """由引擎在 WorldCoord.solve 后喂入本帧世界坐标，校准或准备下一帧镜头先验。"""
+        self._world_hint = {
+            "world": world_pos,
+            "ts": float(now),
+            "steps": tuple(steps),
+            "map_id": map_id,
+            "horizontal_moving": bool(horizontal_moving),
+        }
+        if (player_result is not None and player_result.player_found
+                and player_result.player_pos is not None
+                and player_result.feet_y is not None
+                and getattr(player_result, "source", "nametag") in ("nametag", "yolo")
+                and frame_shape is not None):
+            self.camera_prior.confirm_visual(
+                (player_result.player_pos[0], player_result.feet_y),
+                now,
+                frame_shape,
+                world_pos=world_pos,
+                steps=steps,
+            )
+
+    def _prior_player(self, shape: Tuple[int, ...], now: float) -> Optional[dict]:
+        """视觉匹配全部丢失时，尝试使用镜头先验推算的脚底位置兜底。"""
+        pkt = self._prior_pkt
+        if not pkt or not pkt.get("usable"):
+            return None
+        px, py = pkt["screen"]
+        fh, fw = int(shape[0]), int(shape[1])
+        cx = max(0, min(fw - 1, int(round(px))))
+        feet = max(0, min(fh - 1, int(round(py))))
+        pos, bbox, f2 = self._body_from_yolo(cx, feet)
+        return {"pos": pos, "bbox": bbox, "feet": f2, "score": 0.0,
+                "box": None, "prior": pkt}
+
+    def _update_prior_on_frame(self, gray: _GrayLazy, frame_shape: Tuple[int, ...], now: float) -> None:
+        if not self.prior_fallback:
+            self._prior_pkt = None
+            return
+        if self.camera_prior.visual_at is None:
+            self._prior_pkt = None
+            return
+        pbox = self.last.player_bbox if (self.last and self.last.player_found) else None
+        f_valid, f_delta, f_qual = self.camera_prior.observe_frame(
+            gray.full(), now, player_box=pbox, exclusion_regions=self.exclusion_regions
+        )
+        hint = self._world_hint
+        wpos = None
+        steps = (16.0, 16.0)
+        map_id = None
+        h_moving = False
+        if hint is not None and (now - float(hint.get("ts", 0.0))) <= 0.25:
+            wpos = hint.get("world")
+            steps = hint.get("steps", (16.0, 16.0))
+            map_id = hint.get("map_id")
+            h_moving = bool(hint.get("horizontal_moving", False))
+        self._prior_pkt = self.camera_prior.predict(
+            now, frame_shape, world_pos=wpos, steps=steps,
+            flow_delta=f_delta, flow_valid=f_valid, flow_quality=f_qual,
+            map_id=map_id, horizontal_moving=h_moving,
+        )
+
     # ---------------- 主入口
     def detect(self, frame: np.ndarray, now: Optional[float] = None) -> MainViewResult:
         t0 = time.perf_counter()
@@ -1264,6 +1370,7 @@ class MainViewDetector:
         # 2026-12-14：整帧 cvtColor 改成按需（`_GrayLazy`）。局部快路径只碰名牌
         # 周围一小片，走全帧粗搜时 `_find_nametag` 里才 `full()` 付这一次。
         gray = _GrayLazy(frame)
+        self._update_prior_on_frame(gray, frame.shape, t)
 
         # backend=yolo：完全不跑名字牌（省掉一次全图模板搜索）。
         # 位置精度会掉到 YOLO 批次频率（CPU 约 5Hz），属于对照实验档，
@@ -1271,8 +1378,18 @@ class MainViewDetector:
         if self.backend == "yolo":
             yp = self._yolo_player(t)
             if yp is not None:
+                self.camera_prior.confirm_visual(
+                    (yp["pos"][0], yp["feet"]), t, frame.shape,
+                    world_pos=(self._world_hint.get("world") if self._world_hint and (t - self._world_hint["ts"]) <= 0.25 else None),
+                    steps=(self._world_hint.get("steps", (16.0, 16.0)) if self._world_hint else (16.0, 16.0)),
+                )
                 return self._assemble(res, yp["pos"], yp["bbox"], yp["feet"],
                                       t, t0, None, yp["box"])
+            if self.prior_fallback:
+                pr = self._prior_player(frame.shape, t)
+                if pr is not None:
+                    return self._assemble(res, pr["pos"], pr["bbox"], pr["feet"],
+                                          t, t0, None, None, source_override="prior")
             return self._miss(res, t, t0, "yolo 无主角色框")
 
         found = self._find_nametag(frame, gray)
@@ -1282,13 +1399,28 @@ class MainViewDetector:
             if self.backend == "hybrid":
                 yp = self._yolo_player(t)
                 if yp is not None:
-                        return self._assemble(res, yp["pos"], yp["bbox"], yp["feet"],
+                    self.camera_prior.confirm_visual(
+                        (yp["pos"][0], yp["feet"]), t, frame.shape,
+                        world_pos=(self._world_hint.get("world") if self._world_hint and (t - self._world_hint["ts"]) <= 0.25 else None),
+                        steps=(self._world_hint.get("steps", (16.0, 16.0)) if self._world_hint else (16.0, 16.0)),
+                    )
+                    return self._assemble(res, yp["pos"], yp["bbox"], yp["feet"],
                                           t, t0, None, yp["box"])
+            if self.prior_fallback:
+                pr = self._prior_player(frame.shape, t)
+                if pr is not None:
+                    return self._assemble(res, pr["pos"], pr["bbox"], pr["feet"],
+                                          t, t0, None, None, source_override="prior")
             return self._miss(res, t, t0)
 
         pos, bbox, feet = self.nametag.geometry(found["box"][0], found["box"][1])
         # 记名牌左上角（不是 player_pos）：兜底精检的坐标口径就是它
         self._last_ok = (int(found["box"][0]), int(found["box"][1]))
+        self.camera_prior.confirm_visual(
+            (pos[0], feet), t, frame.shape,
+            world_pos=(self._world_hint.get("world") if self._world_hint and (t - self._world_hint["ts"]) <= 0.25 else None),
+            steps=(self._world_hint.get("steps", (16.0, 16.0)) if self._world_hint else (16.0, 16.0)),
+        )
         return self._assemble(res, pos, bbox, feet, t, t0, found)
 
     def _miss(self, res: MainViewResult, t: float, t0: float,
@@ -1312,7 +1444,8 @@ class MainViewDetector:
     def _assemble(self, res: MainViewResult,
                   pos, bbox, feet, t: float, t0: float,
                   found: Optional[dict] = None,
-                  yolo_box=None) -> MainViewResult:
+                  yolo_box=None,
+                  source_override: Optional[str] = None) -> MainViewResult:
         """两条定位路径（名字牌 / YOLO）共用的后段：朝向 → 攻击盒 → 结果装配。
 
         `found` 为 None 表示这帧的定位来自 YOLO：`feature_bbox` / 投票诊断留空，
@@ -1350,10 +1483,14 @@ class MainViewDetector:
             res.cand_parts = "+".join(found["parts"])
             res.rescued = found["parts"] == ("prev",)
         else:
-            res.source = "yolo"
-            res.template_score = 1.0
-            if yolo_box:
-                res.nametag_box = tuple(yolo_box)
+            res.source = source_override or "yolo"
+            if res.source == "prior":
+                res.rescued = True
+                res.template_score = 0.0
+            else:
+                res.template_score = 1.0
+                if yolo_box:
+                    res.nametag_box = tuple(yolo_box)
         res.proc_time_ms = (time.perf_counter() - t0) * 1000
         self.last = res
         return res

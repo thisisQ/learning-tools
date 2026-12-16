@@ -724,6 +724,7 @@ class MobTracker:
                     st["drop"] = 1
                     break
                 if (best.track_id != c.track_id
+                        and not (c.is_in_attack_range and not best.is_in_attack_range)
                         and _score(best) > _score(c) + margin):
                     st["preempt"] = 1
                     break

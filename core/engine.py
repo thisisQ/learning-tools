@@ -799,6 +799,17 @@ class VisionEngine:
             self.cache["pos"] = ((wpos.x, wpos.y)
                                 if (wpos is not None and getattr(wpos, "confident", False))
                                 else None)
+            try:
+                _w_hint = ((float(wpos.x), float(wpos.y))
+                           if (wpos is not None and getattr(wpos, "confident", False))
+                           else None)
+                self.mv.update_world_hint(
+                    _w_hint, t, frame.shape,
+                    map_id=self.mapid,
+                    player_result=res,
+                )
+            except Exception:
+                pass
 
             # ---- 03 怪物：只扫本图会刷的怪种
             # 地图没认出来（刚登录/刚切图）就不扫，等 OCR 认定后下一帧自动开始。

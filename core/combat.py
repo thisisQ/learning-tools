@@ -1476,9 +1476,9 @@ class CombatFSM:
         # 转身被吞纠偏（2026-12-12 用户拍板）：按住超过 grace 后视觉仍报反方向
         # → 认定 face 键被收招硬直吞了，松键重转。0 = 关闭。
         try:
-            self.hold_turn_grace = max(0.0, float(cb.get("hold_turn_grace", 0.40)))
+            self.hold_turn_grace = max(0.0, float(cb.get("hold_turn_grace", 0.30)))
         except (TypeError, ValueError):
-            self.hold_turn_grace = 0.40
+            self.hold_turn_grace = 0.30
         try:
             self.hold_turn_retry = max(0, int(cb.get("hold_turn_retry_max", 2)))
         except (TypeError, ValueError):
@@ -1487,9 +1487,9 @@ class CombatFSM:
         # 用户 2026-12-12 实测长按下一刀 0.63~0.75s，取中间值。0 = 关闭等待
         # （退回「松键后下一拍立刻重按」的老行为）。
         try:
-            self.hold_swing_sec = max(0.0, float(cb.get("hold_swing_sec", 0.70)))
+            self.hold_swing_sec = max(0.0, float(cb.get("hold_swing_sec", 0.75)))
         except (TypeError, ValueError):
-            self.hold_swing_sec = 0.70
+            self.hold_swing_sec = 0.75
         # 位置安全门（2026-12-12 用户要求）：越界先松手走位，别当木桩。
         # 成对阈值 = 滞回，单阈值会在边界线上「松手→走回 1px→又按住」鬼畜。
         self.drift_break = float(cb.get("hold_drift_break", 120.0))
@@ -1504,6 +1504,9 @@ class CombatFSM:
         # 时间隔只有 57px，多退的 60px 全变成白走的路。1.3 → 143×1.3 = 186，
         # 间隔 43px，比坐标实测抖动（卷轴模式 2~4px）宽一个量级，够防抖。
         self.edge_resume_k = float(cb.get("hold_edge_resume_k", 1.3))
+        # 解除线至少比红区多留这么多 px（2026-12-16）：给一次 60~80px 的击退留缓冲，
+        # 不会再出现「回到安全区(186) 距红区(143) 只隔 43px、一撞又进红区」。
+        self.edge_resume_gap = float(cb.get("hold_edge_resume_gap", 80.0))
         if self.drift_resume >= self.drift_break:
             self.drift_resume = self.drift_break * 0.5
             self.log("[位置] hold_drift_resume(%.0f) ≥ break(%.0f)，无滞回，按 ½ 处理"
@@ -1532,10 +1535,9 @@ class CombatFSM:
         # 上一拍回撤没到位时记下目标（2026-12-14）。下一拍遇到同一目标就先跳一步：
         # 被怪顶着走实测只有 43px/s（1.5s 只走 65px），纯走路两拍都追不上。
         self._retreat_miss_target = None
-        # 这一次「进红区 → 解除」的撤退序列里已经跳过没有（2026-12-14）。
-        # 只允许跳一次：跳完还没到位说明不是「被怪顶住」而是别的原因（窄台、
-        # 另一侧有墙），继续跳只会一路弹到平台另一头。
-        self._hop_used = False
+        # 上一次回撤跳脱身的时刻（2026-12-16）：从「一圈只许跳一次」改成 1.5s 冷却。
+        # 被怪一路顶着连续超时还能再跳，不再被单次锁死；回到安全区清零。
+        self._hop_ts = -1e9
         self._floor_last = None         # 掉层观测：(platform_id, y) 上一拍
         # 掉层日志的落差门限（2026-12-12）：原来是 16px（一格），可 101030404 这张图
         # **相邻台层距就是 32px**（实测 P1→P2 34、P2→P3 35、P5→P6 32）—— 也就是每次
@@ -1575,6 +1577,7 @@ class CombatFSM:
         # 不能在 `_release_attack()` 里清，否则重转后清零 = 无限重试。
         self._atk_turn_retry = 0
         self._atk_miss_exit = 0         # hold：缺帧退态次数（判 _ATK_MISS_N 够不够）
+        self._swing_busy_until = 0.0    # 上一刀客户端动作预计播完时刻，防止硬直尾期发 face 被吞
         self._atk_held_sum = 0.0        # hold：累计按住时长（秒）
         # 放键原因计数（2026-12-12 用户要求「区分 box_empty / out_of_anchor / plat_edge」）。
         # 统一在 `_release_attack(reason)` 里累加，不散在各出口 —— 否则迟早漏一处。
@@ -1773,8 +1776,12 @@ class CombatFSM:
         # 「出盒」分支同样（先 `_release_attack("出盒")`，`enter` 再松一次）。
         # 60s 汇总里的 `松手` 因此长期虚高，两类原因各多记一份，看不出真实占比。
         was_down = self._atk_down
+        now_rel = time.perf_counter()
         if was_down and self._atk_t0 > 0.0:
-            self._atk_held_sum += max(0.0, time.perf_counter() - self._atk_t0)
+            self._atk_held_sum += max(0.0, now_rel - self._atk_t0)
+            left = min(0.20, self._swing_left(now_rel))
+            if left > 0.0:
+                self._swing_busy_until = max(self._swing_busy_until, now_rel + left)
         if reason and was_down:
             # 原因计数（2026-12-12 用户要求）：跑一轮就能看出角色是因为怪死光了
             # 松手，还是被撞到边界才优先走位。
@@ -2062,7 +2069,10 @@ class CombatFSM:
         # 既不回撤、也不打怪、也不巡逻，一直愣到 stuck 3.5s 才脱困。
         if self._retreat_from_edge(ws, node):
             return True
-        return bool(strict)
+        # 只要 platform_node 有效（node 非 None）：回撤 1.5s 超时也死死拦在门外、继续下一拍回撤，
+        # 不让状态机跌回 ATTACKING 原地挨顶（2026-12-16）。只有 node is None（解不出平台）才
+        # 按 strict 放行，防卡死。
+        return bool(strict) or (node is not None)
 
     def _t_patrol(self, ws: WorldState) -> None:
         # 位置安全门先行（2026-12-14）：**不管盒里有没有怪**都要判。
@@ -2652,9 +2662,17 @@ class CombatFSM:
             # `facing_vis` 是视觉**连续确认**后才写的（FacingEngine.visual_note 的
             # `visual_stable` 帧数门），不是「我们刚发的键的回显」，可以当事实用。
             # 只有方向相反、或视觉一次都没确认过（0）时才发转身键兜底。
+            # 只有「本轮攻击内已经面对 want 且视觉也确认一致」时才跳过转身键；
+            # 刚进入 ATTACKING（_faced is None）时必须发一次 face(want)，防止陈旧/冻结的
+            # facing_vis（如大量「中」背面帧）导致跳过转身并无限背身空挥。
             want_dir = 1 if want == "right" else -1
             vis = int(getattr(ws, "facing_vis", 0) or 0)
-            if vis != want_dir:
+            already_faced = (self._faced is not None and self._faced[0] == want and vis == want_dir)
+            if not already_faced:
+                if now < self._swing_busy_until:
+                    self.attack_cd_until = max(self.attack_cd_until,
+                                               self._swing_busy_until + self.turn_wait)
+                    return
                 if not self.motion.face(want):
                     self._faced = None
                     self._strikes += 1
@@ -2777,8 +2795,8 @@ class CombatFSM:
         if self._pos_guard:
             if back:
                 self._pos_guard = False
-                # 退出危险区才允许下一次撤退再跳（2026-12-14）
-                self._hop_used = False
+                # 退出危险区后重置跳脱身冷却（2026-12-16）
+                self._hop_ts = -1e9
                 self.log("[位置] 回到安全区（%s），可以重新开打" % detail)
         elif out:
             self._pos_guard = True
@@ -2823,10 +2841,11 @@ class CombatFSM:
         # 取不到射程（技能库缺失）才退回写死的 edge_break，正常路径不走这里
         base = reach * self.edge_reach_k if reach > 0.0 else self.edge_break
         brk = min(base, 0.30 * w)
+        want_rsm = max(brk * self.edge_resume_k, brk + self.edge_resume_gap)
         if reach > 0.0:
-            rsm = min(brk * self.edge_resume_k, 0.45 * w)
+            rsm = min(want_rsm, 0.45 * w)
         else:
-            rsm = min(max(self.edge_resume, brk * self.edge_resume_k), 0.45 * w)
+            rsm = min(max(self.edge_resume, want_rsm), 0.45 * w)
         if rsm <= brk + 2.0:          # 极窄台（<20px）兜底，别让 break ≥ resume
             rsm = brk + 2.0
         return max(4.0, brk), rsm
@@ -2885,13 +2904,20 @@ class CombatFSM:
             #   ③ 内侧还有 80px 富余 —— 跳完会再往前飞 60，另一侧边缘撞不得。
             ti = round(target)
             prev = self._retreat_miss_target
-            if (prev is not None and abs(ti - prev) <= 24.0
-                    and abs(target - px) >= 60.0):
+            margin_now = min(d_lo, d_hi)
+            need_hop = (
+                (prev is not None and abs(ti - prev) <= 24.0
+                 and abs(target - px) >= 60.0)
+                or (margin_now < 80.0 and abs(target - px) >= 40.0)
+            )
+            if need_hop:
                 far = float(node.x_max) if target > px else float(node.x_min)
                 room = abs(far - target)
-                if room >= 80.0 and not self._hop_used:
-                    self._hop_used = True
-                    self.log("[位置] 回撤跳一步（上一拍未到位，还差 %.0fpx）" % abs(target - px))
+                now_t = time.perf_counter()
+                if room >= 80.0 and (now_t - self._hop_ts) >= 1.5:
+                    self._hop_ts = now_t
+                    self.log("[位置] 回撤跳脱身（距边 %.0fpx，还差 %.0fpx）"
+                             % (margin_now, abs(target - px)))
                     self.motion.jump_step(
                         "right" if target > px else "left",
                         get_player_y=self.get_player_y,
@@ -2960,21 +2986,20 @@ class CombatFSM:
                 self._hold_log("atk_noplayer", "[打击] 跳过：玩家未定位（无攻击盒）")
             return
         t = ws.fresh_target()
-        # 1) 当拍真的在盒里 → 出手。`in_box_now` 用**当拍锚点**现算前盒/回身盒，
-        #    不再吃视觉线程 0.3s 前冻结的 bool（口径见 WorldState.in_box_now）。
+        # 1) 当拍真的在盒里 → 出手（与 can_reach 统一用 inset=0.0，避免进出攻击态来回抖动）。
         if t is not None and ws.in_box_now(t):
             self._atk_miss = 0          # 回到盒里：缺帧计数清零（hold 去抖用）
             want = self._dir_of(t)
             self._hold_tick(ws, t, want)
             return
-        # 2) 不在盒里 / 目标断档 → 退出（05 §2：范围失守立刻退出）。
-        #    驻留补刀已删（2026-12-11）：它只占 3% 的刀，却在「怪已死、锚点
-        #    外推贴边」时把刀补在空气上。
-        #
-        #    hold 模式下按 `hold_miss_frames` 决定几拍才退（默认 **1 = 当拍就退**，
-        #    2026-12-12 用户要求「怪死 / 盒内无怪立即松开」）。调大它是抗抖旋钮：
-        #    hold 断一次要 KU + face(30ms) + turn_wait(70ms) + KD，锚点单帧抖动
-        #    就会反复断 —— 实机遇到「怪没死就断按」把它改成 2~3（50~75ms）。
+        # 2) 怪已死 / 目标消失 → 立即松键退态，不留余帧续出下一刀空挥。
+        if t is None:
+            if self._atk_down:
+                self._atk_miss_exit += 1
+                self._release_attack("怪已死")
+            self.enter(BotState.PATROLLING)
+            return
+        # 3) 不在盒里 → 按 hold_miss_n 决定几拍退态
         self._atk_miss += 1
         if self._atk_miss < self.hold_miss_n:
             return

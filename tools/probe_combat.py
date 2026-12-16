@@ -1737,9 +1737,10 @@ def _test_states(ck: Check) -> None:
     # 期望值跟着技能表算，换技能不会变成假失败。
     _reach4 = fsmP.attack_reach_x()
     _exp_b4 = min(_reach4 * fsmP.edge_reach_k, 0.30 * 400.0)
-    # resume 也改成跟随 break（2026-12-14）：brk × edge_resume_k，再被 0.45×宽 收窄。
-    # 写死 200 是 brk 83 时代的值，brk 143 时多退的 60px 全是白走的路。
-    _exp_r4 = min(_exp_b4 * fsmP.edge_resume_k, 0.45 * 400.0)
+    # resume 跟着 break（2026-12-14）：brk × edge_resume_k，再被 0.45×宽 收窄；
+    # 2026-12-16 起再兜一条「至少 brk + edge_resume_gap(80)」给一次击退留余量。
+    _exp_r4 = min(max(_exp_b4 * fsmP.edge_resume_k,
+                      _exp_b4 + fsmP.edge_resume_gap), 0.45 * 400.0)
     ck(abs(_bP4 - _exp_b4) < 0.01 and abs(_rP4 - _exp_r4) < 0.01,
        "400 宽台生效 %.0f/%.0f（红区=射程%.0f×%.1f，resume=break×%.1f，都被 0.30/0.45×宽 收窄）"
        % (_exp_b4, _exp_r4, _reach4, fsmP.edge_reach_k, fsmP.edge_resume_k),
@@ -1872,8 +1873,9 @@ def _test_states(ck: Check) -> None:
     ck(fsmE2._edge_guard(_wsE, strict=False) is False,
        "解不出平台：巡逻放行（否则 _t_patrol 每拍被拦、愣到 stuck）", None)
 
-    # 回撤跳一步（2026-12-14 用户拍板）：被怪顶住时实测只有 43px/s，
-    # 1.5s 走不完 200px，用跑跳（横移 56~70px）补，但一次撤退只跳一次。
+    # 回撤跳脱身（2026-12-14 用户拍板 → 2026-12-16 改冷却式）：
+    # 原来一圈只许跳一次；现在极危区（距边 <80px）第一拍直接跳，其余走「上一拍未到位」，
+    # 两次跳之间 1.5s 冷却，被怪一路顶着还能继续跳；回到安全区冷却清零。
     fsmH, _bH, dH, _pH = _mk_fsm(attack_mode="hold")
     fsmH.log = lambda s: None
     fsmH.mode = "platform"
@@ -1889,17 +1891,45 @@ def _test_states(ck: Check) -> None:
     _tH = _rsmH + fsmH.retreat_pad
     ck(fsmH._retreat_from_edge(_wg(20.0, pid=13), _nH) is False,
        "回撤没走到位 → 返回 False（供 _edge_guard 决定是否放行巡逻）", _hops)
-    ck(_hops == [], "第一次回撤不跳（还没有失败记录）", _hops)
+    ck(_hops == ["right"],
+       "距边 20px < 80 极危 + 还差 %.0fpx → 第一拍直接跳脱身" % abs(_tH - 20.0), _hops)
     ck(fsmH._retreat_miss_target == round(_tH),
        "没到位时记下目标 %.0f 供下一拍判" % _tH, fsmH._retreat_miss_target)
     fsmH._retreat_from_edge(_wg(20.0, pid=13), _nH)
-    ck(_hops == ["right"],
-       "同目标 + 还差 %.0fpx（≥60）→ 起手往内侧跳一步" % abs(_tH - 20.0), _hops)
+    ck(_hops == ["right"], "冷却 1.5s 内不重复跳", _hops)
+    fsmH._hop_ts = time.perf_counter() - 2.0
     fsmH._retreat_from_edge(_wg(20.0, pid=13), _nH)
-    ck(_hops == ["right"], "一次撤退序列只跳一次（防一路弹到平台另一头）", _hops)
+    ck(_hops == ["right", "right"], "冷却 1.5s 过后可再跳（不再一圈锁一次）", _hops)
     fsmH._pos_guard = True
     fsmH._pos_blocked(_wg(_rsmH + 30.0, pid=13), _nH)
-    ck(fsmH._hop_used is False, "回到安全区 → 跳跃额度复位", fsmH._hop_used)
+    ck(fsmH._hop_ts == -1e9, "回到安全区 → 跳脱身冷却复位", fsmH._hop_ts)
+
+    # 距边 ≥80px 不在极危区：第一拍不跳（等上一拍未到位的记录）
+    fsmH2, _bH2, dH2, _pH2 = _mk_fsm(attack_mode="hold")
+    fsmH2.log = lambda s: None
+    fsmH2.mode = "platform"
+    fsmH2.anchor = None
+    fsmH2.topo = SimpleNamespace(_by_id={13: _nH})
+    _hops2: list = []
+    fsmH2.motion.jump_step = lambda d, **k: (_hops2.append(d), True)[1]
+    fsmH2.motion.walk_to_x = lambda tx, *a, **k: False
+    fsmH2._retreat_from_edge(_wg(100.0, pid=13), _nH)
+    ck(_hops2 == [], "距边 100px（≥80）+ 无失败记录 → 第一拍不跳", _hops2)
+    fsmH2._retreat_from_edge(_wg(100.0, pid=13), _nH)
+    ck(_hops2 == ["right"],
+       "同目标 + 还差 %.0fpx（≥60）→ 上一拍未到位后起手跳一步" % abs(_tH - 100.0), _hops2)
+
+    # 回撤超时但平台还在（node 非 None）：巡逻/逼近也不许放行，继续下一拍回撤
+    fsmG, _bG, dG, _pG = _mk_fsm(attack_mode="hold")
+    fsmG.log = lambda s: None
+    fsmG.mode = "platform"
+    fsmG.anchor = None
+    fsmG.topo = SimpleNamespace(_by_id={13: _nH})
+    fsmG.motion.jump_step = lambda d, **k: True
+    fsmG.motion.walk_to_x = lambda tx, *a, **k: False
+    fsmG._pos_guard = True
+    ck(fsmG._edge_guard(_wg(20.0, pid=13), strict=False) is True,
+       "回撤失败但 node 有效：巡逻/逼近也必须被拦（不再跌回攻击态挨顶）", None)
 
     # 窄台把 pad 夹住 → 目标落在**平台中心**；walk 差 12px 停下也必须解除守卫
     fsmZ, _bZ, dZ, _pZ = _mk_fsm(attack_mode="hold")

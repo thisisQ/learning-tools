@@ -38,7 +38,7 @@
   },
   "patrol": {
     "platforms": [
-      6
+      4
     ],
     "mode": "platform",
     "autostart": true,
@@ -57,7 +57,10 @@
     "dead": 0.5,
     "esc_thr": 0.07,
     "esc_hz": 5.0,
-    "esc_cooldown": 3.0
+    "esc_cooldown": 3.0,
+    "esc_template": "assets/btn_confirm_normal.png",
+    "save_replay": true,
+    "replay_delay_ms": 500
   },
   "skills": {
     "active": "melee"
@@ -82,9 +85,9 @@
   },
   "action": {
     "hp": {
-      "on": false,
-      "value": 70.0,
-      "key": ""
+      "on": true,
+      "value": 30.0,
+      "key": "pageup"
     },
     "mp": {
       "on": false,
@@ -118,6 +121,6 @@
     }
   },
   "log": {
-    "battle": false
+    "battle": true
   }
 }
