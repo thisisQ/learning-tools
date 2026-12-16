@@ -1391,6 +1391,8 @@ class CombatFSM:
         self._cfg = c
         self._reach_key = None                   # (技能ID, 技能表 mtime) → 缓存键
         self._reach_val = 0.0
+        self._inner_key = None                   # 同缓存键：当前技能内沿盲区 inner_x
+        self._inner_val = 0.0
         self.driver = driver
         self.motion = motion
         self.topo = topo
@@ -1490,6 +1492,20 @@ class CombatFSM:
             self.hold_swing_sec = max(0.0, float(cb.get("hold_swing_sec", 0.75)))
         except (TypeError, ValueError):
             self.hold_swing_sec = 0.75
+        # 贴脸/重叠拉距（2026-12-16 用户拍板）：前向技能内沿有近身盲区
+        #（枪连击 rb.x=-16、百裂拳 -20），且重叠时 |ax-px|≈0 左右锚点乱跳。
+        # 水平间距 < min_attack_gap() 时松键往背离怪一侧退到 min_attack_pull
+        #（35~45px）再打；平台边退无可退（夹进安全区后仍够不到 min_attack_dist）
+        # 时照常原地打，不硬退进红区。两次拉距至少间隔 min_attack_cd（0.8s）。
+        self.min_attack_dist = max(0.0, float(cb.get("min_attack_dist", 22.0)))
+        self.min_attack_pull = max(0.0, float(cb.get("min_attack_pull", 40.0)))
+        if self.min_attack_pull < self.min_attack_dist + 10.0:
+            self.min_attack_pull = self.min_attack_dist + 10.0
+        self.min_attack_cd = max(0.0, float(cb.get("min_attack_cd", 0.8)))
+        self._pull_cd_until = 0.0
+        # 换向死区（2026-12-16）：按住攻击时怪跨过 px 但仍在 ±turn_deadzone 内
+        # 不换向 —— 重叠时锚点抖 1~2px 会导致左右反复翻、原地背身空挥。
+        self.turn_deadzone = max(0.0, float(cb.get("turn_deadzone", 12.0)))
         # 位置安全门（2026-12-12 用户要求）：越界先松手走位，别当木桩。
         # 成对阈值 = 滞回，单阈值会在边界线上「松手→走回 1px→又按住」鬼畜。
         self.drift_break = float(cb.get("hold_drift_break", 120.0))
@@ -1728,6 +1744,92 @@ class CombatFSM:
         except Exception:
             return 0.0
 
+    def attack_inner_x(self) -> float:
+        """当前技能内沿盲区（px，解包 rb.x<0 取绝对值；拿不到 0）。"""
+        try:
+            from . import skills as _sk
+            sid = str((self._cfg.get("skills") or {}).get("active") or "")
+            key = (sid, _sk.stamp())
+            if self._inner_key != key:
+                self._inner_key = key
+                self._inner_val = float(_sk.geometry(self._cfg).get("inner_x") or 0.0)
+            return self._inner_val
+        except Exception:
+            return 0.0
+
+    def min_attack_gap(self) -> float:
+        """贴脸拉距的触发间距：配置下限与「技能内沿盲区+4px」取大者。"""
+        inner = self.attack_inner_x()
+        return max(self.min_attack_dist, inner + 4.0) if inner > 0.0 else self.min_attack_dist
+
+    def _within_turn_deadzone(self, ws: WorldState, t) -> bool:
+        """怪锚点距人物 x 是否仍在换向死区 `turn_deadzone` 内（缺坐标 → False）。"""
+        if self.turn_deadzone <= 0.0 or ws.player_xy is None or t is None:
+            return False
+        try:
+            ax, _ay = anchor_of(t)
+            return abs(float(ax) - float(ws.player_xy[0])) <= self.turn_deadzone
+        except (TypeError, ValueError):
+            return False
+
+    def _try_pull_close(self, ws: WorldState, t, now: float) -> bool:
+        """贴脸/重叠时松键后撤半步拉开距离（2026-12-16 用户拍板）。
+
+        返回 True = 这一拍已经处理（已松键并后撤 / 冷却中让出这一拍）；
+        False = 不需要拉，或贴台边退无可退 → 照常原地打。
+        """
+        gap_limit = self.min_attack_gap()
+        if gap_limit <= 0.0 or t is None:
+            return False
+        if ws.player_xy is None or ws.world_pos is None:
+            return False
+        ax, _ay = anchor_of(t)
+        px_s = float(ws.player_xy[0])
+        dx = float(ax) - px_s
+        gap = abs(dx)
+        if gap >= gap_limit:
+            return False
+        node = self.platform_node(self.platform_of(ws))
+        if node is None:
+            return False
+        brk, _rsm = self._edge_limits(node)
+        x_min, x_max = float(node.x_min), float(node.x_max)
+        safe = brk + 4.0                 # 只要求不踩进 `_edge_guard` 红区
+        lo, hi = x_min + safe, x_max - safe
+        if hi <= lo:
+            return False
+        px_w = float(ws.world_pos[0])
+        mob_w = px_w + dx
+        away = -1.0 if dx >= 0.0 else 1.0
+        target = mob_w + away * self.min_attack_pull
+        target = min(max(target, lo), hi)
+        new_gap = abs(target - mob_w)
+        # 夹进安全区后必须真的把距离拉开到触发线以上；否则算「退无可退」→ 原地打
+        if new_gap < max(gap + 8.0, gap_limit):
+            return False
+        if now < self._pull_cd_until:
+            # 冷却中：已按住维持连招（不打断）；尚未出手则让出这一拍，
+            # 避免刚后撤视觉还没刷新又贴脸起手空挥。
+            return not self._atk_down
+        self._pull_cd_until = now + self.min_attack_cd
+        if self._atk_down:
+            self._release_attack("太近拉距")
+        self._faced = None               # 马上要走动，旧的朝向事实作废
+        self._hold_log("pull_close",
+                       "[位置] 太近拉距：距怪 %.0fpx < %.0f → 后撤到 %.0fpx（目标x=%.0f）"
+                       % (gap, gap_limit, new_gap, target), every=0.5)
+        try:
+            self.motion.walk_to_x(
+                target, self.get_player_x,
+                tolerance=self.retreat_tol,
+                platform_bounds=(x_min, x_max),
+                timeout_sec=0.6,
+                stop_event=self.stop_event,
+                interrupt=None)
+        except Exception:
+            pass
+        return True
+
     def stop(self) -> None:
         try:
             self.motion.stop()
@@ -1779,7 +1881,9 @@ class CombatFSM:
         now_rel = time.perf_counter()
         if was_down and self._atk_t0 > 0.0:
             self._atk_held_sum += max(0.0, now_rel - self._atk_t0)
-            left = min(0.20, self._swing_left(now_rel))
+            # 2026-12-16：取完整剩余硬直，不再截断到 0.20s。截断时这一刀还剩
+            # 0.5s 就发下一次 face()，客户端还在收招 → 方向键被吞 → 背身空挥。
+            left = self._swing_left(now_rel)
             if left > 0.0:
                 self._swing_busy_until = max(self._swing_busy_until, now_rel + left)
         if reason and was_down:
@@ -2596,7 +2700,8 @@ class CombatFSM:
         # 干净必中的转身，比「先被吞 → 过 grace → 再重转」更快也更省额度。
         #
         # `hold_swing_sec = 0`（关掉等待）时 `wait` 为 0，退回老行为。
-        if self._atk_down and self._atk_dir != want:
+        if (self._atk_down and self._atk_dir != want
+                and not self._within_turn_deadzone(ws, t)):
             wait = self._swing_left(now)
             _from = self._atk_dir
             self._release_attack("换向")
@@ -2721,9 +2826,12 @@ class CombatFSM:
         # `lock_sec`(0.30) < `hold_refresh`(0.45)：只在续命时刷会留 0.15s 真空期，
         # 那段 `ws.facing` 交给视觉（毒模板恒 left）→ `in_box_now()` 用错朝向算前盒/
         # 回身盒 → 判成「怪出盒」→ 白断一次按。每拍刷的成本只是两句内存赋值。
+        _lock_want = (self._atk_dir
+                      if (self._atk_down and self._atk_dir in ("left", "right"))
+                      else want)
         if self.lock_facing is not None:
             try:
-                self.lock_facing(want, self.lock_sec)
+                self.lock_facing(_lock_want, self.lock_sec)
             except Exception:
                 pass
         self._report_hits(now)
@@ -2988,6 +3096,9 @@ class CombatFSM:
         t = ws.fresh_target()
         # 1) 当拍真的在盒里 → 出手（与 can_reach 统一用 inset=0.0，避免进出攻击态来回抖动）。
         if t is not None and ws.in_box_now(t):
+            # 贴脸/重叠先拉距再打（2026-12-16）；退无可退 / 冷却中返回 False 照常打
+            if self._try_pull_close(ws, t, now):
+                return
             self._atk_miss = 0          # 回到盒里：缺帧计数清零（hold 去抖用）
             want = self._dir_of(t)
             self._hold_tick(ws, t, want)

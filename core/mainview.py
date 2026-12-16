@@ -515,6 +515,10 @@ class FacingEngine:
         # 「视觉说人在左边」和「视觉哑火、current_facing 还是启动默认的 right」，
         # 否则朝左打怪会被误纠成每刀断两次按。
         self.vis_sure: Optional[str] = None
+        # 2026-12-16：`vis_sure` 的刷新时刻与有效期 —— 超过 ttl 没再收到非「中」
+        # 确认就归零，避免旧方向把吞键纠偏门堵死（`0` = 永不过期）。
+        self.vis_sure_ttl = max(0.0, float(c.get("visual_sure_ttl", 1.0)))
+        self._vis_sure_ts = 0.0
         self.vis_agree = 0                   # 批到手时与当时朝向相同（诊断口径）
         self.vis_flip = 0                    # 视觉真的改判了几次
         self.vis_split = 0                   # 盒子方向与信念方向不一致的帧数（诊断）
@@ -592,6 +596,9 @@ class FacingEngine:
         t = time.perf_counter()
         self.cmd_facing = d
         self._cmd_ts, self._vs_dir, self._vs_n = t, None, 0
+        # 2026-12-16：真换了方向键 → 之前的视觉确认作废，必须等新批次 YOLO 重认。
+        self.vis_sure = None
+        self._vis_sure_ts = 0.0
 
     def note_face(self, key: str, hold_sec: float = 0.03) -> None:
         """转身 tap 已经真发出去 → `cmd_facing` 立刻等于该方向，并锁住 tap 生效窗口。
@@ -606,6 +613,9 @@ class FacingEngine:
         if key in ("left", "right"):
             self._cmd_ts = time.perf_counter()
             self._vs_dir, self._vs_n = None, 0
+            # 2026-12-16：发了转身键，旧视觉确认立刻作废（防旧方向当铁证堵纠偏）。
+            self.vis_sure = None
+            self._vis_sure_ts = 0.0
             self.lock(key, float(hold_sec) + 0.05)
 
     # ---------------- 攻击盒朝向（2026-12-12 档 2：与信念完全对齐）
@@ -657,6 +667,13 @@ class FacingEngine:
         if d not in ("left", "right", "center"):
             return
         t = time.perf_counter() if now is None else float(now)
+        # 2026-12-16：超时没刷新 → 旧确认归零；连击计数也一起清（防隔很久的
+        # 同一方向只用一批就凑满 stable）。
+        if (self.vis_sure is not None and self.vis_sure_ttl > 0.0
+                and (t - self._vis_sure_ts) > self.vis_sure_ttl):
+            self.vis_sure = None
+            self._vis_sure_ts = 0.0
+            self._vs_dir, self._vs_n = None, 0
         self.vis_n += 1
         self.vis_cnt[d] = self.vis_cnt.get(d, 0) + 1
         if d != "center" and d == self.current_facing:
@@ -685,10 +702,21 @@ class FacingEngine:
         if self._vs_n < self.visual_stable:
             return
         self.vis_sure = d                            # 视觉确认了这个方向（给 05 层纠偏用）
+        self._vis_sure_ts = t
         if d != self.current_facing:
             self.vis_flip += 1
             self.current_facing = d
         self.confidence = max(self.confidence * 0.5, min(1.0, score))
+
+    def vis_sure_at(self, now: Optional[float] = None) -> Optional[str]:
+        """取视觉确认方向；距上次确认超过 `visual_sure_ttl` 视为过期归 None。"""
+        t = time.perf_counter() if now is None else float(now)
+        if (self.vis_sure is not None and self.vis_sure_ttl > 0.0
+                and (t - self._vis_sure_ts) > self.vis_sure_ttl):
+            self.vis_sure = None
+            self._vis_sure_ts = 0.0
+            self._vs_dir, self._vs_n = None, 0
+        return self.vis_sure
 
     def visual_stats(self, reset: bool = True) -> dict:
         """取走视觉朝向统计（默认清零，供 60s 汇总一行）。"""

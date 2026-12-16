@@ -111,11 +111,24 @@ def list_all(cfg: Optional[dict] = None) -> list:
     return out
 
 
+def _inner_gap(s: dict) -> float:
+    """前向技能的内沿盲区（px）：解包 `rb.x` 为负时取绝对值（如枪连击 -16）。"""
+    rb = s.get("rb")
+    if isinstance(rb, (list, tuple)) and rb:
+        try:
+            x = float(rb[0])
+        except (TypeError, ValueError):
+            return 0.0
+        if x < 0.0:
+            return -x
+    return 0.0
+
+
 def geometry(cfg: Optional[dict] = None, char_h: float = 55.0) -> dict:
     """算出攻击盒几何（**画面 px**，直接取表里的值，不做任何换算）。
 
     返回 dict：sid / name / job / kind / mode / raw / mp / reach_x /
-    reach_y_up / reach_y_down / behind_x / fallback
+    reach_y_up / reach_y_down / behind_x / inner_x / fallback
     """
     c = _conf(cfg)
     s = active(cfg) or one("melee", cfg)
@@ -127,7 +140,7 @@ def geometry(cfg: Optional[dict] = None, char_h: float = 55.0) -> dict:
             "sid": "", "name": "", "job": "", "kind": "兜底", "mode": "front",
             "raw": "库缺失", "mp": None,
             "reach_x": rx, "reach_y_up": up, "reach_y_down": dn,
-            "behind_x": 0, "fallback": True,
+            "behind_x": 0, "inner_x": 0.0, "fallback": True,
         }
     return {
         "sid": s.get("id", ""), "name": s.get("name", ""), "job": s.get("job", ""),
@@ -137,6 +150,7 @@ def geometry(cfg: Optional[dict] = None, char_h: float = 55.0) -> dict:
         "reach_y_up": _num(s, "reach_y_up", 60),
         "reach_y_down": _num(s, "reach_y_down", 20),
         "behind_x": _num(s, "behind_x", 0),
+        "inner_x": _inner_gap(s),
         "fallback": False,
     }
 

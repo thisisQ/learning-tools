@@ -947,6 +947,15 @@ class VisionEngine:
             except Exception as e:
                 self.log("[视] 锁敌异常: %s" % e)
 
+            # 2026-12-16：`vis_sure` 带 TTL（visual_sure_ttl），每帧按当前时刻取，
+            # 过期自动归 None；旧方向不再能把吞键纠偏门永久堵死。
+            _fe = getattr(self.mv, "facing", None)
+            try:
+                _vsure = (_fe.vis_sure_at(t)
+                          if _fe is not None and hasattr(_fe, "vis_sure_at")
+                          else getattr(_fe, "vis_sure", None))
+            except Exception:
+                _vsure = None
             self.cache["ws"] = WorldState(
                 now=t, player_xy=res.player_pos,
                 world_pos=((wpos.x, wpos.y) if (wpos is not None and getattr(wpos, "confident", False)) else None),
@@ -967,9 +976,8 @@ class VisionEngine:
                 # `res.facing_confidence` 不能用：它在锁期/背身时会被压到 0.5，
                 # 与「视觉有没有数据」无关。combat 的吞键纠偏只能用这一格，
                 # 否则朝左打怪时会把启动默认的 facing=1 当成「视觉说人在右边」。
-                facing_vis=(1 if getattr(getattr(self.mv, "facing", None), "vis_sure", None) == "right"
-                            else (-1 if getattr(getattr(self.mv, "facing", None), "vis_sure", None) == "left"
-                                  else 0)),
+                facing_vis=(1 if _vsure == "right"
+                            else (-1 if _vsure == "left" else 0)),
                 # 回身盒一起进 WorldState：战斗线程的 `in_box_now()` 要用它算
                 # 「转身就能打到」，否则身后那只会被当成出框（2026-12-11）。
                 attack_rect=to_rect(res.attack_box),

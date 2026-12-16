@@ -264,8 +264,11 @@ def _test_walk(ck: Check) -> None:
     h = []
     m3.dir_hook = lambda v: h.append(v)
     ok = m3.walk_to_x(60, p3.x_now, timeout_sec=2.0)   # 末段进入自动点按
-    ck(ok and len(h) > 5 and set(h[:-1]) == {1} and h[-1] == 0,
-       "点按期间意图方向恒为 +1，结束后归零（共 %d 次回调）" % len(h),
+    # 2026-12-10 release_dir 起无条件补发左右抬起（丢包保险）→ 收尾会连续回调 0，
+    # 只要求「非零回调恒为 +1」且最后归零。
+    _nz = [v for v in h if v != 0]
+    ck(ok and len(h) > 5 and set(_nz) == {1} and h[-1] == 0,
+       "点按期间意图方向恒为 +1，非收尾不归零（共 %d 次回调）" % len(h),
        (sorted(set(h)), h[-1:]))
 
     # 10) 05 §4.1：**有起跳线时容差作废**，只认过线。
@@ -316,7 +319,8 @@ def _test_walk(ck: Check) -> None:
     p7.frozen = True                        # 停在原地，只看按键状态
     m7.walk_to_x(40, p7.x_now, timeout_sec=0.5)
     ups = [e for e in d.events if e[1] == "up" and e[2] == "right"]
-    ck(len(ups) <= 1, "距目标 40px 不再点按（只剩收尾那一次松键）", ups)
+    ck(len(ups) <= 2,
+       "距目标 40px 不再点按（无周期松键，仅收尾 release_dir 的两记安全抬起）", ups)
 
     # 14) 最后 15px 仍然点按减速（普通走位 tol=18 时根本走不到这段，
     #     所以用精细对齐的 tol=8 验证：dx=10 落在 (8, 15) 区间）
@@ -666,26 +670,24 @@ def _test_states(ck: Check) -> None:
     ck(i_turn < 0 and i_hit < 0 and ("up", "ctrl") in seq,
        "怪在身后 + 已按住：当拍只松键，转身等这一刀播完", (seq[:4], i_turn, i_hit))
 
-    # 4) 怪消失（2026-12-11 第 2 条改语义）：**后摇内不重判**。
-    #    刚打完一刀、目标就消失 → 保持 ATTACKING 发呆，不发键、不退态；
-    #    后摇一过目标仍无 → 立刻回 PATROLLING。补刀驻留已删，绝不补刀。
+    # 4) 目标消失（2026-12-16 现行语义）：`_t_attack` 的 `t is None` 分支**当拍
+    #    松键退态**，不留余帧续出下一刀空挥；「目标还在但出盒」的单帧抖动才由
+    #    `hold_miss_frames` 去抖（§5.3 覆盖）。
+    box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0), facing=1,
+                           target=_tgt(is_in_attack_range=True), player_found=True)
+    fsm.attack_cd_until = 0.0
+    fsm._swing_busy_until = 0.0        # 模拟上一刀已播完（换向留下的后摇门清掉）
+    d.clear()
+    fsm.tick()
+    ck(fsm._atk_down is True, "目标消失前：盒里起手确实按住攻击键", fsm._atk_down)
     box["ws"] = WorldState(now=time.perf_counter(), player_xy=(100.0, 400.0),
                            target=None, player_found=True)
-    # hold 没有「后摇冻结」：目标消失后**连续 2 拍**盒里没怪才松手退态
-    # （`hold_miss_frames=2`，2026-12-14 用户拍板：单帧抖动不许断按）。
-    # 但换向/背身放弃会压 `attack_cd_until` 等这一刀播完 —— 那是真实存在的门，
-    # 先清掉它，验的才是「盒里没怪就退」这件事本身。
-    fsm.attack_cd_until = 0.0
-    fsm._atk_miss = 0
     d.clear()
-    fsm.tick()                          # 第 1 拍：抖一下，不退
-    # 这里不查 `_atk_down`：上一条「怪在身后 + 已按住」刚松过键，本来就是 False。
-    ck(fsm.state is BotState.ATTACKING,
-       "目标消失第 1 拍：抗抖不退态", fsm.state)
-    fsm.tick()                          # 第 2 拍：仍没怪 → 退态
+    fsm.tick()
     ck(fsm.state is BotState.PATROLLING,
-       "目标消失连续 2 拍 → 回 PATROLLING（hold 不等后摇）", fsm.state)
-    ck(fsm._atk_down is False, "退态前已放掉攻击键", fsm._atk_down)
+       "目标消失当拍 → 立即回 PATROLLING（不留余帧空挥）", fsm.state)
+    ck(fsm._atk_down is False and ("up", "ctrl") in d.seq(),
+       "退态时已放掉攻击键（发 KU）", d.seq()[:4])
 
     # 5) 同层远处怪 → APPROACHING
     d.clear()
@@ -919,6 +921,7 @@ def _test_states(ck: Check) -> None:
     #    2026-12-14 用户拍板：单帧抖动不许断按）。tap 那套「后摇冻结」在 hold 下不存在。
     fsmH.state = BotState.ATTACKING      # ③ 退到了 APPROACHING，先拉回来
     fsmH.attack_cd_until = 0.0
+    fsmH._swing_busy_until = 0.0         # 模拟上一刀已播完（③ 出框松键记的后摇门）
     boxH["ws"] = _ws_h(_tgt(anchor=(820, 440), distance=120))
     fsmH.tick()
     ck(fsmH._atk_down is True, "前置：起手后确实按着", fsmH._atk_down)
@@ -1284,6 +1287,10 @@ def _test_states(ck: Check) -> None:
     fsmV.lock_facing = lambda want, sec: None
     fsmV.state = BotState.ATTACKING
     fsmV.attack_cd_until = 0.0
+    # 2026-12-16：`already_faced` 还要求本轮起手已发过 face(want)（`_faced` 非空）；
+    # 刚进 ATTACKING 时 `_faced is None`，即使视觉同向也必须发一次（防冻结/背面帧
+    # 导致背身空挥）。这里预置 `_faced` 验「已 facing 后」才跳过转身。
+    fsmV._faced = ("right", time.perf_counter())
     boxV["ws"] = _ws_h(_tgt(is_in_attack_range=True, anchor=(820, 440), distance=120,
                             relative_direction="right"), facing=1, vis=1)
     dV.clear()
@@ -1300,6 +1307,22 @@ def _test_states(ck: Check) -> None:
        fsmV._faced)
     ck(_dtV < fsmV.turn_wait * 0.9,
        "同向起手不等 turn_wait（省 70ms）", "%.1fms" % (_dtV * 1000))
+
+    # 刚进 ATTACKING（`_faced is None`）：哪怕视觉说同向也必须先发一次 face，
+    # 否则冻结/背面「中」帧会把旧 `facing_vis` 当真、跳过转身 → 背身空挥。
+    fsmV2, boxV2, dV2, _pV2 = _mk_fsm()
+    fsmV2.log = lambda s: None
+    fsmV2.lock_facing = lambda want, sec: None
+    fsmV2.state = BotState.ATTACKING
+    fsmV2.attack_cd_until = 0.0
+    boxV2["ws"] = _ws_h(_tgt(is_in_attack_range=True, anchor=(820, 440), distance=120,
+                             relative_direction="right"), facing=1, vis=1)
+    dV2.clear()
+    fsmV2.tick()
+    ck(("tap", "right") in dV2.seq(),
+       "刚进 ATTACKING（_faced is None）即使视觉同向也发一次 face", dV2.seq()[:4])
+    ck(fsmV2._faced is not None and fsmV2._faced[0] == "right",
+       "新起手记下本轮朝向事实", fsmV2._faced)
 
     # 反方向 / 视觉哑火（facing_vis=0）仍必须发转身键 —— 上面 fsmX 那条已覆盖 0，
     # 这里补「视觉确认在反方向」：want=right 但 vis=-1。
@@ -1398,6 +1421,7 @@ def _test_states(ck: Check) -> None:
     fsmK.tick()
     ck(dK.seq() == [], "换向冷却期内零按键（不发方向键去撞硬直）", dK.seq())
     fsmK.attack_cd_until = 0.0          # 模拟「这一刀播完」
+    fsmK._swing_busy_until = 0.0        # 完整剩余硬直同样到期（2026-12-16 不再截 0.20s）
     dK.clear()
     fsmK.tick()
     ck(dK.seq() == [("tap", "right"), ("down", "ctrl")],
@@ -1591,23 +1615,24 @@ def _test_states(ck: Check) -> None:
     #     hold 是「按住让客户端自己连砍」，`_atk_t0` 只是按下那一刻。第二刀起必须
     #     按周期取余；直接用 `_atk_t0 + swing - now` 只在第一刀准，之后会偏掉整整
     #     一个周期（等成 0 或等成两刀），方向键照样撞硬直。
-    ck(fsmT.hold_swing_sec > 0.0, "hold_swing_sec 默认开启（0.70）", fsmT.hold_swing_sec)
+    _S = fsmT.hold_swing_sec
+    ck(_S > 0.0, "hold_swing_sec 默认开启（%.2fs）" % _S, _S)
     _nowW = time.perf_counter()
     fsmT._atk_t0 = 0.0
     ck(fsmT._swing_left(_nowW) == 0.0, "没按着（_atk_t0=0）→ 不等")
     fsmT._atk_t0 = _nowW
-    ck(abs(fsmT._swing_left(_nowW) - 0.70) < 1e-6, "刚按下 → 等整刀 0.70s",
+    ck(abs(fsmT._swing_left(_nowW) - _S) < 1e-6, "刚按下 → 等整刀 %.2fs" % _S,
        fsmT._swing_left(_nowW))
     fsmT._atk_t0 = _nowW - 0.10
-    ck(abs(fsmT._swing_left(_nowW) - 0.60) < 0.02, "第一刀播了 0.10s → 还剩 0.60s",
-       fsmT._swing_left(_nowW))
-    fsmT._atk_t0 = _nowW - 0.75
-    ck(abs(fsmT._swing_left(_nowW) - 0.65) < 0.02,
-       "第二刀（相位 0.75 % 0.70）→ 还剩 0.65s，不是 0 也不是 1.35",
-       fsmT._swing_left(_nowW))
+    ck(abs(fsmT._swing_left(_nowW) - (_S - 0.10)) < 0.02,
+       "第一刀播了 0.10s → 还剩 %.2fs" % (_S - 0.10), fsmT._swing_left(_nowW))
+    fsmT._atk_t0 = _nowW - (_S + 0.10)
+    ck(abs(fsmT._swing_left(_nowW) - (_S - 0.10)) < 0.02,
+       "第二刀（相位 %.2f %% %.2f）→ 还剩 %.2fs，不是 0 也不是多一刀"
+       % (_S + 0.10, _S, _S - 0.10), fsmT._swing_left(_nowW))
     fsmT.hold_swing_sec = 0.0
     ck(fsmT._swing_left(_nowW) == 0.0, "hold_swing_sec=0 → 关掉等待（一键回退老行为）")
-    fsmT.hold_swing_sec = 0.70
+    fsmT.hold_swing_sec = _S
     fsmT._atk_t0 = 0.0
 
     # ⑥ grace=0 = 一键关闭（用户回退旋钮）
@@ -3194,6 +3219,184 @@ def _test_pause_gate(ck) -> None:
        "暂停时走位立刻中断并松键，不等超时", (ok, round(el, 3), fd.held))
 
 
+
+def _test_pull_close(ck: Check) -> None:
+    """2026-12-16：贴脸/重叠拉距 + 换向死区。
+
+    贴脸（|ax-px| < min_attack_gap）时松键往背离怪一侧退到 min_attack_pull，
+    平台边退无可退时照常原地打；按住时的换向死区避免 1~2px 锚点抖动翻向。
+    """
+    print("\n§5.4 贴脸拉距 + 换向死区（2026-12-16）")
+    from core.combat import WorldState
+    f, box, d, _p = _mk_fsm()
+    f.log = lambda s: None
+    f.lock_facing = lambda want, sec: None
+    f.state = BotState.ATTACKING
+    f.topo = SimpleNamespace(_by_id={5: SimpleNamespace(x_min=0.0, x_max=966.0)})
+    f.mode = "platform"
+    f.anchor = None
+    walks = []
+    f.motion.walk_to_x = lambda tx, *a, **kw: (walks.append(tx), True)[1]
+    box["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
+                           world_pos=(500.0, 400.0), platform_id=5, facing=1,
+                           target=_tgt(is_in_attack_range=True, anchor=(820, 440),
+                                       distance=120, relative_direction="right"),
+                           player_found=True)
+    d.clear()
+    f.tick()
+    ck(f._atk_down is True, "前置：正常间距（120px）起手按住攻击键", f._atk_down)
+
+    # 贴脸：anchor 与 person x 仅差 5px（< min_attack_dist 22）→ 松键后退到 40px
+    box["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
+                           world_pos=(500.0, 400.0), platform_id=5, facing=1,
+                           target=_tgt(is_in_attack_range=True, anchor=(705, 440),
+                                       distance=5, relative_direction="right"),
+                           player_found=True)
+    d.clear()
+    walks.clear()
+    f.tick()
+    ck(f._atk_down is False and ("up", "ctrl") in d.seq(),
+       "贴脸（5px < 22）→ 松攻击键拉距", d.seq()[:4])
+    ck(len(walks) == 1 and abs(walks[0] - 465.0) < 0.1,
+       "往背离怪一侧退到 40px（世界坐标 505-40=465）", walks)
+
+    # 冷却期内且已松键：让出这一拍（不重复走位）
+    walks.clear()
+    ck(f._try_pull_close(box["ws"], box["ws"].target, time.perf_counter()) is True,
+       "拉距冷却期内未按住 → 让出这一拍避免贴脸空挥")
+    ck(walks == [], "冷却期内不重复发起走位", walks)
+
+    # 退无可退：窄台 200 宽、人在左侧贴边处，夹进安全区仍够不到 gap → 原地打
+    f2, box2, d2, _p2 = _mk_fsm()
+    f2.log = lambda s: None
+    f2.lock_facing = lambda want, sec: None
+    f2.state = BotState.ATTACKING
+    f2.topo = SimpleNamespace(_by_id={5: SimpleNamespace(x_min=0.0, x_max=200.0)})
+    f2.mode = "platform"
+    f2.anchor = None
+    walks2 = []
+    f2.motion.walk_to_x = lambda tx, *a, **kw: (walks2.append(tx), True)[1]
+    ws_edge = WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
+                         world_pos=(70.0, 400.0), platform_id=5, facing=1,
+                         target=_tgt(is_in_attack_range=True, anchor=(705, 440),
+                                     distance=5, relative_direction="right"),
+                         player_found=True)
+    box2["ws"] = ws_edge
+    d2.clear()
+    f2.tick()
+    ck(f2._atk_down is True and ("down", "ctrl") in d2.seq(),
+       "窄台贴边退无可退 → 不松键、照常原地打", d2.seq()[:4])
+    ck(walks2 == [], "退无可退不发起后撤走位", walks2)
+
+    # 技能内沿盲区：百裂拳 inner_x=20 → 拉距阈值 24（inner+4 > min_attack_dist 22）
+    f3, _b3, _d3, _p3 = _mk_fsm()
+    f3._cfg["skills"] = dict(f3._cfg.get("skills") or {})
+    f3._cfg["skills"]["active"] = "5001001"
+    ck(abs(f3.min_attack_gap() - 24.0) < 0.01,
+       "百裂拳内沿盲区 20px → 拉距阈值 inner+4=24px", f3.min_attack_gap())
+
+    # 换向死区：按住时锚点跨过 px 但仍在 ±12px 内 → 不松键换向
+    f4, box4, d4, _p4 = _mk_fsm()
+    f4.log = lambda s: None
+    f4.lock_facing = lambda want, sec: None
+    f4.state = BotState.ATTACKING
+    f4.mode = "platform"
+    f4.anchor = None
+    box4["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
+                            world_pos=(500.0, 400.0), facing=1,
+                            target=_tgt(is_in_attack_range=True, anchor=(820, 440),
+                                        distance=120, relative_direction="right"),
+                            player_found=True)
+    f4.tick()
+    ck(f4._atk_down is True and f4._atk_dir == "right", "起手朝右按住", f4._atk_dir)
+    box4["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
+                            world_pos=(500.0, 400.0), facing=1,
+                            target=_tgt(is_in_attack_range=True, anchor=(705, 440),
+                                        distance=5, relative_direction="left"),
+                            player_found=True)
+    d4.clear()
+    f4.tick()
+    ck(f4._atk_down is True and f4._atk_dir == "right" and ("up", "ctrl") not in d4.seq(),
+       "重叠死区内（跨 px 仅 5px ≤12）→ 不换向、保持按住", (f4._atk_dir, d4.seq()[:3]))
+    ck(f4._within_turn_deadzone(box4["ws"], box4["ws"].target) is True,
+       "_within_turn_deadzone 判 5px 在死区内")
+    box4["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
+                            world_pos=(500.0, 400.0), facing=1,
+                            target=_tgt(is_in_attack_range=True, anchor=(660, 440),
+                                        distance=40, relative_direction="left"),
+                            player_found=True)
+    d4.clear()
+    f4.tick()
+    ck(f4._atk_down is False and ("up", "ctrl") in d4.seq(),
+       "跨 px 超过死区（-40px）→ 正常换向松键等这一刀播完", d4.seq()[:4])
+
+
+def _test_vis_sure(ck: Check) -> None:
+    """2026-12-16：`vis_sure` 带 TTL，发方向键即作废。"""
+    print("\n§5.5 视觉确认 vis_sure TTL / 发键作废（2026-12-16）")
+    from core.mainview import FacingEngine
+    cfg = make_cfg()
+    fc = dict(cfg["mainview"]["facing"])
+    fc["visual_sure_ttl"] = 1.0
+    fc["visual_guard_sec"] = 0.15
+    fc["visual_stable"] = 2
+    fc["visual_min_score"] = 0.6
+    fe = FacingEngine(fc)
+    fe.note_visual("left", 0.9, now=10.0)
+    fe.note_visual("left", 0.9, now=10.01)
+    ck(fe.vis_sure == "left", "连续 2 批 left → vis_sure=left", fe.vis_sure)
+    ck(fe.vis_sure_at(10.5) == "left", "1.0s 内未过期仍返回 left")
+    ck(fe.vis_sure_at(11.5) is None and fe.vis_sure is None,
+       "超过 TTL 1.0s → 自动归 None（旧方向不再堵死纠偏门）", fe.vis_sure)
+
+    fe2 = FacingEngine(fc)
+    fe2.note_visual("left", 0.9, now=10.0)
+    fe2.note_visual("left", 0.9, now=10.01)
+    ck(fe2.vis_sure == "left", "重设 vis_sure=left", fe2.vis_sure)
+    fe2.note_face("left", 0.03)
+    ck(fe2.vis_sure is None, "note_face 真发方向键 → 旧视觉确认作废", fe2.vis_sure)
+
+    fe3 = FacingEngine(fc)
+    fe3.note_visual("left", 0.9, now=10.0)
+    fe3.note_visual("left", 0.9, now=10.01)
+    ck(fe3.vis_sure == "left", "重设 vis_sure=left", fe3.vis_sure)
+    fe3.cmd_facing = "right"
+    fe3.note_dir(-1)
+    ck(fe3.vis_sure is None, "note_dir 真正换向 → 旧视觉确认作废", fe3.vis_sure)
+
+
+def _test_swing_busy(ck: Check) -> None:
+    """2026-12-16：松键记完整剩余硬直（不截断到 0.20s），后摇期不发键。"""
+    print("\n§5.6 松键后摇记录完整剩余硬直（2026-12-16）")
+    from core.combat import WorldState
+    f, box, d, _p = _mk_fsm()
+    f.log = lambda s: None
+    f.lock_facing = lambda want, sec: None
+    f.state = BotState.ATTACKING
+    f.mode = "platform"
+    f.anchor = None
+    box["ws"] = WorldState(now=time.perf_counter(), player_xy=(700.0, 398.0),
+                           world_pos=(500.0, 400.0), facing=1,
+                           target=_tgt(is_in_attack_range=True, anchor=(820, 440),
+                                       distance=120, relative_direction="right"),
+                           player_found=True)
+    f.tick()
+    ck(f._atk_down is True, "前置：起手按住攻击键", f._atk_down)
+    # 模拟已按住 0.05s（完整一刀 0.75s → 还剩约 0.70s，旧代码截成 0.20s）
+    f._atk_t0 = time.perf_counter() - 0.05
+    t0 = time.perf_counter()
+    f._release_attack("测试")
+    gap = f._swing_busy_until - t0
+    ck(gap > 0.55,
+       "松键后 _swing_busy_until ≈ now + 剩余硬直（%.2fs，不被截成 0.20s）" % gap,
+       round(gap, 3))
+    # 后摇期内即使 attack_cd 被清，起手也不得发 face/attack（防方向键被吞）
+    f.attack_cd_until = 0.0
+    d.clear()
+    f.tick()
+    ck(d.seq() == [], "后摇未结束（busy_until 未到）→ 起手不发任何键", d.seq())
+
+
 def selftest() -> int:
     ck = Check()
     print("=" * 62)
@@ -3220,6 +3423,9 @@ def selftest() -> int:
     _test_walk_gate(ck)
     _test_edge_net(ck)
     _test_approach_inset(ck)
+    _test_pull_close(ck)
+    _test_vis_sure(ck)
+    _test_swing_busy(ck)
     return ck.report()
 
 
