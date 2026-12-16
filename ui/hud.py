@@ -771,8 +771,8 @@ class _ExpPanel(QWidget):
     double_clicked = Signal()
 
     # (键, 行名) —— 顺序就是显示顺序
-    ROWS = (("pct", "当前"), ("gain", "本次累计"), ("hour", "每小时"),
-            ("win", "近5分"), ("active", "有效时长"))
+    ROWS = (("pct", "当前"), ("gain", "本次累计"), ("total", "总效率"),
+            ("live", "实时"), ("active", "有效时长"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -830,17 +830,17 @@ class _ExpPanel(QWidget):
         gain = float(e.get("gain") or 0.0)
         lu = int(e.get("levelups") or 0)
         self.val["gain"].setText("+%s%s" % (_fmt_exp(gain), (" ·升%d" % lu) if lu else ""))
-        # 「每小时」= 尾部 3600s 滑窗的速率（不是全程平均），挂机看这个更抗卡顿
-        self.val["hour"].setText("%.1f万/小时" % (float(e.get("hour_rate") or 0.0) / 10000.0))
-        self.val["win"].setText("%.1f万/小时" % (float(e.get("win_rate") or 0.0) / 10000.0))
+        # 总效率 = 统计的总经验 ÷ 总时间（有效时长）；实时 = 近 1 分钟滑窗速率
+        self.val["total"].setText("%.1f万/小时" % (float(e.get("total_rate") or 0.0) / 10000.0))
+        self.val["live"].setText("%.1f万/小时" % (float(e.get("win_rate") or 0.0) / 10000.0))
         self.val["active"].setText("%.0f 分" % (float(e.get("active_s") or 0.0) / 60.0))
         self.setToolTip("EXP %s（累计 +%s，升级 %d 次）\n"
-                        "每小时 %.1f万/小时 · 近5分 %.1f万/小时\n"
+                        "总效率 %.1f万/小时 · 实时(1分钟) %.1f万/小时\n"
                         "有效刷怪 %.0f 分钟\n"
                         "OCR %d 次 / 读不到 %d / 丢弃 %d / 断档 %d\n"
                         "原始：%s\n双击清零累计"
                         % (_fmt_exp(pct or 0.0), _fmt_exp(gain), lu,
-                           float(e.get("hour_rate") or 0.0) / 10000.0,
+                           float(e.get("total_rate") or 0.0) / 10000.0,
                            float(e.get("win_rate") or 0.0) / 10000.0,
                            float(e.get("active_s") or 0.0) / 60.0,
                            int(e.get("ocr") or 0), int(e.get("miss") or 0),

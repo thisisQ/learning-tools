@@ -341,10 +341,18 @@ def _selftest_window() -> list:
     for _ in range(20):               # 再刷 60s
         feed(e.value + 1000.0)
     s = e.snapshot()
-    ck("近 5 分速率按有效时长算", 1180000.0 <= s["win_rate"] <= 1220000.0,
+    ck("实时(1分钟)速率按有效时长算", 1180000.0 <= s["win_rate"] <= 1220000.0,
        "win_rate=%.0f 经验/h（旧口径会算成 600000）" % s["win_rate"])
-    ck("每小时速率同口径", 1180000.0 <= s["hour_rate"] <= 1220000.0,
-       "hour_rate=%.0f 经验/h" % s["hour_rate"])
+    ck("总效率=累计/有效时长", 1180000.0 <= s["total_rate"] <= 1220000.0,
+       "total_rate=%.0f 经验/h" % s["total_rate"])
+    # 再来 60s 提速到 240万/h：总效率被前 2 分钟摊平(160万)，实时只看最近 1 分钟(240万)
+    for _ in range(20):
+        feed(e.value + 2000.0)
+    s = e.snapshot()
+    ck("总效率摊平全程", 1580000.0 <= s["total_rate"] <= 1620000.0,
+       "total_rate=%.0f 经验/h（应 1600000）" % s["total_rate"])
+    ck("实时只看近 1 分钟", 2380000.0 <= s["win_rate"] <= 2420000.0,
+       "win_rate=%.0f 经验/h（应 2400000）" % s["win_rate"])
     e.close()
     return out
 

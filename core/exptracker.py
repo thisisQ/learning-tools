@@ -74,12 +74,9 @@ EXP_ROI = (0.61201, 0.95182, 0.68500, 0.97005)
 # 常常消失），解析靠的是「百分比带小数点且以 % 收尾」这个稳定特征，见
 # `parse_exp_detail`。
 
-# 滑窗长度（秒）：近 5 分钟效率
-WIN_SEC = 300.0
-# 「每小时」窗口（秒）。和 WIN_SEC 共用同一个 deque，取尾部不同跨度算两次：
-# 挂机时看 1 小时比全程平均抗单次卡顿（一次断档/一局测谎不会把数字拖歪），
-# 而 5 分钟窗口反映当下。两个都要，谁也别替谁。
-HOUR_SEC = 3600.0
+# 实时效率滑窗长度（秒）：近 1 分钟（2026-12-16 用户要求：近 5 分太钝，
+# 改 1 分钟才叫「实时」）。总效率不用滑窗，直接 累计/有效时长（见 snapshot）。
+WIN_SEC = 60.0
 
 
 def _rect_px(rect, w: int, h: int) -> Tuple[int, int, int, int]:
@@ -369,7 +366,10 @@ class ExpTracker:
     def snapshot(self) -> dict:
         with self._lock:
             win_rate = self._win_rate_locked()
-            hour_rate = self._win_rate_locked(HOUR_SEC)
+            # 总效率（2026-12-16 用户要求）：统计的总经验 ÷ 总时间（有效刷怪时长），
+            # 不再用 1 小时滑窗 —— 挂机看全程平均，一次断档/测谎不拖歪。
+            total_rate = ((self._gain / self._active_s * 3600.0)
+                          if self._active_s >= 5.0 else 0.0)
             # ETA 已废（2026-12-14）：算它要知道「本级经验上限」，客户端只给
             # 进度百分比、不给总量 —— 拿百分比和具体经验值硬拼等于编数。
             eta = None
@@ -379,7 +379,7 @@ class ExpTracker:
                 "pct": self._cur,
                 "gain": self._gain,
                 "win_rate": win_rate,
-                "hour_rate": hour_rate,
+                "total_rate": total_rate,
                 "eta_h": eta,
                 "active_s": self._active_s,
                 "levelups": self._levelups,
@@ -392,7 +392,7 @@ class ExpTracker:
 
     # ------------------------------------------------------------------ 内部
     def _win_rate_locked(self, span: float = WIN_SEC) -> float:
-        """尾部 `span` 秒内累计值的增长速率（%/h）。窗口内数据不够就用实际跨度。
+        """尾部 `span` 秒内累计值的增长速率（经验/h）。窗口内数据不够就用实际跨度。
 
         **分母必须是有效刷怪时长，不是墙钟**（2026-12-14 用户复核）：暂停（F10）
         与测谎挂起期间 `_accept` 直接 return，`_win` 不追加任何点，但墙钟照走。
@@ -405,7 +405,10 @@ class ExpTracker:
             return 0.0
         t0, g0, a0 = self._win[0]
         t1, g1, a1 = self._win[-1]
-        for t, g, a in self._win:       # 取跨度刚好 >= span 的最早一点
+        # 取「刚好 >= span 且离边界最近」的那一点：从新往旧找，第一个满足
+        # t1 - t >= span 的就是边界点（旧实现从旧往新扫，拿到的是 deque 里
+        # 最老的点 → 有断档/暂停时窗口会被拉长，实时速率被旧数据稀释）。
+        for t, g, a in reversed(self._win):
             if t1 - t >= span:
                 t0, g0, a0 = t, g, a
                 break
@@ -611,5 +614,5 @@ class ExpTracker:
                 self._gain += delta
             self._active_s += dt
             self._win.append((now, self._gain, self._active_s))
-            while len(self._win) > 2 and now - self._win[0][0] > HOUR_SEC:
+            while len(self._win) > 2 and now - self._win[0][0] > WIN_SEC * 2.0:
                 self._win.popleft()
