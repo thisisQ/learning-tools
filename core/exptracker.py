@@ -62,14 +62,9 @@ import numpy as np
 # (x0, y0, x1, y1) —— 客户区比例；右边界留足余量以容纳 6~7 位经验 + 百分比
 EXP_ROI = (0.61201, 0.95182, 0.68500, 0.97005)
 
-# 括号前的具体经验值：`32379[23.35%]` → 32379。
-# **不再要求那个左括号存在**（2026-12-14 改）。状态栏里 `[` `]` 是**绿色**的，
-# 数字是白色，而 `_prep()` 按亮度 `bin_thresh=180` 二值化会把彩色括号整片洗掉
-# —— OCR 只吐出 `56127 32.22%`。旧正则硬性要求「数字紧跟 `[`/`(`/`（`」，
-# 于是实机**永远** None（HUD 一直是「等待读数」）。括号只是装饰，不该成为读数的前提。
-# 现在的判据：按出现顺序扫数字，跳过属于百分比的（尾部 6 字符内有 `%`），
-# 取第一个正数 —— 经验值永远印在百分比左边。
-_RE_NUM = re.compile(r"\d[\d,]*")
+# 括号前的具体经验值：`32379[23.35%]` → 32379。括号只是装饰（绿色，二值化后
+# 常常消失），解析靠的是「百分比带小数点且以 % 收尾」这个稳定特征，见
+# `parse_exp_detail`。
 
 # 滑窗长度（秒）：近 5 分钟效率
 WIN_SEC = 300.0
@@ -104,53 +99,83 @@ def _prep(roi: np.ndarray, upscale: float, thresh: int) -> np.ndarray:
     return 255 - im
 
 
-_RE_PCT = re.compile(r"(\d+(?:[.,]\d+)?)\s*[%％/]")
+_RE_NUM_DEC = re.compile(r"(\d+)[.,](\d+)")
+
+
+def _prep_ocr_text(text: str) -> str:
+    """把 OCR 原文规整成「数字 + 小数点 + %」的形态，但不合并数字之间的空格。
+
+    实机默认档（2x + 阈值180 + 反相）原文：
+        '1 91 794 44. 78%'   ← 屏幕上 `191794[44.78%]`
+    经验 6 位数被 OCR 按视觉间隙拆成 3 段（`1 91 794`），小数点和百分号之间
+    也插了空格（`44. 78%`），还见过 `67. .79%`（小数点被拆成两个）。
+    这里只收拾「分隔符两侧的空白」和「连续分隔符」，**不动数字之间的空格**
+    —— 那是经验值被切段的边界，后面要靠它还原。
+    """
+    s = unicodedata.normalize("NFKC", str(text))
+    s = re.sub(r"\s*([.,])\s*", r"\1", s)
+    s = re.sub(r"[.,]{2,}", ".", s)
+    return s
 
 
 def parse_exp_detail(text: str) -> Tuple[Optional[float], Optional[float]]:
-    """同时解析经验数值与百分比（用于交叉校验真升级与 OCR 截断）。"""
+    """同时解析经验数值与百分比（用于交叉校验真升级与 OCR 截断）。
+
+    2026-12-16 重写（实机原文 `'1 91 794 44. 78%'` 旧版取到 `1` → 读数倒退、
+    假升级、效率全错）：
+      1. 百分比一定带小数点（1~2 位小数）并以 `%`（偶发 `/`）收尾，或就在串尾；
+         从右找最后一个这种 `数字[.,]小数` 片段；小数位 ≥3 的（`1,234` 千分位）
+         跳过。
+      2. 百分比整数部分只能 0~100。若数字和百分比粘成一坨（`22397469.08%`），
+         从整数部分右侧截 2 位（截出来正好是 `100` 才取 3 位）当百分比整数，
+         剩下的归经验。
+      3. 百分比之前的所有数字都拼起来（`1 91 794` → 191794）就是经验值；
+         千分位 `,` / `.`、括号、`EXP` 标签在「只留数字」时自然剔除。
+      4. 带 `%`/`/` 却抠不出小数、或没有百分比痕迹又有多段数字 —— 一律 None
+         （丢这一拍）。宁可漏一拍也不猜：猜错一个数量级会被当成「暴涨/升级」
+         写进累计，很难倒回来。
+    """
     if not text:
         return None, None
-    norm = unicodedata.normalize("NFKC", str(text))
-    norm_num = norm.replace("，", ",").replace(".", ",")
-    exp_val: Optional[float] = None
-    for m in _RE_NUM.finditer(norm_num):
-        tail = norm_num[m.end():m.end() + 6]
-        if "%" in tail or "％" in tail:
+    s = _prep_ocr_text(text)
+    has_term = ("%" in s) or ("/" in s)
+
+    best = None                      # (match, frac)
+    for m in _RE_NUM_DEC.finditer(s):
+        frac = m.group(2)
+        if len(frac) not in (1, 2):  # `1,234` 是千分位，不是小数点
             continue
-        try:
-            v = float(m.group(0).strip(",").replace(",", ""))
-        except ValueError:
+        tail = s[m.end():].lstrip(" \t]】)］）")
+        if tail and not tail.startswith(("%", "/")):
             continue
-        if v > 0.0:
-            exp_val = v
-            break
-    pct_val: Optional[float] = None
-    for m in _RE_PCT.finditer(norm):
-        raw_p = m.group(1).replace(",", ".")
-        try:
-            pv = float(raw_p)
-        except ValueError:
-            continue
-        if 0.0 <= pv <= 100.0:
-            pct_val = pv
-            break
-    return exp_val, pct_val
+        best = m
+    if best is not None:
+        m = best
+        int_digits, frac = m.group(1), m.group(2)
+        exp_head = ""
+        if int(int_digits) > 100:    # 数字粘住了：从右截百分比整数部分
+            take = 3 if (len(int_digits) > 3 and int_digits.endswith("100")) else 2
+            exp_head, int_digits = int_digits[:-take], int_digits[-take:]
+        pct_val = float(int_digits + "." + frac)
+        if not (0.0 <= pct_val <= 100.0):
+            return None, None
+        digits = re.sub(r"\D", "", s[:m.start()]) + exp_head
+        if not digits:
+            return None, pct_val
+        val = float(int(digits))
+        return (val if val > 0.0 else None), pct_val
+
+    if has_term:
+        return None, None            # 有 % 却没小数：形态不认识，丢
+    runs = re.findall(r"\d+", s)
+    if len(runs) == 1:               # 只剩一个完整数字（`32379` / `EXP 32379`）
+        val = float(int(runs[0]))
+        return (val if val > 0.0 else None), None
+    return None, None                # 多段数字又没百分比：分不清哪段是经验
 
 
 def parse_exp(text: str) -> Optional[float]:
-    """从 OCR 文本里抠出经验数值。读不到 一律 None。
-
-    先做 NFKC：全角数字/逗号不归一的话，`１２，３４５` 只会剩下 `12`。
-    逗号是**千分位**，转 float 前要剥掉（`1,234,567` → 1234567）。OCR 偶尔把
-    千分位点成 `.`，所以 `.` 也一起当千分位 —— 经验是整数，这里没有真小数点；
-    百分比那半边（`32.22%`）反正会被 `%` 排除，不怕被当成数。
-
-    **取第一个不属于百分比的数字**，而不是「紧跟左括号」的那个：左括号会被
-    `_prep()` 的二值化洗掉（见 `_RE_NUM` 上方）。经验值永远印在百分比左边，
-    所以「第一个」就是它；万一连 `%` 也没读到（`56127 32.22`），也仍取左边那个。
-    `0` 不算读数 —— 只可能是杂点（真升级后那一瞬时也不差这一拍）。
-    """
+    """从 OCR 文本里抠出经验数值。读不到 一律 None。"""
     val, _ = parse_exp_detail(text)
     return val
 

@@ -29,7 +29,8 @@ sys.path.insert(0, ROOT)
 import cv2                                     # noqa: E402
 import numpy as np                             # noqa: E402
 
-from core.exptracker import EXP_ROI, parse_exp, read_exp, roi_px   # noqa: E402
+from core.exptracker import (EXP_ROI, parse_exp, parse_exp_detail, read_exp,   # noqa: E402
+                               roi_px)
 
 # 预处理档位：(名字, upscale, thresh, 反相)
 VARIANTS = [
@@ -298,6 +299,19 @@ def cmd_selftest(args) -> int:
         ("0[0.00%]", None),          # 0 只可能是杂点
         ("[23.35%]", None),          # 没有前置数字
         ("", None), ("[]", None),
+        # 2026-12-16 实机默认档原文：经验 6 位数被 OCR 按视觉间隙切成多段，
+        # 小数点和 % 之间也插空格；旧版取「第一个数字」会拿到 1、9、13 这类残片。
+        ("1 91 794 44. 78%", 191794.0),
+        ("18501[ 43.20%]", 18501.0), ("18501[43.2%]", 18501.0),
+        ("18501[ 9.20%]", 18501.0),          # 单位数百分比紧贴经验
+        ("219 19891 67.82%", 21919891.0),
+        ("224 4131 69.13%", 2244131.0),
+        ("219 9 9799 67. .79%", 21999799.0),  # 小数点被拆成两个
+        ("22397469.08%", 223974.0),          # 经验与百分比粘成一坨
+        ("9 1 794 4 4 78%]", None),          # 小数点丢了：不猜，丢这一拍
+        ("1 91 794 44 78%", None),
+        ("XP 223985 %8069", None),           # % 跑到前面去了
+        ("1 91 794", None),                  # 多段数字且没百分比痕迹：分不清边界
     ]
     bad = 0
     for text, want in cases:
@@ -307,6 +321,22 @@ def cmd_selftest(args) -> int:
             bad += 1
         print("  %-18r → %-7s 期望 %-7s %s" % (text, got, want, "ok" if ok else "FAIL"))
     print("-- 正则 %d/%d" % (len(cases) - bad, len(cases)))
+
+    # 百分比也跟着核一遍（升级判定靠它区分「真升级」和「吞位/错读」）
+    pct_cases = [
+        ("1 91 794 44. 78%", 44.78), ("18501[ 9.20%]", 9.2),
+        ("219 9 9799 67. .79%", 67.79), ("22397469.08%", 69.08),
+        ("0[0.00%]", 0.0), ("9 1 794 4 4 78%]", None),
+        ("1 91 794 44 78%", None), ("32379", None),
+    ]
+    pbad = 0
+    for text, want in pct_cases:
+        got = parse_exp_detail(text)[1]
+        ok = (abs(got - want) < 1e-6) if (got is not None and want is not None) else (got is want)
+        if not ok:
+            pbad += 1
+        print("  %-18r → %-7s 期望 %-7s %s" % (text, got, want, "ok" if ok else "FAIL"))
+    print("-- 百分比 %d/%d" % (len(pct_cases) - pbad, len(pct_cases)))
 
     acc = _selftest_accept()
     abad = 0
@@ -324,9 +354,10 @@ def cmd_selftest(args) -> int:
         print("  %-22s %-5s %s" % (name, "ok" if ok else "FAIL", detail))
     print("-- 滑窗 %d/%d" % (len(win) - wbad, len(win)))
 
-    tot = len(cases) + len(acc) + len(win)
-    print("selftest %d/%d" % (tot - bad - abad - wbad, tot))
-    return 0 if (bad + abad + wbad) == 0 else 1
+    tot = len(cases) + len(pct_cases) + len(acc) + len(win)
+    bad_tot = bad + pbad + abad + wbad
+    print("selftest %d/%d" % (tot - bad_tot, tot))
+    return 0 if bad_tot == 0 else 1
 
 
 def main() -> int:
