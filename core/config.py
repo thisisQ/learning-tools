@@ -435,13 +435,13 @@ DEFAULTS: dict = {
     # 对拍：  tools/probe_yolo.py（同一批帧跑前后端，比命中数/框 IoU/单批耗时）
     "yolo": {
         # 2026-12-16 切到猴子沼泽地3(107000403)：青蛇 2130103 + 无魂猴 4230101 +
-        # 主角色三方向（左/右/中），共 5 类。当前用 v1（1800 张训练，mAP50 0.9905 /
-        # mAP50-95 0.9055）；3600 张训练完成后换 models/swamp_m3_v2.*。
+        # 主角色三方向（左/右/中），共 5 类。用 v2（3600 张训练：mAP50 0.9912 /
+        # mAP50-95 0.9211，best=ep60）；v1（1800 张，0.9905 / 0.9055）留在盘上可回退。
         # 森林3 模型 forest3_v1.* 与 player_dir_v2.* 原封留在盘上，换图改两行即可。
-        "weights": os.path.join(ROOT, "models", "swamp_m3_v1.pt"),
+        "weights": os.path.join(ROOT, "models", "swamp_m3_v2.pt"),
         # class_id → mob_id 的唯一真值。不为 None 时优先读它，否则用
         # <权重同名>.classes.json。主角色三类的 mob_id 填 -1（人不进刷怪名单）。
-        "classes": os.path.join(ROOT, "models", "swamp_m3_v1.classes.json"),
+        "classes": os.path.join(ROOT, "models", "swamp_m3_v2.classes.json"),
         # 960 而不是 640：本图怪 34~64px，1366 宽缩到 640 后只剩 16~30px，
         # 小目标会漏。960 时 24~45px。实测速度见 probe_yolo 报告。
         "imgsz": 960,
